@@ -21,6 +21,7 @@ from typing import Any
 
 from .authority import AuthorityError, is_valid_git_sha
 from .episodic_index import scan_invisible_and_threats, two_pass_redact
+from .knowledge import SignedAuthorityGrantVerifier, _canonical_json
 from .skill_registry import SkillRegistry
 
 PROTECTED_POLICY_SNIPPETS = (
@@ -202,26 +203,41 @@ class SkillEvolutionEngine:
         self,
         proposal: dict[str, Any],
         *,
-        reviewer_id: str,
+        authenticated_actor_id: str,
         decision: str,
         rationale: str,
         current_manifest_pin: dict[str, Any],
+        signed_grant_envelope: dict[str, Any],
+        authority_verifier: SignedAuthorityGrantVerifier,
     ) -> dict[str, Any]:
-        """Validate independent review disposition, current pin match, and rollback recoverability."""
-        if not isinstance(reviewer_id, str) or not reviewer_id.strip():
-            raise AuthorityError("REVIEWER_ID_REQUIRED")
-        if reviewer_id.strip().lower() == str(proposal.get("author_id", "")).strip().lower():
-            raise AuthorityError("SELF_APPROVAL_DENIED")
+        """Validate authenticated review disposition, exact proposal hash, pin match, and rollback."""
+        if not isinstance(authority_verifier, SignedAuthorityGrantVerifier):
+            raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("APPROVED_FOR_PR", "REJECTED", "ROLLBACK_VERIFIED"):
             raise AuthorityError(f"INVALID_SKILL_DISPOSITION: {decision!r}")
+
+        proposal_body = {k: v for k, v in proposal.items() if k != "proposal_path"}
+        proposal_sha256 = hashlib.sha256(_canonical_json(proposal_body).encode("utf-8")).hexdigest()
+        verified = authority_verifier.verify_grant(
+            signed_grant_envelope,
+            expected_proposal_id=proposal["proposal_id"],
+            expected_proposal_sha256=proposal_sha256,
+            immutable_author_id=str(proposal.get("author_id") or ""),
+            authenticated_actor_id=authenticated_actor_id,
+        )
+        if verified.get("decision") != decision:
+            raise AuthorityError("GRANT_DECISION_MISMATCH")
+        reviewer_id = verified["reviewer_id"]
 
         rollback = proposal.get("rollback_pin") or {}
         if decision == "REJECTED":
             rejected = {
                 "proposal_id": proposal["proposal_id"],
+                "proposal_sha256": proposal_sha256,
                 "skill_id": proposal["skill_id"],
                 "status": "REJECTED_PRESERVED",
-                "reviewer_id": reviewer_id.strip(),
+                "reviewer_id": reviewer_id,
+                "grant_ref": verified["grant_ref"],
                 "rationale": rationale.strip(),
                 "canonical_arsenal_mutated": False,
                 "recorded_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -239,15 +255,16 @@ class SkillEvolutionEngine:
                 raise AuthorityError("SKILL_PIN_DRIFT_DETECTED")
             return {
                 "proposal_id": proposal["proposal_id"],
+                "proposal_sha256": proposal_sha256,
                 "skill_id": proposal["skill_id"],
                 "status": "VERIFIED_READY_FOR_GOVERNED_PR",
-                "reviewer_id": reviewer_id.strip(),
+                "reviewer_id": reviewer_id,
+                "grant_ref": verified["grant_ref"],
                 "rollback_pin_verified": True,
                 "candidate_pin": proposal["candidate_pin"],
                 "canonical_arsenal_mutated": False,
             }
 
-        # ROLLBACK_VERIFIED: confirm rolling back restores exact prior pinned blob/sha256
         if (
             current_manifest_pin.get("blob_sha") != rollback.get("blob_sha")
             or current_manifest_pin.get("sha256") != rollback.get("sha256")
@@ -256,8 +273,10 @@ class SkillEvolutionEngine:
             raise AuthorityError("ROLLBACK_PIN_VERIFICATION_FAILED")
         return {
             "proposal_id": proposal["proposal_id"],
+            "proposal_sha256": proposal_sha256,
             "skill_id": proposal["skill_id"],
             "status": "ROLLBACK_VERIFIED",
-            "reviewer_id": reviewer_id.strip(),
+            "reviewer_id": reviewer_id,
+            "grant_ref": verified["grant_ref"],
             "restored_pin": rollback,
         }

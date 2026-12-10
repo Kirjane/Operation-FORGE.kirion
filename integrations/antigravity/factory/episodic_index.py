@@ -1,18 +1,17 @@
 """Rebuildable SQLite FTS5 episodic memory index for OperationForge.
 
-Git-backed canonical repository memory (`memory/records/*.json`) is authoritative.
-This index is strictly disposable and reconstructible on any fresh checkout without
-running a persistent Hermes daemon or external database.
-
-Adapted patterns from NousResearch/hermes-agent @ c78e1bdad78275ac02bd627efbcb351032603753
-(tools/session_search_tool.py, approval/threat_patterns.py, agent/memory_manager.py;
-MIT License — see .forge/THIRD_PARTY_NOTICES.md).
+FEI-NX-02 & FEI-NX-05 hardened:
+- Public `ingest_record` NEVER allows caller-supplied `APPROVED_CANONICAL` elevation.
+- `APPROVED_CANONICAL` is assigned exclusively by `rebuild_from_git_memory`, which verifies
+  segment-by-segment symlink/junction refusal, canonical path pattern, unrecovered WAL refusal,
+  authenticated promotion metadata, LF-normalized SHA-256 hashes, and optional HMAC promotion seal.
 """
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -27,10 +26,13 @@ TRUST_TIERS = {
     "UNVERIFIED_EPISODE": 0.5,
     "AUTOMATED_NOISE": -1.5,
 }
+CALLER_ALLOWED_TRUST_TIERS = frozenset({"VERIFIED_EPISODE", "UNVERIFIED_EPISODE", "AUTOMATED_NOISE"})
 DEMOTED_SOURCE_KINDS = frozenset({"cron", "automated_noise", "bulk_log"})
 VALID_STATUSES = frozenset({"ACTIVE", "SUPERSEDED", "REVOKED", "ARCHIVED"})
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CANONICAL_RECORD_PATH_RE = re.compile(r"^memory/(?:institutional/)?records/mem-[a-f0-9]{16}\.json$")
 RELATIVE_BOUND_RE = re.compile(r"^(\d+)\s*(h|d|w)$", re.IGNORECASE)
 RELATIVE_UNIT_SECONDS = {"h": 3600, "d": 86400, "w": 604800}
 
@@ -64,6 +66,34 @@ def canonical_json(value: Any) -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def verify_hmac_seal(record: dict[str, Any], key: bytes) -> bool:
+    if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
+        return False
+    seal = record.get("promotion_seal_mac")
+    if not isinstance(seal, str) or not HEX64_RE.fullmatch(seal):
+        return False
+    body = {k: v for k, v in record.items() if k != "promotion_seal_mac"}
+    expected = hmac.new(bytes(key), canonical_json(body).encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(seal, expected)
+
+
+def assert_confined_no_symlink(base_root: Path, rel_posix: str) -> Path:
+    if not isinstance(rel_posix, str) or not rel_posix or "\\" in rel_posix or "\0" in rel_posix:
+        raise ValueError(f"CONFINED_PATH_INVALID: {rel_posix!r}")
+    parts = [p for p in rel_posix.split("/") if p]
+    if any(p in {".", ".."} or p.lower() == ".git" for p in parts):
+        raise ValueError(f"CONFINED_PATH_TRAVERSAL_DENIED: {rel_posix!r}")
+    root_real = base_root.resolve(strict=True)
+    cur = root_real
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {rel_posix}")
+        resolved = cur.resolve(strict=True)
+        resolved.relative_to(root_real)
+    return cur
 
 
 def scan_invisible_and_threats(text: str) -> list[str]:
@@ -211,6 +241,44 @@ class EpisodicIndex:
         created_at: str | int | float,
         superseded_by: str | None = None,
     ) -> dict[str, Any]:
+        """Ingest a non-canonical episodic record. Refuses caller-asserted APPROVED_CANONICAL."""
+        if trust_tier == "APPROVED_CANONICAL":
+            raise ValueError("CANONICAL_TRUST_ELEVATION_DENIED: callers cannot assert APPROVED_CANONICAL")
+        if trust_tier not in CALLER_ALLOWED_TRUST_TIERS:
+            raise ValueError(f"INVALID_TRUST_TIER: {trust_tier!r}")
+        return self._store_record(
+            record_id=record_id,
+            repository=repository,
+            subject_key=subject_key,
+            kind=kind,
+            title=title,
+            body=body,
+            trust_tier=trust_tier,
+            source_kind=source_kind,
+            status=status,
+            candidate_sha=candidate_sha,
+            origin_ref=origin_ref,
+            created_at=created_at,
+            superseded_by=superseded_by,
+        )
+
+    def _store_record(
+        self,
+        *,
+        record_id: str,
+        repository: str,
+        subject_key: str,
+        kind: str,
+        title: str,
+        body: str,
+        trust_tier: str,
+        source_kind: str,
+        status: str,
+        candidate_sha: str,
+        origin_ref: str,
+        created_at: str | int | float,
+        superseded_by: str | None = None,
+    ) -> dict[str, Any]:
         if not REPO_RE.fullmatch(repository or ""):
             raise ValueError(f"INVALID_REPOSITORY: {repository!r}")
         if trust_tier not in TRUST_TIERS:
@@ -299,12 +367,25 @@ class EpisodicIndex:
             "content_sha256": content_hash,
         }
 
-    def rebuild_from_git_memory(self, repo_root: Path, repository: str) -> dict[str, Any]:
-        """Deterministically wipe and rebuild the local FTS5 index strictly from committed Git memory."""
-        root = Path(repo_root).resolve()
-        index_file = root / "memory" / "INDEX.json"
-        if not index_file.is_file():
-            raise FileNotFoundError(f"MEMORY_INDEX_MISSING: {index_file}")
+    def rebuild_from_git_memory(
+        self,
+        repo_root: Path,
+        repository: str,
+        *,
+        expected_bound_root: Path | None = None,
+        promotion_seal_key: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Deterministically rebuild FTS5 index strictly from verified Git memory records."""
+        root = Path(repo_root).resolve(strict=True)
+        if expected_bound_root is not None and Path(expected_bound_root).resolve(strict=True) != root:
+            raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
+
+        memory_dir = assert_confined_no_symlink(root, "memory")
+        tx_dir = memory_dir / ".promotion-tx"
+        if tx_dir.exists() and any(tx_dir.glob("*.tx.json")):
+            raise ValueError("UNRECOVERED_PROMOTION_TRANSACTION")
+
+        index_file = assert_confined_no_symlink(root, "memory/INDEX.json")
         manifest = json.loads(index_file.read_text(encoding="utf-8"))
         if manifest.get("repository", "").lower() != repository.lower():
             raise ValueError("MEMORY_INDEX_REPOSITORY_MISMATCH")
@@ -313,8 +394,9 @@ class EpisodicIndex:
         loaded = 0
         for entry in manifest.get("records", []):
             rel_path = entry["path"]
-            record_file = (root / rel_path).resolve()
-            record_file.relative_to((root / "memory").resolve())
+            if not isinstance(rel_path, str) or not CANONICAL_RECORD_PATH_RE.fullmatch(rel_path):
+                raise ValueError(f"CANONICAL_INDEX_PATH_INVALID: {rel_path!r}")
+            record_file = assert_confined_no_symlink(root, rel_path)
             raw = record_file.read_text(encoding="utf-8")
             actual_sha = sha256_text(raw.replace("\r\n", "\n"))
             if actual_sha != entry["sha256"]:
@@ -322,11 +404,25 @@ class EpisodicIndex:
             rec = json.loads(raw)
             if rec.get("repository", "").lower() != repository.lower():
                 raise ValueError(f"CROSS_REPO_RECORD_LEAK: {rel_path}")
+            grant = rec.get("authority_grant") or {}
+            att = rec.get("source_attestation") or {}
+            if (
+                grant.get("decision") != "APPROVED"
+                or not grant.get("grant_ref")
+                or not grant.get("reviewer_id")
+                or not grant.get("author_id")
+                or str(grant["reviewer_id"]).lower() == str(grant["author_id"]).lower()
+                or not att.get("attestation_ref")
+            ):
+                raise ValueError(f"UNAUTHENTICATED_CANONICAL_RECORD: {rel_path}")
+            if promotion_seal_key is not None and not verify_hmac_seal(rec, promotion_seal_key):
+                raise ValueError(f"CANONICAL_PROMOTION_SEAL_INVALID: {rel_path}")
+
             body_lines = [
                 f"[{item['kind']}] {item['text']}"
                 for item in rec.get("records", [])
             ]
-            self.ingest_record(
+            self._store_record(
                 record_id=rec["id"],
                 repository=rec["repository"],
                 subject_key=rec.get("subject_key") or rec["id"],
@@ -346,6 +442,7 @@ class EpisodicIndex:
             "rebuilt": True,
             "repository": repository.lower(),
             "records_indexed": loaded,
+            "promotion_seals_verified": promotion_seal_key is not None,
             "index_path": str(self.db_path),
             "authoritative": False,
         }
@@ -393,7 +490,6 @@ class EpisodicIndex:
 
         ranked: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
-            # FTS5 bm25() returns negative values (more negative = better match).
             lexical_score = -float(row["bm25_rank"])
             trust_bonus = TRUST_TIERS.get(row["trust_tier"], 0.0)
             combined_score = round(lexical_score + trust_bonus, 4)

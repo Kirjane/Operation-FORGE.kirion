@@ -1,10 +1,8 @@
 'use strict';
 
 // Rebuildable, repo-isolated BM25 episodic index for Forge Second Brain MCP.
-// Git-backed approved memory (`memory/records/*.json`) is authoritative; this local
-// index file is strictly disposable and reconstructible on any fresh checkout.
-// Adapted ranking & bounded-excerpt concepts from NousResearch/hermes-agent @ c78e1bda
-// (tools/session_search_tool.py, MIT License — see .forge/THIRD_PARTY_NOTICES.md).
+// FEI-NX-02: Public caller ingestion (`ingestEpisode`) can NEVER set `APPROVED_CANONICAL`;
+// canonical trust is derived strictly from verified Git memory (`rebuildFromGitMemory`).
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -19,6 +17,7 @@ const TRUST_WEIGHTS = {
   UNVERIFIED_EPISODE: 0.5,
   AUTOMATED_NOISE: -1.5,
 };
+const CALLER_ALLOWED_TRUST_TIERS = new Set(['VERIFIED_EPISODE', 'UNVERIFIED_EPISODE', 'AUTOMATED_NOISE']);
 const DEMOTED_SOURCES = new Set(['cron', 'automated_noise', 'bulk_log']);
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
@@ -66,6 +65,8 @@ function readIndex(stateDirectory, repository) {
   if (!fs.existsSync(file)) {
     return { schema_version: 1, repository: repository.toLowerCase(), authoritative: false, documents: {} };
   }
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error('SYMLINK_OR_JUNCTION_DENIED: episodic index');
   const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (parsed.repository !== repository.toLowerCase()) throw new Error('EPISODIC_INDEX_REPO_MISMATCH');
   return parsed;
@@ -95,20 +96,20 @@ function ingestEpisode(episode, { stateDirectory, allowedRepositories }) {
     throw new Error('INVALID_CANDIDATE_SHA');
   }
   const trustTier = episode.trust_tier || 'UNVERIFIED_EPISODE';
-  if (!(trustTier in TRUST_WEIGHTS)) throw new Error(`INVALID_TRUST_TIER: ${trustTier}`);
+  // FEI-NX-02: Caller-supplied episodic records can NEVER elevate themselves to APPROVED_CANONICAL!
+  if (trustTier === 'APPROVED_CANONICAL') {
+    throw new Error('CANONICAL_TRUST_ELEVATION_DENIED: callers cannot assert APPROVED_CANONICAL on episodic ingestion');
+  }
+  if (!CALLER_ALLOWED_TRUST_TIERS.has(trustTier)) throw new Error(`INVALID_TRUST_TIER: ${trustTier}`);
+
   const sourceKind = episode.source_kind || 'session_summary';
-  const effectiveTrust = DEMOTED_SOURCES.has(sourceKind) && trustTier !== 'APPROVED_CANONICAL'
-    ? 'AUTOMATED_NOISE'
-    : trustTier;
+  const effectiveTrust = DEMOTED_SOURCES.has(sourceKind) ? 'AUTOMATED_NOISE' : trustTier;
   const status = episode.status || 'ACTIVE';
   if (!['ACTIVE', 'SUPERSEDED', 'REVOKED', 'ARCHIVED'].includes(status)) throw new Error(`INVALID_STATUS: ${status}`);
 
   const redTitle = redactSensitiveValue(String(episode.title || '').slice(0, 400));
   const redBody = redactSensitiveValue(String(episode.body || '').slice(0, 8000));
   const threats = scanThreats(`${redTitle.value}\n${redBody.value}`, 'strict');
-  if (threats.length > 0 && effectiveTrust === 'APPROVED_CANONICAL') {
-    throw new Error(`THREAT_IN_CANONICAL_RECORD: ${threats[0]}`);
-  }
 
   const createdMs = parseTimeBound(episode.created_at || new Date().toISOString());
   const recordId = episode.record_id || `ep-${sha256(canonicalJson({ repo, title: redTitle.value, body: redBody.value, sha: episode.candidate_sha })).slice(0, 16)}`;
@@ -146,22 +147,33 @@ function ingestEpisode(episode, { stateDirectory, allowedRepositories }) {
   };
 }
 
-function rebuildFromGitMemory(repoRoot, { repository, allowedRepositories, allowedRepoRoots, stateDirectory, targetSubdir = 'memory' }) {
+function rebuildFromGitMemory(repoRoot, {
+  repository,
+  allowedRepositories,
+  allowedRepoRoots = null,
+  authorityHost = null,
+  stateDirectory,
+  targetSubdir = 'memory',
+  requirePromotionSeal = Boolean(authorityHost),
+}) {
   const repo = String(repository || '').toLowerCase();
-  if (!Array.isArray(allowedRepositories) || !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
+  if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
     throw new Error('REPOSITORY_NOT_ALLOWED');
   }
   const loaded = loadApprovedRepositoryMemory(repoRoot, {
     repository: repo,
+    authorityHost,
     allowedRepoRoots,
     includeSuperseded: true,
     targetSubdir,
+    requirePromotionSeal,
   });
   const fresh = {
     schema_version: 1,
     repository: repo,
     authoritative: false,
     rebuilt_from_git_head: loaded.observed_head,
+    promotion_seals_verified: loaded.promotion_seals_verified,
     updated_at: new Date().toISOString(),
     documents: {},
   };
@@ -193,6 +205,7 @@ function rebuildFromGitMemory(repoRoot, { repository, allowedRepositories, allow
     repository: repo,
     observed_head: loaded.observed_head,
     records_indexed: Object.keys(fresh.documents).length,
+    promotion_seals_verified: loaded.promotion_seals_verified,
     index_path: indexPath,
   };
 }
@@ -200,7 +213,7 @@ function rebuildFromGitMemory(repoRoot, { repository, allowedRepositories, allow
 function searchEpisodicMemory(query, { repository, allowedRepositories, stateDirectory, limit = 8, includeSuperseded = false, after = null, before = null, maxExcerptChars = 600 }) {
   const repo = String(repository || '').toLowerCase();
   if (!REPO_PATTERN.test(repo)) throw new Error('INVALID_REPOSITORY');
-  if (!Array.isArray(allowedRepositories) || !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
+  if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
     throw new Error('REPOSITORY_NOT_ALLOWED');
   }
   const qTokens = [...new Set(tokenize(query))];
@@ -220,7 +233,6 @@ function searchEpisodicMemory(query, { repository, allowedRepositories, stateDir
     return true;
   });
 
-  // Compute BM25 over candidate set
   const N = Math.max(1, candidates.length);
   const avgdl = candidates.reduce((acc, d) => acc + Math.max(1, d.tokens.length), 0) / N;
   const df = new Map();

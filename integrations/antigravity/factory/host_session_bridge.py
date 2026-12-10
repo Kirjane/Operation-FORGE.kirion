@@ -172,7 +172,7 @@ class HostSessionBridge:
         return json.loads(sf.read_text(encoding="utf-8"))
 
     def validate_effect_scope(self, session_id: str, target_rel_path: str, *, actor_id: str) -> dict[str, Any]:
-        """Enforce per-effect write fence inside bound worktree and allowed paths."""
+        """Enforce per-effect write fence inside bound worktree and refuse symlinks/junctions on every segment."""
         session = self._load_session(session_id)
         if actor_id.strip() != session["actor_id"]:
             raise AuthorityError("EFFECT_ACTOR_MISMATCH")
@@ -182,11 +182,18 @@ class HostSessionBridge:
         if _is_constitutional_target(norm):
             raise AuthorityError(f"CONSTITUTIONAL_WRITE_DENIED: {norm}")
         wt = Path(session["worktree_root"]).resolve()
+        # Walk every path component from worktree root to target to reject symlinks & Windows junctions
+        cur = wt
+        for part in norm.split("/"):
+            cur = cur / part
+            if cur.exists() or cur.is_symlink():
+                if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                    raise AuthorityError("EFFECT_SYMLINK_TARGET_DENIED")
+                if not _is_within(cur.resolve(), wt):
+                    raise AuthorityError("EFFECT_PATH_ESCAPES_WORKTREE")
         abs_target = (wt / norm).resolve()
         if not _is_within(abs_target, wt):
             raise AuthorityError("EFFECT_PATH_ESCAPES_WORKTREE")
-        if abs_target.is_symlink():
-            raise AuthorityError("EFFECT_SYMLINK_TARGET_DENIED")
 
         allowed = session["allowed_write_paths"]
         permitted = any(

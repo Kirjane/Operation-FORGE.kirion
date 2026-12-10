@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { sha256 } = require('../lib/io.js');
+const { signAuthorityEnvelope } = require('../lib/memory-authority.js');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const serverScript = path.resolve(here, '..', 'mcp', 'server.mjs');
@@ -90,193 +92,306 @@ function startStdioMcpClient(envOverrides) {
   return { request, notify, close, getStderr: () => stderr };
 }
 
-test('Q-10: real MCP stdio client/server transport lists and invokes all converged experiential tools', { skip: !fs.existsSync(mcpDepsPath) }, async () => {
-  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mcp-repo-'));
+test('FEI-NX-03: adversarial & positive MCP stdio transport proof with authentic HMAC server authority', { skip: !fs.existsSync(mcpDepsPath) }, async () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mcp-repo-a-'));
+  const otherRepoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mcp-repo-b-'));
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mcp-state-'));
   const repoName = 'Kirjane/Mcp-Target';
-  let client;
+  const otherRepoName = 'Kirjane/Mcp-Other';
+  const key = crypto.randomBytes(32);
+  const keyFile = path.join(stateDir, 'authority.key');
+  const policyFile = path.join(stateDir, 'authority-policy.json');
+  fs.writeFileSync(keyFile, key);
+
+  let writerClient;
+  let noxClient;
   try {
-    git(repoRoot, ['init', '-b', 'main']);
-    fs.mkdirSync(path.join(repoRoot, 'memory', 'records'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, 'memory', 'README.md'), '# Target Memory\n', 'utf8');
-    git(repoRoot, ['add', '.']);
-    git(repoRoot, ['commit', '-m', 'chore: init']);
-    git(repoRoot, ['checkout', '-b', 'feat/mcp-proof']);
+    for (const [dir, branch] of [[repoRoot, 'feat/mcp-proof'], [otherRepoRoot, 'feat/other']]) {
+      git(dir, ['init', '-b', 'main']);
+      fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Constitution\nNo self-approval.\n', 'utf8');
+      fs.mkdirSync(path.join(dir, 'memory', 'records'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'memory', 'README.md'), '# Target Memory\n', 'utf8');
+      git(dir, ['add', '.']);
+      git(dir, ['commit', '-m', 'chore: init']);
+      git(dir, ['checkout', '-b', branch]);
+    }
     const head = git(repoRoot, ['rev-parse', 'HEAD']);
 
-    client = startStdioMcpClient({
+    const writePolicy = payloadOverrides => {
+      const now = Date.now();
+      const payload = {
+        version: 1,
+        issued_at: now - 1000,
+        expires_at: now + 3600_000,
+        actors: [
+          { actor_id: 'antigravity-writer', roles: ['Code Writer'], revoked: false },
+          { actor_id: 'kirion-nox', roles: ['Reviewer'], revoked: false },
+          { actor_id: 'engineer-kirch', roles: ['TechnicalAuthority'], revoked: false },
+        ],
+        revoked_actors: [],
+        revoked_grants: ['GRANT-REVOKED'],
+        repo_bindings: [
+          { repository: repoName, repo_root: repoRoot, revoked: false },
+          { repository: otherRepoName, repo_root: otherRepoRoot, revoked: false },
+        ],
+        source_attestations: [],
+        promotion_grants: [],
+        mission_obligations: [{
+          mission_id: 'FEI-NX-TRANSPORT',
+          repository: repoName,
+          mission_state: 'ADVERSARIAL_MCP_PROOF',
+          expected_head_sha: head,
+          authority_rules: ['Engineer Kirch is technical authority', 'No self-approval'],
+          safety_constraints: ['No protected branch mutation'],
+          open_blockers: ['Pending independent Nox review'],
+          evidence_links: ['https://github.com/Kirjane/Operation-FORGE.kirion/issues/44'],
+          constitutional_files: ['AGENTS.md'],
+          revoked: false,
+        }],
+        ...payloadOverrides,
+      };
+      fs.writeFileSync(policyFile, JSON.stringify(signAuthorityEnvelope(payload, key), null, 2) + '\n', 'utf8');
+    };
+    writePolicy({});
+
+    const baseEnv = {
       PSB_HARNESS_SESSION_KEY: 'test-signing-key-for-mcp-stdio-transport-proof-32b',
       PSB_HARNESS_STATE_DIR: stateDir,
-      PSB_MEMORY_ALLOWED_REPOSITORIES: repoName,
-      PSB_HARNESS_ALLOWED_REPO_ROOTS: repoRoot,
+      PSB_MEMORY_ALLOWED_REPOSITORIES: `${repoName},${otherRepoName}`,
+      PSB_HARNESS_ALLOWED_REPO_ROOTS: `${repoRoot}${path.delimiter}${otherRepoRoot}`,
+      PSB_MEMORY_AUTHORITY_FILE: policyFile,
+      PSB_MEMORY_AUTHORITY_KEY_FILE: keyFile,
+    };
+
+    // --- SESSION 1: Writer session (antigravity-writer) ---
+    writerClient = startStdioMcpClient({ ...baseEnv, PSB_AUTHENTICATED_ACTOR_ID: 'antigravity-writer' });
+    await writerClient.request('initialize', {
+      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'writer-client', version: '1.0.0' },
     });
+    writerClient.notify('notifications/initialized', {});
 
-    const init = await client.request('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'forge-qualification-client', version: '1.0.0' },
-    });
-    assert.equal(init.serverInfo.name, 'project-second-brain-cognition-harness');
-    client.notify('notifications/initialized', {});
+    const listed = await writerClient.request('tools/list', {});
+    assert.equal(listed.tools.length, 17);
 
-    // 1. Verify all 16 tools are exposed over real MCP stdio
-    const listed = await client.request('tools/list', {});
-    const toolNames = listed.tools.map(t => t.name).sort();
-    for (const expected of [
-      'second_brain_doctor',
-      'second_brain_handback_capture',
-      'second_brain_memory_recall',
-      'second_brain_memory_reconstruct',
-      'second_brain_memory_promote',
-      'second_brain_experience_distill',
-      'second_brain_skill_propose',
-      'second_brain_context_compact',
-    ]) {
-      assert.ok(toolNames.includes(expected), `missing MCP tool: ${expected}`);
-    }
-    assert.equal(toolNames.length, 16);
-
-    // 2. Capture handback over MCP stdio
-    const capRes = await client.request('tools/call', {
+    // ADVERSARIAL 1: Author substitution refused at capture time!
+    const subAuthorCap = await writerClient.request('tools/call', {
       name: 'second_brain_handback_capture',
       arguments: {
-        repository: repoName,
-        issue: '44',
-        comment: '888',
-        source_updated_at: '2026-12-10T13:00:00Z',
-        candidate_sha: head,
-        subject_key: 'mcp:stdio-proof',
-        author_id: 'antigravity-writer',
-        records: [{ kind: 'DECISION', text: 'On-demand stdio MCP server requires no persistent Hermes daemon.' }],
+        repository: repoName, issue: '44', comment: '801', source_updated_at: '2026-12-10T13:00:00Z',
+        candidate_sha: head, author_id: 'impersonated-author',
+        records: [{ kind: 'DECISION', text: 'Attempt author substitution.' }],
+      },
+    });
+    assert.equal(subAuthorCap.isError, true);
+    assert.match(subAuthorCap.structuredContent.error, /AUTHOR_SUBSTITUTION_DENIED/);
+
+    // Genuine capture binds author_id immutably to antigravity-writer
+    const capRes = await writerClient.request('tools/call', {
+      name: 'second_brain_handback_capture',
+      arguments: {
+        repository: repoName, issue: '44', comment: '888', source_updated_at: '2026-12-10T13:00:00Z',
+        candidate_sha: head, subject_key: 'mcp:authentic-authority',
+        records: [{ kind: 'DECISION', text: 'Server-side HMAC authority verifies promotion grants over stdio MCP.' }],
       },
     });
     assert.ok(!capRes.isError, JSON.stringify(capRes));
-    assert.equal(capRes.structuredContent.created, true);
-    assert.equal(capRes.structuredContent.candidate.canonical_memory_mutated, false);
+    const candidate = capRes.structuredContent.candidate;
+    assert.equal(candidate.author_id, 'antigravity-writer');
 
-    // 3. Self-approval refused over MCP stdio even on verified candidate
-    const verifiedCandidate = {
-      ...capRes.structuredContent.candidate,
-      source_verified: true,
-      source_attestation: { attestation_ref: 'att-44-888', verified_at: '2026-12-10T13:01:00Z', verifier: 'test-attester', git_object_type: 'commit' },
-    };
-    const selfPromote = await client.request('tools/call', {
+    // ADVERSARIAL 2: Writer attempting self-approval over MCP stdio is REFUSED
+    writePolicy({
+      source_attestations: [{
+        candidate_id: candidate.id, repository: candidate.source.repository, issue: '44', comment: '888',
+        source_updated_at: '2026-12-10T13:00:00Z', candidate_sha: head, payload_sha256: candidate.payload_sha256,
+        attestation_ref: 'att-44-888', revoked: false,
+      }],
+      promotion_grants: [{
+        grant_ref: 'GRANT-SELF', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+        repository: candidate.source.repository, expected_base_sha: head,
+        reviewer_id: 'antigravity-writer', author_id: 'antigravity-writer', decision: 'APPROVED', revoked: false,
+        expires_at: Date.now() + 3600_000,
+      }],
+    });
+    const selfPromote = await writerClient.request('tools/call', {
       name: 'second_brain_memory_promote',
-      arguments: {
-        repo_path: repoRoot,
-        expected_base_sha: head,
-        candidate: verifiedCandidate,
-        authority_grant: {
-          grant_ref: 'GRANT-SELF',
-          reviewer_id: 'antigravity-writer',
-          author_id: 'antigravity-writer',
-          decision: 'APPROVED',
-        },
-      },
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-SELF' },
     });
     assert.equal(selfPromote.isError, true);
     assert.match(selfPromote.structuredContent.error, /SELF_APPROVAL_DENIED/);
+    await writerClient.close();
+    writerClient = null;
 
-    // 4. Independent non-author promotion succeeds on isolated branch
-    const goodPromote = await client.request('tools/call', {
+    // --- SESSION 2: Independent Reviewer session (kirion-nox) ---
+    noxClient = startStdioMcpClient({ ...baseEnv, PSB_AUTHENTICATED_ACTOR_ID: 'kirion-nox' });
+    await noxClient.request('initialize', {
+      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'nox-client', version: '1.0.0' },
+    });
+    noxClient.notify('notifications/initialized', {});
+
+    // ADVERSARIAL 3: Missing / fabricated source attestation refused
+    writePolicy({
+      source_attestations: [],
+      promotion_grants: [{
+        grant_ref: 'GRANT-NOX-44', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+        repository: candidate.source.repository, expected_base_sha: head,
+        reviewer_id: 'kirion-nox', author_id: 'antigravity-writer', decision: 'APPROVED', revoked: false,
+        expires_at: Date.now() + 3600_000,
+      }],
+    });
+    const noAtt = await noxClient.request('tools/call', {
       name: 'second_brain_memory_promote',
-      arguments: {
-        repo_path: repoRoot,
-        expected_base_sha: head,
-        candidate: verifiedCandidate,
-        authority_grant: {
-          grant_ref: 'GRANT-NOX-44',
-          reviewer_id: 'kirion-nox',
-          author_id: 'antigravity-writer',
-          decision: 'APPROVED',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-NOX-44' },
+    });
+    assert.equal(noAtt.isError, true);
+    assert.match(noAtt.structuredContent.error, /SOURCE_ATTESTATION_MISSING_OR_INVALID/);
+
+    // Configure full policy with valid + adversarial grants
+    writePolicy({
+      source_attestations: [{
+        candidate_id: candidate.id, repository: candidate.source.repository, issue: '44', comment: '888',
+        source_updated_at: '2026-12-10T13:00:00Z', candidate_sha: head, payload_sha256: candidate.payload_sha256,
+        attestation_ref: 'att-44-888', revoked: false,
+      }],
+      promotion_grants: [
+        {
+          grant_ref: 'GRANT-NOX-44', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+          repository: candidate.source.repository, expected_base_sha: head,
+          reviewer_id: 'kirion-nox', author_id: 'antigravity-writer', decision: 'APPROVED', revoked: false,
+          expires_at: Date.now() + 3600_000,
         },
-      },
+        {
+          grant_ref: 'GRANT-REVOKED', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+          repository: candidate.source.repository, expected_base_sha: head,
+          reviewer_id: 'kirion-nox', author_id: 'antigravity-writer', decision: 'APPROVED', revoked: true,
+          expires_at: Date.now() + 3600_000,
+        },
+        {
+          grant_ref: 'GRANT-IMPERSONATE', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+          repository: candidate.source.repository, expected_base_sha: head,
+          reviewer_id: 'engineer-kirch', author_id: 'antigravity-writer', decision: 'APPROVED', revoked: false,
+          expires_at: Date.now() + 3600_000,
+        },
+        {
+          grant_ref: 'GRANT-WRONG-AUTHOR', candidate_id: candidate.id, payload_sha256: candidate.payload_sha256,
+          repository: candidate.source.repository, expected_base_sha: head,
+          reviewer_id: 'kirion-nox', author_id: 'substituted-author', decision: 'APPROVED', revoked: false,
+          expires_at: Date.now() + 3600_000,
+        },
+      ],
+    });
+
+    // ADVERSARIAL 4: Forged grant ref refused
+    const forgedGrant = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-FORGED-999' },
+    });
+    assert.equal(forgedGrant.isError, true);
+    assert.match(forgedGrant.structuredContent.error, /GRANT_NOT_FOUND_OR_FORGED/);
+
+    // ADVERSARIAL 5: Revoked grant refused
+    const revokedGrant = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-REVOKED' },
+    });
+    assert.equal(revokedGrant.isError, true);
+    assert.match(revokedGrant.structuredContent.error, /GRANT_REVOKED/);
+
+    // ADVERSARIAL 6: Reviewer impersonation refused (kirion-nox invoking engineer-kirch's grant)
+    const impGrant = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-IMPERSONATE' },
+    });
+    assert.equal(impGrant.isError, true);
+    assert.match(impGrant.structuredContent.error, /REVIEWER_IMPERSONATION_DENIED/);
+
+    // ADVERSARIAL 7: Substituted author in grant refused
+    const wrongAuthor = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-WRONG-AUTHOR' },
+    });
+    assert.equal(wrongAuthor.isError, true);
+    assert.match(wrongAuthor.structuredContent.error, /GRANT_AUTHOR_MISMATCH/);
+
+    // ADVERSARIAL 8: Cross-project worktree path substitution refused
+    const crossRepo = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: otherRepoRoot, expected_base_sha: head, grant_ref: 'GRANT-NOX-44' },
+    });
+    assert.equal(crossRepo.isError, true);
+    assert.match(crossRepo.structuredContent.error, /REPO_WORKTREE_BINDING_MISMATCH/);
+
+    // ADVERSARIAL 9: Modified reviewed payload on disk refused
+    const candFile = path.join(stateDir, 'handback-candidates', `${candidate.id}.json`);
+    const origCandRaw = fs.readFileSync(candFile, 'utf8');
+    const tamperedCand = JSON.parse(origCandRaw);
+    tamperedCand.records[0].text = 'Silently modified after Nox review!';
+    fs.writeFileSync(candFile, JSON.stringify(tamperedCand, null, 2) + '\n', 'utf8');
+    const tamperedPromote = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-NOX-44' },
+    });
+    assert.equal(tamperedPromote.isError, true);
+    assert.match(tamperedPromote.structuredContent.error, /CANDIDATE_PAYLOAD_TAMPERED/);
+    // Restore original unmodified reviewed candidate
+    fs.writeFileSync(candFile, origCandRaw, 'utf8');
+
+    // POSITIVE: Genuine authenticated promotion succeeds & seals record
+    const goodPromote = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_promote',
+      arguments: { candidate_id: candidate.id, repository: repoName, repo_path: repoRoot, expected_base_sha: head, grant_ref: 'GRANT-NOX-44' },
     });
     assert.ok(!goodPromote.isError, JSON.stringify(goodPromote));
     assert.equal(goodPromote.structuredContent.promoted, true);
+    assert.match(goodPromote.structuredContent.record.promotion_seal_mac, /^[a-f0-9]{64}$/);
 
-    // 5. Rebuild episodic index & recall over MCP stdio
-    const recallRes = await client.request('tools/call', {
-      name: 'second_brain_memory_recall',
-      arguments: {
-        repository: repoName,
-        repo_path: repoRoot,
-        rebuild_from_git: true,
-        query: 'persistent Hermes daemon',
-      },
-    });
-    assert.ok(!recallRes.isError, JSON.stringify(recallRes));
-    assert.equal(recallRes.structuredContent.rebuild.records_indexed, 1);
-    assert.equal(recallRes.structuredContent.search.hit_count, 1);
-
-    // 6. Fresh-session reconstruction over MCP stdio
-    const reconRes = await client.request('tools/call', {
+    // ADVERSARIAL 10: Caller attempting obsolete SHA or omitted obligations on reconstruct FAILS CLOSED
+    const badObl = await noxClient.request('tools/call', {
       name: 'second_brain_memory_reconstruct',
       arguments: {
-        repository: repoName,
-        repo_path: repoRoot,
-        query: 'stdio MCP',
-        obligations: {
-          authority_rules: ['No self-approval'],
-          mission_state: 'ACTIVE: MCP stdio qualification',
-          source_sha: head,
-          safety_constraints: ['No protected ref mutation'],
-          open_blockers: ['Pending Nox review'],
-          evidence_links: ['https://github.com/Kirjane/Operation-FORGE.kirion/issues/44'],
-        },
+        repository: repoName, repo_path: repoRoot,
+        caller_obligations: { source_sha: 'f'.repeat(40) },
       },
+    });
+    assert.equal(badObl.isError, true);
+    assert.match(badObl.structuredContent.error, /OBLIGATION_SOURCE_SHA_OBSOLETE_OR_MISMATCH/);
+
+    // POSITIVE: Authority-derived fresh-session reconstruction succeeds over MCP stdio
+    const reconRes = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_reconstruct',
+      arguments: { repository: repoName, repo_path: repoRoot, query: 'HMAC authority' },
     });
     assert.ok(!reconRes.isError, JSON.stringify(reconRes));
-    assert.equal(reconRes.structuredContent.manifest.obligations_verified, true);
-    assert.match(reconRes.structuredContent.compacted_context, /On-demand stdio MCP server/);
+    assert.equal(reconRes.structuredContent.manifest.obligations_authority_verified, true);
+    assert.equal(reconRes.structuredContent.manifest.obligations_provenance, 'AUTHORITY_DERIVED');
+    assert.equal(reconRes.structuredContent.promotion_seals_verified, true);
 
-    // 7. Experience distillation & skill diff proposal over MCP stdio
-    const distRes = await client.request('tools/call', {
-      name: 'second_brain_experience_distill',
+    // ADVERSARIAL 11: Standalone compactor rejects caller-supplied APPROVED_CANONICAL (schema validation) and never claims authority_verified
+    const nonAuthCompact = await noxClient.request('tools/call', {
+      name: 'second_brain_context_compact',
       arguments: {
-        session_id: 'mcp-sess-1',
-        mission_id: 'M-MCP-1',
-        repository: repoName,
-        observed_sha: head,
-        author_id: 'antigravity-writer',
-        observations: [{
-          failure_signature: 'MISSING_STDIO_FRAMING',
-          root_cause: 'Banner printed to stdout corrupted MCP JSON-RPC framing.',
-          proposed_guidance: 'Write all server diagnostics strictly to stderr.',
-          discriminating_test_name: 'test_mcp_stdio_framing',
-          target_skill_name: 'kirion-testing',
-        }],
+        obligations: {
+          authority_rules: ['Rule'], mission_state: 'S', source_sha: head,
+          safety_constraints: ['Safe'], open_blockers: [], evidence_links: [],
+        },
+        items: [{ id: 'ep-1', body: 'Unverified note', trust_tier: 'UNVERIFIED_EPISODE' }],
       },
     });
-    assert.ok(!distRes.isError, JSON.stringify(distRes));
-    assert.equal(distRes.structuredContent.receipt.outcome, 'PROPOSALS_EMITTED');
-    assert.equal(distRes.structuredContent.receipt.canonical_memory_mutated, false);
+    assert.ok(!nonAuthCompact.isError, JSON.stringify(nonAuthCompact));
+    assert.equal(nonAuthCompact.structuredContent.manifest.obligations_authority_verified, false);
+    assert.equal(nonAuthCompact.structuredContent.manifest.obligations_provenance, 'CALLER_SUPPLIED_UNVERIFIED');
 
-    const baseSkill = '---\nname: kirion-testing\ndescription: Testing\n---\nKeep stdout clean.\n';
-    const baseHash = sha256(baseSkill);
-    const skillRes = await client.request('tools/call', {
-      name: 'second_brain_skill_propose',
-      arguments: {
-        skill_id: 'kirion-testing',
-        baseline_path: '.agents/skills/kirion-testing/SKILL.md',
-        baseline_commit_sha: head,
-        baseline_blob_sha: 'd'.repeat(40),
-        baseline_sha256: baseHash,
-        baseline_content: baseSkill,
-        proposed_content: baseSkill + 'Route all MCP diagnostics to stderr.\n',
-        read_verified_sha256: baseHash,
-        author_id: 'antigravity-writer',
-        mission_id: 'M-MCP-1',
-        observed_sha: head,
-        rationale: 'Prevent MCP stdio protocol corruption.',
-        discriminating_test_name: 'test_mcp_stdio_framing',
-      },
+    // Also confirm recovery tool responds cleanly on bound worktree
+    const recTool = await noxClient.request('tools/call', {
+      name: 'second_brain_memory_recover',
+      arguments: { repository: repoName, repo_path: repoRoot },
     });
-    assert.ok(!skillRes.isError, JSON.stringify(skillRes));
-    assert.equal(skillRes.structuredContent.canonical_arsenal_mutated, false);
+    assert.ok(!recTool.isError, JSON.stringify(recTool));
+    assert.equal(recTool.structuredContent.pending_found, 0);
   } finally {
-    if (client) await client.close();
+    if (writerClient) await writerClient.close();
+    if (noxClient) await noxClient.close();
     fs.rmSync(repoRoot, { recursive: true, force: true });
+    fs.rmSync(otherRepoRoot, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

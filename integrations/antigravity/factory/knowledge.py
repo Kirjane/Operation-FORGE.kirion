@@ -3,12 +3,88 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import hmac
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
+
+HEX64_RE_CHARS = frozenset("0123456789abcdef")
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+class SignedAuthorityGrantVerifier:
+    """Server-side HMAC-SHA256 verifier for independent review dispositions & skill approvals.
+
+    Mirrors Forge's signed host-policy pattern (second-brain/tools/harness/lib/fci/host-policy.js):
+    never trusts caller-asserted reviewer identities, grant strings, or approval booleans.
+    """
+
+    def __init__(self, key: bytes, *, revoked_grants: set[str] | None = None, revoked_actors: set[str] | None = None) -> None:
+        if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
+            raise AuthorityError("AUTHORITY_SIGNING_KEY_MIN_32_BYTES")
+        self._key = bytes(key)
+        self._revoked_grants = set(revoked_grants or set())
+        self._revoked_actors = {a.lower() for a in (revoked_actors or set())}
+
+    def sign_grant(self, payload: dict[str, Any]) -> dict[str, Any]:
+        mac_hex = hmac.new(self._key, _canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
+        return {"payload": payload, "mac": mac_hex}
+
+    def verify_grant(
+        self,
+        envelope: dict[str, Any],
+        *,
+        expected_proposal_id: str,
+        expected_proposal_sha256: str,
+        immutable_author_id: str,
+        authenticated_actor_id: str,
+    ) -> dict[str, Any]:
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), dict):
+            raise AuthorityError("SIGNED_GRANT_ENVELOPE_REQUIRED")
+        mac_hex = envelope.get("mac")
+        if not isinstance(mac_hex, str) or len(mac_hex) != 64 or not set(mac_hex) <= HEX64_RE_CHARS:
+            raise AuthorityError("SIGNED_GRANT_MAC_INVALID")
+        payload = envelope["payload"]
+        expected_mac = hmac.new(self._key, _canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(mac_hex, expected_mac):
+            raise AuthorityError("SIGNED_GRANT_FORGED_OR_TAMPERED")
+
+        now_s = int(time.time())
+        issued_at = payload.get("issued_at")
+        expires_at = payload.get("expires_at")
+        if not isinstance(issued_at, int) or not isinstance(expires_at, int) or issued_at > now_s or expires_at <= now_s:
+            raise AuthorityError("SIGNED_GRANT_EXPIRED_OR_UNVALIDATED_TIME")
+        grant_ref = str(payload.get("grant_ref") or "").strip()
+        if not grant_ref or payload.get("revoked") is True or grant_ref in self._revoked_grants:
+            raise AuthorityError("SIGNED_GRANT_REVOKED_OR_MISSING_REF")
+
+        if payload.get("proposal_id") != expected_proposal_id:
+            raise AuthorityError("GRANT_PROPOSAL_ID_MISMATCH")
+        if payload.get("proposal_sha256") != expected_proposal_sha256:
+            raise AuthorityError("GRANT_PAYLOAD_MISMATCH")
+
+        grant_author = str(payload.get("author_id") or "").strip()
+        if not immutable_author_id or grant_author.lower() != immutable_author_id.strip().lower():
+            raise AuthorityError("GRANT_AUTHOR_MISMATCH")
+
+        reviewer_id = str(payload.get("reviewer_id") or "").strip()
+        auth_actor = str(authenticated_actor_id or "").strip()
+        if not reviewer_id or not auth_actor:
+            raise AuthorityError("AUTHENTICATED_REVIEWER_REQUIRED")
+        if reviewer_id.lower() in self._revoked_actors or auth_actor.lower() in self._revoked_actors:
+            raise AuthorityError("ACTOR_REVOKED")
+        if reviewer_id.lower() == immutable_author_id.strip().lower() or auth_actor.lower() == immutable_author_id.strip().lower():
+            raise AuthorityError("SELF_APPROVAL_DENIED")
+        if auth_actor.lower() != reviewer_id.lower():
+            raise AuthorityError("REVIEWER_IMPERSONATION_DENIED")
+        return dict(payload)
 
 CONSTITUTIONAL_TARGETS = (
     "AGENTS.md",
@@ -262,34 +338,43 @@ class KnowledgeManager:
         self,
         proposal_id: str,
         *,
-        reviewer_id: str,
+        authenticated_actor_id: str,
         decision: str,
         rationale: str,
-        grant_ref: str | None = None,
+        signed_grant_envelope: dict[str, Any],
+        authority_verifier: SignedAuthorityGrantVerifier,
     ) -> dict[str, Any]:
-        """Record an independent non-author disposition (never self-approves or mutates doctrine)."""
+        """Record an authenticated non-author disposition (never trusts caller strings or booleans)."""
+        if not isinstance(authority_verifier, SignedAuthorityGrantVerifier):
+            raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("VERIFIED_FOR_PROMOTION", "REJECTED", "DEFERRED"):
             raise AuthorityError(f"Invalid proposal disposition: {decision!r}")
-        if not isinstance(reviewer_id, str) or not reviewer_id.strip():
-            raise AuthorityError("REVIEWER_ID_REQUIRED")
         proposals_dir = (self.knowledge_dir / "proposals").resolve()
         proposal_path = (proposals_dir / f"{proposal_id}.json").resolve()
         proposal_path.relative_to(proposals_dir)
-        if not proposal_path.is_file():
+        if not proposal_path.is_file() or proposal_path.is_symlink():
             raise AuthorityError(f"Unknown lesson proposal: {proposal_id!r}")
-        proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
-        author_id = str(proposal.get("author_id") or "").strip()
-        if author_id and reviewer_id.strip().lower() == author_id.lower():
-            raise AuthorityError("SELF_APPROVAL_DENIED")
-        if decision == "VERIFIED_FOR_PROMOTION" and (not isinstance(grant_ref, str) or not grant_ref.strip()):
-            raise AuthorityError("AUTHORITY_GRANT_REF_REQUIRED")
+        raw = proposal_path.read_text(encoding="utf-8")
+        proposal = json.loads(raw)
+        proposal_sha256 = hashlib.sha256(_canonical_json(proposal).encode("utf-8")).hexdigest()
+        immutable_author = str(proposal.get("author_id") or "").strip()
+        verified = authority_verifier.verify_grant(
+            signed_grant_envelope,
+            expected_proposal_id=proposal_id,
+            expected_proposal_sha256=proposal_sha256,
+            immutable_author_id=immutable_author,
+            authenticated_actor_id=authenticated_actor_id,
+        )
+        if verified.get("decision") != decision:
+            raise AuthorityError("GRANT_DECISION_MISMATCH")
 
         disposition = {
             "proposal_id": proposal_id,
+            "proposal_sha256": proposal_sha256,
             "decision": decision,
-            "reviewer_id": reviewer_id.strip(),
-            "author_id": author_id or None,
-            "grant_ref": grant_ref.strip() if isinstance(grant_ref, str) and grant_ref.strip() else None,
+            "reviewer_id": verified["reviewer_id"],
+            "author_id": immutable_author,
+            "grant_ref": verified["grant_ref"],
             "rationale": rationale.strip(),
             "canonical_memory_mutated": False,
             "doctrine_mutated": False,

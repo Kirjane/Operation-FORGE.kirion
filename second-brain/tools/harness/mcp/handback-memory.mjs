@@ -11,6 +11,7 @@ const repoPattern=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const subjectPattern=/^[a-z0-9][a-z0-9._:/-]{1,127}$/;
 const recordIdPattern=/^(?:mem|handback)-[a-f0-9]{16,32}$/;
 const actorPattern=/^[A-Za-z0-9][A-Za-z0-9._:@-]{1,127}$/;
+const candidateIdPattern=/^handback-[a-f0-9]{32}$/;
 const kinds=new Set(['DECISION','FAILURE','SUPERSESSION','NEXT_ACTION']);
 const digest=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -23,7 +24,13 @@ function boundedText(value){
   return value.trim();
 }
 
-export function buildHandbackCandidate(input,allowedRepositories){
+export function computeCandidatePayloadHash(candidate){
+  if(!candidate||typeof candidate!=='object') throw new Error('invalid candidate object');
+  const {payload_sha256,...body}=candidate;
+  return digest(body);
+}
+
+export function buildHandbackCandidate(input,allowedRepositories,{authenticatedActorId=null}={}){
   const {repository,issue,comment,source_updated_at,candidate_sha,records,subject_key,supersedes_id,author_id}=input;
   if(typeof repository!=='string'||!repoPattern.test(repository)||repository.split('/').some(p=>p==='.'||p==='..')) throw new Error('invalid repository');
   const repo=repository.toLowerCase();
@@ -34,7 +41,19 @@ export function buildHandbackCandidate(input,allowedRepositories){
   if(!Array.isArray(records)||!records.length||records.length>16) throw new Error('record count must be 1..16');
   if(subject_key!==undefined&&(typeof subject_key!=='string'||!subjectPattern.test(subject_key))) throw new Error('invalid subject_key');
   if(supersedes_id!==undefined&&(typeof supersedes_id!=='string'||!recordIdPattern.test(supersedes_id))) throw new Error('invalid supersedes_id');
-  if(author_id!==undefined&&(typeof author_id!=='string'||!actorPattern.test(author_id))) throw new Error('invalid author_id');
+
+  // FEI-NX-01: When an authenticated server actor is present, bind author_id immutably from it
+  // and refuse any attempt by a caller to substitute a different author_id.
+  let boundAuthor=author_id;
+  if(authenticatedActorId!==null&&authenticatedActorId!==undefined){
+    if(typeof authenticatedActorId!=='string'||!actorPattern.test(authenticatedActorId.trim())) throw new Error('invalid authenticated actor');
+    if(author_id!==undefined&&author_id.trim().toLowerCase()!==authenticatedActorId.trim().toLowerCase()){
+      throw new Error('AUTHOR_SUBSTITUTION_DENIED: caller author_id does not match authenticated actor');
+    }
+    boundAuthor=authenticatedActorId.trim();
+  }else if(boundAuthor!==undefined&&(typeof boundAuthor!=='string'||!actorPattern.test(boundAuthor))){
+    throw new Error('invalid author_id');
+  }
 
   const threatFindings=new Set();
   const normalized=records.map(r=>{
@@ -59,22 +78,18 @@ export function buildHandbackCandidate(input,allowedRepositories){
     candidate_sha,
     ...(subject_key?{subject_key}:{}),
     ...(supersedes_id?{supersedes_id}:{}),
-    ...(author_id?{author_id}:{}),
+    ...(boundAuthor?{author_id:boundAuthor,author_bound_by_server:Boolean(authenticatedActorId)}:{}),
     records:normalized,
-    review_status:allThreats.length?'QUARANTINED_FOR_REVIEW':'PENDING_HUMAN_REVIEW',
+    review_status:'PENDING_HUMAN_REVIEW',
     ...(allThreats.length?{quarantined:true,threat_findings:allThreats}:{quarantined:false,threat_findings:[]}),
     source_verified:false,
     canonical_memory_mutated:false
   };
-  // Preserve PR #43 review_status contract for non-strict instruction prose when queried by legacy callers:
-  // wait: keep review_status='PENDING_HUMAN_REVIEW' and expose quarantined=true + threat_findings separately so
-  // promotion gates fail closed while preserving backward-compatible handback capture status.
-  payload.review_status='PENDING_HUMAN_REVIEW';
   return {...payload,payload_sha256:digest(payload)};
 }
 
-export function captureHandback(input,{stateDirectory,allowedRepositories}){
-  const candidate=buildHandbackCandidate(input,allowedRepositories);
+export function captureHandback(input,{stateDirectory,allowedRepositories,authenticatedActorId=null}){
+  const candidate=buildHandbackCandidate(input,allowedRepositories,{authenticatedActorId});
   const dir=path.resolve(stateDirectory,'handback-candidates');
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   const file=path.join(dir,candidate.id+'.json');
@@ -89,6 +104,28 @@ export function captureHandback(input,{stateDirectory,allowedRepositories}){
       return {created:false,candidate:existing};
     }
   }finally{fs.unlinkSync(tmp);}
+}
+
+export function loadStoredHandbackCandidate(candidateId,{stateDirectory}){
+  if(typeof candidateId!=='string'||!candidateIdPattern.test(candidateId)){
+    throw new Error('INVALID_CANDIDATE_ID');
+  }
+  const dir=path.resolve(stateDirectory,'handback-candidates');
+  const file=path.join(dir,candidateId+'.json');
+  if(!fs.existsSync(file)) throw new Error(`UNKNOWN_HANDBACK_CANDIDATE: ${candidateId}`);
+  const st=fs.lstatSync(file);
+  if(!st.isFile()||st.isSymbolicLink()) throw new Error('CANDIDATE_FILE_CUSTODY_INVALID');
+  const candidate=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(candidate.id!==candidateId) throw new Error('CANDIDATE_ID_MISMATCH');
+  const recomputed=computeCandidatePayloadHash(candidate);
+  if(recomputed!==candidate.payload_sha256){
+    throw new Error('CANDIDATE_PAYLOAD_TAMPERED');
+  }
+  // Stored staging candidates are NEVER trusted as source_verified or canonically promoted.
+  if(candidate.source_verified!==false||candidate.canonical_memory_mutated!==false){
+    throw new Error('CANDIDATE_STATE_FORGERY_DETECTED');
+  }
+  return candidate;
 }
 
 export function buildCaptureFailureReceipt(input,error){

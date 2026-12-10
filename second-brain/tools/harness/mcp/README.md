@@ -140,6 +140,7 @@ The server rejects:
 - `second_brain_memory_recall`
 - `second_brain_memory_reconstruct`
 - `second_brain_memory_promote`
+- `second_brain_memory_recover`
 - `second_brain_experience_distill`
 - `second_brain_skill_propose`
 - `second_brain_context_compact`
@@ -159,14 +160,17 @@ Register over local stdio in any compatible MCP host (Antigravity, Codex, Claude
       "env": {
         "PSB_HARNESS_SESSION_KEY": "<high-entropy-secret>",
         "PSB_MEMORY_ALLOWED_REPOSITORIES": "Kirjane/Operation-FORGE.kirion",
-        "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>"
+        "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>",
+        "PSB_MEMORY_AUTHORITY_FILE": "<path-to-hmac-signed-authority-envelope.json>",
+        "PSB_MEMORY_AUTHORITY_KEY_FILE": "<path-to-server-held-32byte-key>",
+        "PSB_AUTHENTICATED_ACTOR_ID": "<server-bound-actor-id>"
       }
     }
   }
 }
 ```
 
-Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. Promotion into canonical Git memory always requires explicit non-author authority grants and fails closed on protected refs (`main`, `master`, `production`, `release/*`).
+Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. Promotion into canonical Git memory and fresh-session authoritative reconstruction fail closed unless the server-held HMAC-signed authority envelope (`PSB_MEMORY_AUTHORITY_FILE` + `PSB_MEMORY_AUTHORITY_KEY_FILE`) verifies actor identity, repository-to-worktree binding, source attestation, non-revoked grant bound to exact payload SHA-256, and non-protected branch state.
 
 ## ChatGPT integration boundary
 

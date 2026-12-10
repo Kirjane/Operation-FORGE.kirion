@@ -136,8 +136,37 @@ The server rejects:
 - `second_brain_session_advance`
 - `second_brain_session_refresh_target`
 - `second_brain_learning_candidate`
+- `second_brain_handback_capture`
+- `second_brain_memory_recall`
+- `second_brain_memory_reconstruct`
+- `second_brain_memory_promote`
+- `second_brain_experience_distill`
+- `second_brain_skill_propose`
+- `second_brain_context_compact`
 
 There is intentionally no MCP `reset_session` tool. Resetting an authoritative lifecycle is an operator action, not an agent convenience.
+
+## On-demand client registration (no persistent daemon required)
+
+Register over local stdio in any compatible MCP host (Antigravity, Codex, Claude/MCP clients) without running a persistent Hermes process or dedicated server:
+
+```json
+{
+  "mcpServers": {
+    "forge-second-brain": {
+      "command": "node",
+      "args": ["second-brain/tools/harness/mcp/server.mjs", "--stdio"],
+      "env": {
+        "PSB_HARNESS_SESSION_KEY": "<high-entropy-secret>",
+        "PSB_MEMORY_ALLOWED_REPOSITORIES": "Kirjane/Operation-FORGE.kirion",
+        "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>"
+      }
+    }
+  }
+}
+```
+
+Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. Promotion into canonical Git memory always requires explicit non-author authority grants and fails closed on protected refs (`main`, `master`, `production`, `release/*`).
 
 ## ChatGPT integration boundary
 

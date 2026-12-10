@@ -16,6 +16,7 @@ Load the README and [continuity.md](continuity.md) when starting fresh. Load [re
 - [compaction.md](compaction.md) — reducing historical context without losing provenance.
 - [supersession.md](supersession.md) — how records stop being active authority.
 - [continuity.md](continuity.md) — reconstructing state without old conversations.
+- [write-contracts.md](write-contracts.md) — exact canonical repository write-path contracts and promotion gates.
 
 The portable doctrine remains [doctrine/memory-model.md](../doctrine/memory-model.md).
 

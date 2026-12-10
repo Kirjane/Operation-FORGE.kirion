@@ -148,3 +148,9 @@ The server is transport-compatible infrastructure; ChatGPT plan/workspace eligib
 ## Current verification status
 
 Source is on the isolated harness runtime branch. Do not call the MCP adapter proven until dependencies install, syntax checks run, the MCP Inspector can list/call the tools, lifecycle adversarial tests execute, and a real target repository is driven through the full state machine.
+
+## Issue-backed handback capture (Issue #42, initial candidate)
+
+Set `PSB_MEMORY_ALLOWED_REPOSITORIES` to a comma-separated exact repository allowlist (e.g. `Owner/Project`); empty means deny. After posting a worker handback to an issue, call `second_brain_handback_capture` with the repository, issue and comment IDs as strings, the comment's UTC update timestamp (seconds), the exact candidate SHA, and 1–16 bounded DECISION/FAILURE/SUPERSESSION/NEXT_ACTION records. Never submit credentials or sensitive raw logs. The tool stores review-only JSON under the session state directory's `handback-candidates` subdirectory. Repeat capture is idempotent for identical source revision and payload; conflicting payloads for that revision fail. Edited comments are separate candidates. All claims and pointers are reported/unverified; the tool does not fetch GitHub, verify source authority, publish to Git, change doctrine, or inject pending memory into bootstrap. The operator must verify against GitHub/Git/runtime before authorizing canonical repository memory promotion. Capture failures must be surfaced in handback. Existing workers are not yet wired to call this tool automatically; promotion, retrieval and end-to-end activation remain open under #42.
+
+Focused fixture tests: `node --test second-brain/tools/harness/test/handback-memory.mjs` from the Forge repository root. Full MCP transport proof is separate.

@@ -10,6 +10,39 @@ from typing import Any
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
 
+CONSTITUTIONAL_TARGETS = (
+    "AGENTS.md",
+    "SYSTEM_BOUNDARY.md",
+    "EVIDENCE_CROSSWALK.md",
+    "SHARED_DOCS.sha256",
+    "ENTITY.md",
+    "ENTITY_MANIFEST.json",
+    "doctrine/",
+    "security/",
+    "integrations/antigravity/factory/authority.py",
+    "integrations/antigravity/factory/assurance.py",
+    "integrations/antigravity/factory/native_boundary.py",
+)
+MAX_PROPOSALS_PER_SESSION = 8
+MAX_DISTILLATION_DEPTH = 1
+
+
+def _is_constitutional_target(target: str) -> bool:
+    norm = (target or "").replace("\\", "/").lstrip("./")
+    return any(
+        norm.startswith(prefix) if prefix.endswith("/") else norm == prefix
+        for prefix in CONSTITUTIONAL_TARGETS
+    )
+
+
+def _lesson_fingerprint(failure_signature: str, root_cause: str, target_skill_name: str) -> str:
+    basis = "|".join([
+        " ".join((failure_signature or "").lower().split()),
+        " ".join((root_cause or "").lower().split()),
+        (target_skill_name or "").strip().lower(),
+    ])
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
 
 class KnowledgeManager:
     """Manages canonical evidence/lesson mapping and emits review-only skill/test proposals without self-modifying policy."""
@@ -100,6 +133,172 @@ class KnowledgeManager:
         }
         proposal_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return {**payload, "proposal_path": str(proposal_path)}
+
+    def review_session_experience(
+        self,
+        *,
+        mission_id: str,
+        session_id: str,
+        observed_sha: str,
+        author_id: str,
+        observations: list[dict[str, Any]],
+        known_fingerprints: set[str] | None = None,
+        source_kind: str = "engineering_session",
+        distillation_depth: int = 0,
+        max_proposals: int = MAX_PROPOSALS_PER_SESSION,
+    ) -> dict[str, Any]:
+        """Run bounded session experience distillation (RECALL->EXECUTE->OBSERVE->DISTILL->PROPOSE).
+
+        Prevents recursive self-improvement loops, refuses constitutional edits, deduplicates
+        against known lessons, and emits either review-only proposals or an explicit
+        NO_LESSON_EXTRACTED receipt.
+        """
+        if source_kind == "distillation" or distillation_depth >= MAX_DISTILLATION_DEPTH:
+            raise AuthorityError("RECURSIVE_DISTILLATION_DENIED")
+        if not isinstance(mission_id, str) or not MISSION_ID_RE.fullmatch(mission_id):
+            raise AuthorityError(f"Invalid mission_id for experience review: {mission_id!r}")
+        if not is_valid_git_sha(observed_sha):
+            raise AuthorityError(f"Experience review requires valid observed_sha, got {observed_sha!r}")
+        if not isinstance(author_id, str) or not author_id.strip():
+            raise AuthorityError("AUTHOR_ID_REQUIRED")
+
+        budget = max(1, min(int(max_proposals), MAX_PROPOSALS_PER_SESSION))
+        seen = set(known_fingerprints or set())
+        proposals: list[dict[str, Any]] = []
+        skipped_duplicates: list[dict[str, str]] = []
+        refused_targets: list[dict[str, str]] = []
+        now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        from .episodic_index import scan_invisible_and_threats, two_pass_redact
+
+        for obs in observations:
+            if len(proposals) >= budget:
+                break
+            target = str(obs.get("target_path") or obs.get("target_skill_name") or "")
+            if _is_constitutional_target(target):
+                refused_targets.append({"target": target, "reason": "CONSTITUTIONAL_SELF_MODIFICATION_DENIED"})
+                continue
+            combined = "\n".join(
+                str(obs.get(k) or "")
+                for k in ("failure_signature", "root_cause", "proposed_guidance", "counterexample")
+            )
+            _, secrets = two_pass_redact(combined)
+            if secrets:
+                raise AuthorityError(f"CREDENTIAL_DETECTED_IN_EXPERIENCE_OBSERVATION: {','.join(secrets)}")
+            threats = scan_invisible_and_threats(combined)
+            if threats:
+                refused_targets.append({"target": target or str(obs.get("failure_signature", "")), "reason": f"THREAT_BLOCKED:{threats[0]}"})
+                continue
+
+            sig = str(obs.get("failure_signature") or "").strip()
+            rc = str(obs.get("root_cause") or "").strip()
+            skill = str(obs.get("target_skill_name") or "").strip()
+            fp = _lesson_fingerprint(sig, rc, target or skill)
+            if fp in seen:
+                skipped_duplicates.append({"fingerprint": fp, "failure_signature": sig})
+                continue
+            seen.add(fp)
+
+            proposal_id = f"LESSON-{mission_id}-{fp[:8]}"
+            proposals_dir = (self.knowledge_dir / "proposals").resolve()
+            proposals_dir.mkdir(parents=True, exist_ok=True)
+            proposal_path = (proposals_dir / f"{proposal_id}.json").resolve()
+            proposal_path.relative_to(proposals_dir)
+            payload = {
+                "schema_version": 1,
+                "proposal_id": proposal_id,
+                "fingerprint": fp,
+                "status": "PROPOSED_REVIEW_ONLY_NOT_ADOPTED",
+                "auto_policy_elevation": False,
+                "canonical_memory_mutated": False,
+                "source_kind": "distillation",
+                "distillation_depth": distillation_depth + 1,
+                "mission_id": mission_id,
+                "session_id": session_id,
+                "author_id": author_id.strip(),
+                "observed_sha": observed_sha,
+                "failure_signature": sig,
+                "root_cause": rc,
+                "applicability": str(obs.get("applicability") or "Scoped to matching contract and failure signature.").strip(),
+                "counterexample": str(obs.get("counterexample") or "Do not generalize outside verified scope.").strip(),
+                "target_skill_name": skill,
+                "proposed_guidance": str(obs.get("proposed_guidance") or "").strip(),
+                "discriminating_test_name": str(obs.get("discriminating_test_name") or "").strip(),
+                "evidence_refs": list(obs.get("evidence_refs") or []),
+                "version_history": [{"version": 1, "observed_sha": observed_sha, "author_id": author_id.strip(), "created_at_utc": now_utc}],
+                "created_at_utc": now_utc,
+            }
+            proposal_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            proposals.append({**payload, "proposal_path": str(proposal_path)})
+
+        outcome = "PROPOSALS_EMITTED" if proposals else "NO_LESSON_EXTRACTED"
+        receipt_id = f"DISTILL-{mission_id}-{hashlib.sha256(f'{session_id}|{observed_sha}|{outcome}|{len(proposals)}'.encode('utf-8')).hexdigest()[:8]}"
+        receipts_dir = (self.knowledge_dir / "receipts").resolve()
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = (receipts_dir / f"{receipt_id}.json").resolve()
+        receipt_path.relative_to(receipts_dir)
+        receipt = {
+            "schema_version": 1,
+            "receipt_id": receipt_id,
+            "outcome": outcome,
+            "mission_id": mission_id,
+            "session_id": session_id,
+            "observed_sha": observed_sha,
+            "author_id": author_id.strip(),
+            "observations_reviewed": len(observations),
+            "proposals_emitted": len(proposals),
+            "proposal_ids": [p["proposal_id"] for p in proposals],
+            "skipped_duplicates": skipped_duplicates,
+            "refused_targets": refused_targets,
+            "budget_cap": budget,
+            "canonical_memory_mutated": False,
+            "doctrine_mutated": False,
+            "recorded_at_utc": now_utc,
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        return {"receipt": receipt, "receipt_path": str(receipt_path), "proposals": proposals}
+
+    def record_proposal_disposition(
+        self,
+        proposal_id: str,
+        *,
+        reviewer_id: str,
+        decision: str,
+        rationale: str,
+        grant_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an independent non-author disposition (never self-approves or mutates doctrine)."""
+        if decision not in ("VERIFIED_FOR_PROMOTION", "REJECTED", "DEFERRED"):
+            raise AuthorityError(f"Invalid proposal disposition: {decision!r}")
+        if not isinstance(reviewer_id, str) or not reviewer_id.strip():
+            raise AuthorityError("REVIEWER_ID_REQUIRED")
+        proposals_dir = (self.knowledge_dir / "proposals").resolve()
+        proposal_path = (proposals_dir / f"{proposal_id}.json").resolve()
+        proposal_path.relative_to(proposals_dir)
+        if not proposal_path.is_file():
+            raise AuthorityError(f"Unknown lesson proposal: {proposal_id!r}")
+        proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+        author_id = str(proposal.get("author_id") or "").strip()
+        if author_id and reviewer_id.strip().lower() == author_id.lower():
+            raise AuthorityError("SELF_APPROVAL_DENIED")
+        if decision == "VERIFIED_FOR_PROMOTION" and (not isinstance(grant_ref, str) or not grant_ref.strip()):
+            raise AuthorityError("AUTHORITY_GRANT_REF_REQUIRED")
+
+        disposition = {
+            "proposal_id": proposal_id,
+            "decision": decision,
+            "reviewer_id": reviewer_id.strip(),
+            "author_id": author_id or None,
+            "grant_ref": grant_ref.strip() if isinstance(grant_ref, str) and grant_ref.strip() else None,
+            "rationale": rationale.strip(),
+            "canonical_memory_mutated": False,
+            "doctrine_mutated": False,
+            "recorded_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
+        disp_path = (proposals_dir / f"{proposal_id}.disposition.json").resolve()
+        disp_path.relative_to(proposals_dir)
+        disp_path.write_text(json.dumps(disposition, indent=2) + "\n", encoding="utf-8")
+        return {**disposition, "disposition_path": str(disp_path)}
 
     def record_instrumented_run(
         self,

@@ -186,11 +186,11 @@ jobs:
           EXPECTED_SHA="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['commit_sha'])" "$MANIFEST")"
           EXPECTED_TREE="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['tree_sha'])" "$MANIFEST")"
 
-          git bundle verify "$BUNDLE"
           WORKDIR="$(mktemp -d /tmp/forge-qual-XXXXXX)"
           trap 'rm -rf "$WORKDIR"' EXIT
           git clone "$BUNDLE" "$WORKDIR/forge"
           cd "$WORKDIR/forge"
+          git bundle verify "$BUNDLE"
           git checkout --detach "$EXPECTED_SHA"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
@@ -368,8 +368,8 @@ jobs:
           print(json.dumps(manifest["artifacts"], indent=2))
           PYEOF
 
-          # Self-verify complete 7-gate runner from the assembled package before upload
-          bash "$PKG/run_qualification.sh"
+          # Self-verify complete 7-gate runner from /tmp (outside any Git repo) before upload
+          (cd /tmp && bash "$PKG/run_qualification.sh")
 
       - name: Upload retrievable offline qualification artifact
         uses: actions/upload-artifact@v4

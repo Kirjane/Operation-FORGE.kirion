@@ -1,16 +1,9 @@
 'use strict';
 
-// Asymmetric Ed25519 Authority Verification, Root Trust Anchor, Metadata Custody & Crash-Safe Replay Ledger
-// (CR-01, CR-02, CR-03, CR-04, CR-05, CR-07, CR-08).
+// Asymmetric Ed25519 Authority Verification, Isolated Root Trust Anchor, Held-FD Metadata Custody,
+// and Shared Transactional SQLite WAL Replay Store (CR-01/02 preserved; IV-NX-01/02/03/05/06/07).
 //
-// VERIFICATION-ONLY MODULE:
-// - Holds ZERO private-key signing or key-generation routines.
-// - Uses maintained OpenSSL Ed25519 via `node:crypto` PLUS strict small-order/identity/non-canonical
-//   point and scalar validation.
-// - Uses normative RFC 8785 JCS canonicalization with domain-separation prefixes (`canonical-json.js`).
-// - Root trust is pinned via an independently provisioned, protected `root-trust-anchor.json`
-//   (never a raw caller-supplied env public key or self-declared `trust_mode`).
-// - Replay & monotonic epoch ledger supports dead-PID abandoned-lock recovery and cross-process fencing.
+// VERIFICATION-ONLY MODULE (CR-01): holds ZERO private-key signing or keygen routines.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -22,17 +15,15 @@ const {
   parseStrictJson,
   domainSeparatedPayloadBytes,
 } = require('./canonical-json');
+const { createReplayLedger } = require('./replay-ledger');
 
 const HEX64 = /^[a-f0-9]{64}$/;
 const HEX128 = /^[a-f0-9]{128}$/;
-const SHA40 = /^[a-f0-9]{40}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
 const ACTOR_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{1,127}$/;
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-
-// Exact Ed25519 field prime p = 2^255 - 19, subgroup order L, and curve parameter d mod p
 const ED25519_P = (1n << 255n) - 19n;
 const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
 
@@ -50,7 +41,6 @@ function modPow(base, exp, mod) {
 
 const ED25519_D = ((-121665n * modPow(121666n, ED25519_P - 2n, ED25519_P)) % ED25519_P + ED25519_P) % ED25519_P;
 
-// All 8 Ed25519 torsion / small-order points (orders 1, 2, 4, 8) + non-canonical x=0 sign variants
 const SMALL_ORDER_POINT_HEX = new Set([
   '0100000000000000000000000000000000000000000000000000000000000000',
   '0100000000000000000000000000000000000000000000000000000000000080',
@@ -64,8 +54,7 @@ const SMALL_ORDER_POINT_HEX = new Set([
   '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85',
 ]);
 
-// Dangerous git config directives that can execute arbitrary code during git operations
-const DANGEROUS_GIT_CONFIG_RE = /^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=/im;
+const DANGEROUS_GIT_CONFIG_RE = /^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow|\[include(?:If)?\b)/im;
 
 function bytesToLittleEndianBigInt(buf) {
   let val = 0n;
@@ -181,6 +170,7 @@ function statPathCustody(targetPath) {
   return {
     dev: st.dev.toString(),
     ino: st.ino.toString(),
+    uid: Number(st.uid),
     nlink: Number(st.nlink),
     mode: Number(st.mode),
     isDirectory: st.isDirectory(),
@@ -208,7 +198,22 @@ function assertNoSymlinkPath(targetPath) {
   return resolved;
 }
 
-function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireOwnerOnlyOnPosix = false, requireSingleLink = false } = {}) {
+function readAllFdUtf8(fd, maxBytes = 8 * 1024 * 1024) {
+  const st = fs.fstatSync(fd);
+  if (!st.isFile() || st.size > maxBytes) {
+    throw new Error('CUSTODY_FILE_INVALID');
+  }
+  const buf = Buffer.alloc(st.size);
+  let offset = 0;
+  while (offset < st.size) {
+    const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return buf.subarray(0, offset).toString('utf8');
+}
+
+function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireSingleLink = false } = {}) {
   const safe = assertNoSymlinkPath(filePath);
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   const fd = fs.openSync(safe, flags);
@@ -220,61 +225,34 @@ function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireOwn
     if (requireSingleLink && st.nlink !== 1) {
       throw new Error(`HARDLINK_FILE_DENIED: ${safe}`);
     }
-    if (requireOwnerOnlyOnPosix && process.platform !== 'win32') {
-      if ((st.mode & 0o077) !== 0) {
-        throw new Error(`ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE: mode=${(st.mode & 0o777).toString(8)}`);
-      }
-    }
-    const buf = Buffer.alloc(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return buf.subarray(0, offset).toString('utf8');
+    return readAllFdUtf8(fd, maxBytes);
   } finally {
     fs.closeSync(fd);
   }
 }
 
-function fsyncDirectoryBestEffort(dirPath) {
-  if (process.platform === 'win32') return;
-  let dfd = null;
+function isPathWritableByCurrentProcess(targetPath) {
   try {
-    dfd = fs.openSync(dirPath, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0));
-    fs.fsyncSync(dfd);
+    fs.accessSync(targetPath, fs.constants.W_OK);
+    return true;
   } catch {
-    // Best-effort on filesystems without directory fsync
-  } finally {
-    if (dfd !== null) {
-      try { fs.closeSync(dfd); } catch {}
+    return false;
+  }
+}
+
+function checkHooksClean(hooksPath) {
+  if (!fs.existsSync(hooksPath)) return null;
+  const hSt = statPathCustody(hooksPath);
+  if (!hSt.isDirectory) throw new Error('GIT_HOOKS_CUSTODY_INVALID');
+  for (const name of fs.readdirSync(hooksPath)) {
+    if (!name.endsWith('.sample')) {
+      throw new Error(`LOCAL_REPOSITORY_HOOKS_UNQUALIFIED: active hook ${name}`);
     }
   }
+  return hSt;
 }
 
-function atomicDurableWriteJsonFile(filePath, value) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
-  const payload = JSON.stringify(value, null, 2) + '\n';
-  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-  try {
-    fs.writeSync(fd, payload, 0, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.renameSync(tmp, filePath);
-    fsyncDirectoryBestEffort(dir);
-  } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
-
-// Inspect complete Git metadata custody (CR-07): repo_root, .git, config, refs, objects, HEAD
+// IV-NX-05: Complete Git metadata custody inspection (including config SHA-256 & hooks cleanliness)
 function inspectGitMetadataCustody(repoRoot) {
   const safeRoot = assertNoSymlinkPath(repoRoot);
   const rootSt = statPathCustody(safeRoot);
@@ -284,7 +262,6 @@ function inspectGitMetadataCustody(repoRoot) {
   const gitSt = statPathCustody(gitEntryPath);
   let gitDirPath = gitEntryPath;
   if (gitSt.isFile) {
-    // Git worktree pointer file: refuse symlinks and resolve real gitdir
     const raw = openNoFollowReadUtf8(gitEntryPath, { maxBytes: 4096, requireSingleLink: true }).trim();
     const m = /^gitdir:\s*(.+)$/.exec(raw);
     if (!m) throw new Error('GIT_WORKTREE_POINTER_INVALID');
@@ -297,11 +274,13 @@ function inspectGitMetadataCustody(repoRoot) {
   const refsPath = path.join(gitDirPath, 'refs');
   const objectsPath = path.join(gitDirPath, 'objects');
   const headPath = path.join(gitDirPath, 'HEAD');
+  const hooksPath = path.join(gitDirPath, 'hooks');
 
   const configSt = statPathCustody(configPath);
   const refsSt = statPathCustody(refsPath);
   const objectsSt = statPathCustody(objectsPath);
   const headSt = statPathCustody(headPath);
+  const hooksSt = checkHooksClean(hooksPath);
 
   if (!configSt.isFile || configSt.nlink !== 1) throw new Error('GIT_CONFIG_CUSTODY_INVALID');
   if (!refsSt.isDirectory) throw new Error('GIT_REFS_CUSTODY_INVALID');
@@ -312,26 +291,134 @@ function inspectGitMetadataCustody(repoRoot) {
   if (DANGEROUS_GIT_CONFIG_RE.test(configRaw)) {
     throw new Error('GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED');
   }
+  const configSha256 = sha256(configRaw.replace(/\r\n/g, '\n'));
 
   return Object.freeze({
     repo_root: safeRoot,
     git_dir: gitDirPath,
     dev: rootSt.dev,
     ino: rootSt.ino,
+    root_uid: rootSt.uid,
+    root_mode: rootSt.mode,
     git_dir_dev: gitDirSt.dev,
     git_dir_ino: gitDirSt.ino,
+    git_dir_uid: gitDirSt.uid,
+    git_dir_mode: gitDirSt.mode,
     config_ino: configSt.ino,
+    config_sha256: configSha256,
     refs_ino: refsSt.ino,
     objects_ino: objectsSt.ino,
     head_ino: headSt.ino,
+    hooks_ino: hooksSt ? hooksSt.ino : null,
   });
+}
+
+// IV-NX-05: Continuous held-FD Git metadata custody handle held across the ENTIRE governed effect!
+function acquireContinuousGitCustody(repoRoot, expectedCustody, { requireIsolatedExecutor = false } = {}) {
+  const initial = inspectGitMetadataCustody(repoRoot);
+  if (requireIsolatedExecutor) {
+    if (process.platform === 'win32' || typeof process.geteuid !== 'function') {
+      throw new Error('ISOLATED_EXECUTOR_CUSTODY_UNAVAILABLE');
+    }
+    const euid = process.geteuid();
+    if (
+      initial.root_uid !== euid || (initial.root_mode & 0o077) !== 0 ||
+      initial.git_dir_uid !== euid || (initial.git_dir_mode & 0o077) !== 0
+    ) {
+      throw new Error('EXECUTOR_WORKSPACE_NOT_EXCLUSIVELY_OWNED');
+    }
+  }
+
+  const fds = [];
+  const openPinned = (targetPath, isDir) => {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (isDir && fs.constants.O_DIRECTORY ? fs.constants.O_DIRECTORY : 0);
+    const fd = fs.openSync(targetPath, flags);
+    fds.push(fd);
+    return fd;
+  };
+
+  let rootFd = null;
+  let gitDirFd = null;
+  let configFd = null;
+  let refsFd = null;
+  let objectsFd = null;
+  let hooksFd = null;
+  const hooksPath = path.join(initial.git_dir, 'hooks');
+
+  try {
+    configFd = openPinned(path.join(initial.git_dir, 'config'), false);
+    if (process.platform !== 'win32') {
+      rootFd = openPinned(initial.repo_root, true);
+      gitDirFd = openPinned(initial.git_dir, true);
+      refsFd = openPinned(path.join(initial.git_dir, 'refs'), true);
+      objectsFd = openPinned(path.join(initial.git_dir, 'objects'), true);
+      if (fs.existsSync(hooksPath)) {
+        hooksFd = openPinned(hooksPath, true);
+      }
+    }
+  } catch (err) {
+    for (const fd of fds) { try { fs.closeSync(fd); } catch {} }
+    throw err;
+  }
+
+  function verifyUnchanged() {
+    const live = inspectGitMetadataCustody(repoRoot);
+    if (
+      live.dev !== initial.dev ||
+      live.ino !== initial.ino ||
+      live.git_dir_ino !== initial.git_dir_ino ||
+      live.config_ino !== initial.config_ino ||
+      live.config_sha256 !== initial.config_sha256 ||
+      live.refs_ino !== initial.refs_ino ||
+      live.objects_ino !== initial.objects_ino ||
+      live.hooks_ino !== initial.hooks_ino
+    ) {
+      throw new Error('CONTINUOUS_GIT_METADATA_CUSTODY_VIOLATED');
+    }
+    const cfgFdSt = fs.fstatSync(configFd, { bigint: true });
+    if (cfgFdSt.ino.toString() !== initial.config_ino) {
+      throw new Error('CONTINUOUS_GIT_METADATA_CUSTODY_VIOLATED');
+    }
+    if (rootFd !== null) {
+      const rSt = fs.fstatSync(rootFd, { bigint: true });
+      const gSt = fs.fstatSync(gitDirFd, { bigint: true });
+      const refSt = fs.fstatSync(refsFd, { bigint: true });
+      const objSt = fs.fstatSync(objectsFd, { bigint: true });
+      if (
+        rSt.ino.toString() !== initial.ino ||
+        gSt.ino.toString() !== initial.git_dir_ino ||
+        refSt.ino.toString() !== initial.refs_ino ||
+        objSt.ino.toString() !== initial.objects_ino
+      ) {
+        throw new Error('CONTINUOUS_GIT_METADATA_CUSTODY_VIOLATED');
+      }
+      if (hooksFd !== null) {
+        const hSt = fs.fstatSync(hooksFd, { bigint: true });
+        if (hSt.ino.toString() !== initial.hooks_ino) {
+          throw new Error('CONTINUOUS_GIT_METADATA_CUSTODY_VIOLATED');
+        }
+      }
+    }
+    if (expectedCustody && expectedCustody.expected_config_sha256 && live.config_sha256 !== expectedCustody.expected_config_sha256) {
+      throw new Error('GIT_CONFIG_DIGEST_CUSTODY_MISMATCH');
+    }
+  }
+
+  function release() {
+    for (const fd of fds) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    fds.length = 0;
+  }
+
+  return Object.freeze({ initial, verifyUnchanged, release });
 }
 
 function validateEnrolledKeysAndSeparation(bundle, rootPublicKeyHex) {
   const keys = Array.isArray(bundle.keys) ? bundle.keys : [];
   if (keys.length === 0) throw new Error('TRUST_BUNDLE_NO_KEYS');
   const seenKeyIds = new Set();
-  const seenPubKeys = new Map(); // pubHex -> { key_id, actor_id, roles }
+  const seenPubKeys = new Map();
   for (const k of keys) {
     if (!k || typeof k !== 'object') throw new Error('KEY_ENTRY_INVALID');
     if (typeof k.key_id !== 'string' || !k.key_id.trim()) throw new Error('KEY_ID_INVALID');
@@ -340,17 +427,14 @@ function validateEnrolledKeysAndSeparation(bundle, rootPublicKeyHex) {
     if (seenKeyIds.has(k.key_id)) throw new Error(`DUPLICATE_KEY_ID: ${k.key_id}`);
     seenKeyIds.add(k.key_id);
 
-    // Strict Ed25519 curve, non-canonical, and small-order rejection at enrollment boundary (CR-01)
     validateEd25519PublicKeyHex(k.public_key_hex);
     if (k.public_key_hex === rootPublicKeyHex) {
       throw new Error(`ROOT_KEY_REUSE_DENIED: ${k.key_id}`);
     }
-    // CR-02: Distinct key_ids MUST NOT conceal identical public-key material!
     if (seenPubKeys.has(k.public_key_hex)) {
       throw new Error(`DUPLICATE_PUBLIC_KEY_MATERIAL: ${k.key_id} aliases ${seenPubKeys.get(k.public_key_hex).key_id}`);
     }
     const roleSet = new Set(k.roles);
-    // Conflicting role combinations on a single key are forbidden
     if (roleSet.has('AuthorityIssuer') && roleSet.has('Reviewer')) {
       throw new Error(`CONFLICTING_KEY_ROLES: ${k.key_id}`);
     }
@@ -371,6 +455,10 @@ function computeRevocationListHash(bundle) {
   }));
 }
 
+function expectedDeterministicSourceUrl(repository, issue, comment) {
+  return `https://github.com/${String(repository).toLowerCase()}/issues/${issue}#issuecomment-${comment}`;
+}
+
 function createMemoryAuthorityVerifier({
   rootTrustAnchorFile,
   trustBundleFile,
@@ -389,104 +477,45 @@ function createMemoryAuthorityVerifier({
   }
   const safeAnchorPath = assertNoSymlinkPath(rootTrustAnchorFile);
   const safeBundlePath = assertNoSymlinkPath(trustBundleFile);
-  const ledgerDir = path.resolve(stateDirectory);
-  fs.mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
-  const ledgerPath = path.join(ledgerDir, 'authority-replay-ledger.json');
-  const ledgerLockPath = path.join(ledgerDir, '.authority-replay-ledger.lock');
+  const replayLedger = createReplayLedger(stateDirectory);
 
-  // CR-08: Cross-process fenced, dead-PID recoverable replay & monotonic epoch ledger
-  function withLedgerLock(fn) {
-    let acquired = false;
-    const myToken = crypto.randomUUID();
-    const deadline = Date.now() + 5000;
-
-    while (!acquired) {
-      try {
-        const fd = fs.openSync(ledgerLockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-        try {
-          fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: myToken, created_at: Date.now() }) + '\n');
-          fs.fsyncSync(fd);
-        } finally {
-          fs.closeSync(fd);
-        }
-        acquired = true;
-      } catch (err) {
-        if (!err || err.code !== 'EEXIST') {
-          throw new Error(`AUTHORITY_LEDGER_LOCK_ERROR: ${err ? err.message : 'unknown'}`);
-        }
-        // Inspect lock holder; reclaim atomically if owner PID died (e.g. SIGKILL)
-        let reclaimed = false;
-        try {
-          const lockRaw = fs.readFileSync(ledgerLockPath, 'utf8');
-          const lockInfo = lockRaw.trim() ? JSON.parse(lockRaw) : null;
-          if (lockInfo && Number.isInteger(lockInfo.pid) && lockInfo.pid !== process.pid && !isPidAlive(lockInfo.pid)) {
-            // Re-verify still same token before unlinking abandoned lock
-            const recheck = fs.readFileSync(ledgerLockPath, 'utf8');
-            if (recheck === lockRaw) {
-              fs.unlinkSync(ledgerLockPath);
-              reclaimed = true;
-            }
-          }
-        } catch {
-          // Lock vanished or mid-write; retry loop
-        }
-        if (reclaimed) continue;
-        if (Date.now() > deadline) {
-          throw new Error('AUTHORITY_LEDGER_LOCK_CONTENTION');
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-      }
-    }
-
-    try {
-      // Test-only external SIGKILL hook while holding replay ledger lock (CR-08)
-      if (process.env.PSB_LEDGER_SIGKILL_TEST_MARKER_FILE) {
-        fs.writeFileSync(
-          process.env.PSB_LEDGER_SIGKILL_TEST_MARKER_FILE,
-          JSON.stringify({ pid: process.pid, token: myToken, lock: ledgerLockPath }) + '\n'
-        );
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
-      }
-
-      let current;
-      if (fs.existsSync(ledgerPath)) {
-        try {
-          current = parseStrictJson(openNoFollowReadUtf8(ledgerPath, { requireSingleLink: true }));
-        } catch (err) {
-          // Fail closed on corrupt/truncated ledger instead of silently resetting high_water_epoch to 0!
-          throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        if (!current || current.version !== 3 || !Number.isSafeInteger(current.high_water_epoch) || typeof current.consumed_nonces !== 'object') {
-          throw new Error('REPLAY_LEDGER_CORRUPT: invalid schema');
-        }
-      } else {
-        current = {
-          version: 3,
-          high_water_epoch: 0,
-          consumed_nonces: {},
-          durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
-        };
-      }
-      const result = fn(current);
-      atomicDurableWriteJsonFile(ledgerPath, current);
-      return result;
-    } finally {
-      try {
-        const curRaw = fs.readFileSync(ledgerLockPath, 'utf8');
-        const curInfo = JSON.parse(curRaw);
-        if (curInfo && curInfo.token === myToken) {
-          fs.unlinkSync(ledgerLockPath);
-        }
-      } catch {}
-    }
-  }
-
+  // IV-NX-01: Root Trust Anchor with OS-UID non-writable boundary classification
   function loadVerifiedRootAnchor() {
-    const raw = openNoFollowReadUtf8(safeAnchorPath, {
-      maxBytes: 256 * 1024,
-      requireOwnerOnlyOnPosix: true,
-      requireSingleLink: true,
-    });
+    const safe = assertNoSymlinkPath(safeAnchorPath);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(safe, flags);
+    let raw;
+    let st;
+    try {
+      st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1) throw new Error('ROOT_TRUST_ANCHOR_CUSTODY_INVALID');
+      raw = readAllFdUtf8(fd, 256 * 1024);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    let trustAnchorIsolation = 'FIXTURE_SHARED_UID_NON_OPERATIONAL';
+    if (process.platform !== 'win32' && typeof process.geteuid === 'function') {
+      const euid = process.geteuid();
+      const parentDir = path.dirname(safe);
+      const pSt = fs.lstatSync(parentDir);
+      const distinctUid = st.uid !== euid && pSt.uid !== euid;
+      const nonWritable =
+        (st.mode & 0o022) === 0 &&
+        (pSt.mode & 0o022) === 0 &&
+        !isPathWritableByCurrentProcess(safe) &&
+        !isPathWritableByCurrentProcess(parentDir);
+      if (distinctUid && nonWritable) {
+        trustAnchorIsolation = 'ISOLATED_NON_WRITABLE_DISTINCT_UID';
+      } else {
+        // Shared-UID fixture mode still requires owner-only 0600/0400 permissions!
+        if ((st.mode & 0o077) !== 0) {
+          throw new Error(`ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE: mode=${(st.mode & 0o777).toString(8)}`);
+        }
+        trustAnchorIsolation = 'FIXTURE_SHARED_UID_NON_OPERATIONAL';
+      }
+    }
+
     const anchor = parseStrictJson(raw);
     if (!anchor || anchor.version !== 3) {
       throw new Error('ROOT_TRUST_ANCHOR_VERSION_INVALID');
@@ -501,7 +530,6 @@ function createMemoryAuthorityVerifier({
         throw new Error('ROOT_TRUST_ANCHOR_FINGERPRINT_INVALID');
       }
     }
-    // Operational and fixture root fingerprints MUST be strictly disjoint
     const opSet = new Set(opFps);
     for (const f of fixFps) {
       if (opSet.has(f)) throw new Error('ROOT_TRUST_ANCHOR_OVERLAPPING_FINGERPRINTS');
@@ -510,6 +538,7 @@ function createMemoryAuthorityVerifier({
       ...anchor,
       operationalSet: opSet,
       fixtureSet: new Set(fixFps),
+      trust_anchor_isolation: trustAnchorIsolation,
     };
   }
 
@@ -524,8 +553,11 @@ function createMemoryAuthorityVerifier({
     const rootPubHex = envelope.root_public_key_hex;
     const rootFp = publicKeyFingerprintSha256(rootPubHex);
 
-    // CR-03: Trust mode is verified against the independently provisioned Root Trust Anchor, NEVER self-declared!
     if (payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING') {
+      // IV-NX-01: Operational mode requires an anchor isolated outside executor's writable OS UID!
+      if (anchor.trust_anchor_isolation !== 'ISOLATED_NON_WRITABLE_DISTINCT_UID') {
+        throw new Error('OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR');
+      }
       if (!anchor.operationalSet.has(rootFp)) {
         throw new Error('OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH');
       }
@@ -556,8 +588,12 @@ function createMemoryAuthorityVerifier({
     }
 
     validateEnrolledKeysAndSeparation(payload, rootPubHex);
+    const policyDigestSha256 = sha256(canonicalSerialize(payload));
 
-    // CR-03: Freshness checkpoint verification (explicitly distinguish offline vs current revocation checkpoint)
+    // IV-NX-01 & IV-NX-06: Commit/verify (epoch, policy_digest_sha256) in shared SQLite WAL ledger
+    replayLedger.verifyAndRecordPolicyRevision(payload.policy_epoch, policyDigestSha256, anchor.minimum_policy_epoch);
+
+    let currentFreshnessVerified = false;
     let revocationScope = 'OFFLINE_SIGNATURE_AND_PINNED_EPOCH_ONLY';
     const cp = envelope.freshness_checkpoint || null;
     if (cp) {
@@ -574,27 +610,38 @@ function createMemoryAuthorityVerifier({
       if (c.revocation_list_sha256 !== computeRevocationListHash(payload)) {
         throw new Error('FRESHNESS_CHECKPOINT_REVOCATION_MISMATCH');
       }
+      if (c.policy_digest_sha256 && c.policy_digest_sha256 !== policyDigestSha256) {
+        throw new Error('FRESHNESS_CHECKPOINT_POLICY_DIGEST_MISMATCH');
+      }
+      currentFreshnessVerified = true;
       revocationScope = 'CURRENT_REVOCATION_CHECKPOINT_VERIFIED';
     } else if (anchor.require_freshness_checkpoint === true) {
       throw new Error('FRESHNESS_CHECKPOINT_REQUIRED');
     }
 
-    // Enforce monotonically non-decreasing policy_epoch across fresh & persisted runs (CR-03 & CR-08)
-    withLedgerLock(ledger => {
-      const effectiveFloor = Math.max(ledger.high_water_epoch || 0, anchor.minimum_policy_epoch);
-      if (payload.policy_epoch < effectiveFloor) {
-        throw new Error(`STALE_POLICY_EPOCH_REJECTED: presented=${payload.policy_epoch} floor=${effectiveFloor}`);
-      }
-      if (payload.policy_epoch > (ledger.high_water_epoch || 0)) {
-        ledger.high_water_epoch = payload.policy_epoch;
-      }
+    const genuineOperational =
+      payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' &&
+      anchor.trust_anchor_isolation === 'ISOLATED_NON_WRITABLE_DISTINCT_UID' &&
+      currentFreshnessVerified;
+
+    const trustAssessment = Object.freeze({
+      cryptographic_signature_valid: true,
+      policy_time_window_valid: true,
+      current_policy_freshness_verified: currentFreshnessVerified,
+      genuine_operational_authority_established: genuineOperational,
+      trust_mode: payload.trust_mode,
+      trust_anchor_isolation: anchor.trust_anchor_isolation,
+      policy_epoch: payload.policy_epoch,
+      policy_digest_sha256: policyDigestSha256,
     });
 
     return Object.freeze({
       ...payload,
       _root_public_key_hex: rootPubHex,
       _root_fingerprint: rootFp,
+      _policy_digest_sha256: policyDigestSha256,
       _revocation_verification_scope: revocationScope,
+      _trust_assessment: trustAssessment,
     });
   }
 
@@ -633,7 +680,6 @@ function createMemoryAuthorityVerifier({
     }
     const custody = inspectGitMetadataCustody(binding.repo_root);
 
-    // CR-07: Complete worktree + Git metadata directory custody enforcement
     if (process.platform !== 'win32') {
       const requiredFields = ['expected_dev', 'expected_ino', 'expected_git_dir_ino', 'expected_config_ino', 'expected_refs_ino', 'expected_objects_ino'];
       for (const f of requiredFields) {
@@ -652,11 +698,17 @@ function createMemoryAuthorityVerifier({
     if (binding.expected_config_ino !== undefined && String(binding.expected_config_ino) !== custody.config_ino) {
       throw new Error('GIT_CONFIG_CUSTODY_MISMATCH');
     }
+    if (binding.expected_config_sha256 !== undefined && binding.expected_config_sha256 !== custody.config_sha256) {
+      throw new Error('GIT_CONFIG_DIGEST_CUSTODY_MISMATCH');
+    }
     if (binding.expected_refs_ino !== undefined && String(binding.expected_refs_ino) !== custody.refs_ino) {
       throw new Error('GIT_REFS_CUSTODY_MISMATCH');
     }
     if (binding.expected_objects_ino !== undefined && String(binding.expected_objects_ino) !== custody.objects_ino) {
       throw new Error('GIT_OBJECTS_CUSTODY_MISMATCH');
+    }
+    if (binding.expected_hooks_ino !== undefined && custody.hooks_ino !== null && String(binding.expected_hooks_ino) !== custody.hooks_ino) {
+      throw new Error('GIT_HOOKS_CUSTODY_MISMATCH');
     }
 
     return Object.freeze({
@@ -664,9 +716,12 @@ function createMemoryAuthorityVerifier({
       repo_root: custody.repo_root,
       git_dir: custody.git_dir,
       custody,
+      binding,
       trust_mode: bundle.trust_mode,
-      operational_authority_established: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+      operational_authority_established: bundle._trust_assessment.genuine_operational_authority_established,
       revocation_verification_scope: bundle._revocation_verification_scope,
+      trust_assessment: bundle._trust_assessment,
+      require_isolated_executor: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
       mandatory_constitutional_paths: Array.isArray(bundle.mandatory_constitutional_paths) ? [...bundle.mandatory_constitutional_paths] : null,
     });
   }
@@ -690,7 +745,6 @@ function createMemoryAuthorityVerifier({
     if (new Set(bundle.revoked_nonces || []).has(p.nonce)) {
       throw new Error('SOURCE_ATTESTATION_REVOKED');
     }
-    // CR-02: Attester must be independent of candidate author
     if (candidate.author_id && attKey.actor_id.toLowerCase() === String(candidate.author_id).toLowerCase()) {
       throw new Error('ATTESTER_AUTHOR_SEPARATION_VIOLATED');
     }
@@ -733,7 +787,6 @@ function createMemoryAuthorityVerifier({
       throw new Error(`GRANT_REVOKED: ${g.grant_ref}`);
     }
 
-    // CR-02: Strict principal & key separation between AuthorityIssuer and Independent Reviewer!
     const issuerKey = resolveKey(bundle, g.issuer_key_id, 'AuthorityIssuer');
     const reviewerKey = resolveKey(bundle, g.reviewer_key_id, 'Reviewer');
     if (issuerKey.actor_id !== g.issuer_id) throw new Error('ISSUER_ACTOR_KEY_MISMATCH');
@@ -808,8 +861,7 @@ function createMemoryAuthorityVerifier({
       throw new Error(`UNSUPPORTED_GRANT_EFFECT: ${g.effect}`);
     }
 
-    const alreadyUsed = withLedgerLock(ledger => Boolean(ledger.consumed_nonces[g.nonce]));
-    if (alreadyUsed) {
+    if (replayLedger.hasConsumedNonce(g.nonce)) {
       throw new Error(`GRANT_REPLAY_DETECTED: nonce=${g.nonce}`);
     }
 
@@ -818,24 +870,18 @@ function createMemoryAuthorityVerifier({
       issuer_signature: grantEnvelope.issuer_signature,
       reviewer_signature: grantEnvelope.reviewer_signature,
       trust_mode: bundle.trust_mode,
-      operational_authority_established: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+      operational_authority_established: bundle._trust_assessment.genuine_operational_authority_established,
       revocation_verification_scope: bundle._revocation_verification_scope,
+      trust_assessment: bundle._trust_assessment,
     });
   }
 
-  function consumeGrantNonce(nonce, grantRef) {
+  function consumeGrantNonce(nonce, grantRef, effect = 'PROMOTE_MEMORY') {
     if (!NONCE_RE.test(String(nonce || ''))) throw new Error('GRANT_NONCE_INVALID');
-    withLedgerLock(ledger => {
-      if (ledger.consumed_nonces[nonce]) {
-        throw new Error(`GRANT_REPLAY_DETECTED: nonce=${nonce}`);
-      }
-      ledger.consumed_nonces[nonce] = {
-        grant_ref: grantRef,
-        consumed_at: new Date().toISOString(),
-      };
-    });
+    replayLedger.consumeNonce(nonce, grantRef, effect);
   }
 
+  // IV-NX-03: Authenticated Prefix Checkpoint (never breaks subsequent authorized appends!)
   function getLineageCheckpoint(repository, targetSubdir) {
     const bundle = loadVerifiedTrustBundle();
     const cps = bundle.lineage_checkpoints || null;
@@ -844,10 +890,24 @@ function createMemoryAuthorityVerifier({
     if (!repoMap || typeof repoMap !== 'object') return null;
     const cp = repoMap[targetSubdir];
     if (!cp || typeof cp !== 'object') return null;
+    const prefixSeq = cp.prefix_seq ?? cp.expected_record_count;
+    const prefixHead = cp.prefix_head_sha256 ?? cp.expected_lineage_head_sha256;
+    if (!Number.isSafeInteger(prefixSeq) || prefixSeq < 0 || typeof prefixHead !== 'string' || !HEX64.test(prefixHead)) {
+      throw new Error('LINEAGE_CHECKPOINT_SCHEMA_INVALID');
+    }
     return Object.freeze({
-      expected_lineage_head_sha256: cp.expected_lineage_head_sha256,
-      expected_record_count: cp.expected_record_count,
+      prefix_seq: prefixSeq,
+      prefix_head_sha256: prefixHead,
     });
+  }
+
+  // IV-NX-07: Protected Constitutional Manifest independent of current repo file presence
+  function getConstitutionalManifest(repository) {
+    const bundle = loadVerifiedTrustBundle();
+    const manifests = bundle.constitutional_manifests || null;
+    if (!manifests || typeof manifests !== 'object') return null;
+    const m = manifests[String(repository || '').toLowerCase()];
+    return m && typeof m === 'object' ? m : null;
   }
 
   function isRecordRevoked(recordId) {
@@ -855,7 +915,7 @@ function createMemoryAuthorityVerifier({
     return new Set(bundle.revoked_records || []).has(recordId);
   }
 
-  // CR-05: Full normative canonical record certificate verification
+  // IV-NX-03: Complete provenance-authenticated canonical record verification (zero unauthenticated fields!)
   function verifyCanonicalRecordCertificate(record, { expectedRepository = null, expectedTargetSubdir = null } = {}) {
     if (!record || typeof record !== 'object' || record.schema_version !== 3) {
       throw new Error('CANONICAL_RECORD_VERSION_INVALID');
@@ -911,12 +971,37 @@ function createMemoryAuthorityVerifier({
       throw new Error(`CANONICAL_GRANT_REVOKED: ${record.id}`);
     }
 
+    const src = record.source || {};
+    const derivedUrl = expectedDeterministicSourceUrl(record.repository, src.issue, src.comment);
+    if (src.url !== derivedUrl) {
+      throw new Error(`CANONICAL_SOURCE_URL_TAMPERED: ${record.id}`);
+    }
+    if (record.base_sha_at_promotion !== g.expected_base_sha) {
+      throw new Error(`CANONICAL_BASE_SHA_PROVENANCE_MISMATCH: ${record.id}`);
+    }
+    if (record.target_subdir !== g.target_subdir) {
+      throw new Error(`CANONICAL_TARGET_SUBDIR_MISMATCH: ${record.id}`);
+    }
+    if (g.approved_at && record.promoted_at !== g.approved_at) {
+      throw new Error(`CANONICAL_PROMOTED_AT_MISMATCH: ${record.id}`);
+    }
+
     const expectedBodySha = sha256(canonicalSerialize({
       id: record.id,
       repository: record.repository,
+      target_subdir: record.target_subdir,
       subject_key: record.subject_key,
+      base_sha_at_promotion: record.base_sha_at_promotion,
+      branch_at_promotion: record.branch_at_promotion,
       candidate_sha: record.candidate_sha,
       candidate_payload_sha256: record.candidate_payload_sha256,
+      source: {
+        repository: src.repository,
+        issue: src.issue,
+        comment: src.comment,
+        updated_at: src.updated_at,
+        url: derivedUrl,
+      },
       supersedes_id: record.supersedes_id,
       supersedes_record_sha256: record.supersedes_record_sha256,
       prev_lineage_head_sha256: record.prev_lineage_head_sha256,
@@ -934,8 +1019,6 @@ function createMemoryAuthorityVerifier({
     ) {
       throw new Error(`CANONICAL_RECORD_PAYLOAD_MISMATCH: ${record.id}`);
     }
-    // Validate complete source metadata binding between record.source and SourceAttestation
-    const src = record.source || {};
     if (
       a.candidate_sha !== record.candidate_sha ||
       a.payload_sha256 !== record.candidate_payload_sha256 ||
@@ -951,8 +1034,9 @@ function createMemoryAuthorityVerifier({
       verified: true,
       revoked: new Set(bundle.revoked_records || []).has(record.id),
       trust_mode: bundle.trust_mode,
-      operational_authority_established: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+      operational_authority_established: bundle._trust_assessment.genuine_operational_authority_established,
       revocation_verification_scope: bundle._revocation_verification_scope,
+      trust_assessment: bundle._trust_assessment,
       issuer_id: g.issuer_id,
       reviewer_id: g.reviewer_id,
       grant_ref: g.grant_ref,
@@ -985,8 +1069,9 @@ function createMemoryAuthorityVerifier({
     return Object.freeze({
       ...m,
       trust_mode: bundle.trust_mode,
-      operational_authority_established: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+      operational_authority_established: bundle._trust_assessment.genuine_operational_authority_established,
       revocation_verification_scope: bundle._revocation_verification_scope,
+      trust_assessment: bundle._trust_assessment,
     });
   }
 
@@ -1002,7 +1087,6 @@ function createMemoryAuthorityVerifier({
     return matches[0];
   }
 
-  // CR-04: Bind agent capture signature to COMPLETE captured handback payload!
   function verifyAgentCaptureSignature(captureEnvelope, expectedCaptureFields) {
     if (!captureEnvelope || typeof captureEnvelope !== 'object' || !captureEnvelope.payload) {
       throw new Error('CAPTURE_SIGNATURE_REQUIRED');
@@ -1040,6 +1124,7 @@ function createMemoryAuthorityVerifier({
   }
 
   return Object.freeze({
+    replayLedger,
     loadVerifiedRootAnchor,
     loadVerifiedTrustBundle,
     resolveBoundWorktree,
@@ -1047,6 +1132,7 @@ function createMemoryAuthorityVerifier({
     verifySignedGrant,
     consumeGrantNonce,
     getLineageCheckpoint,
+    getConstitutionalManifest,
     isRecordRevoked,
     verifyCanonicalRecordCertificate,
     verifySignedMissionRecord,
@@ -1085,7 +1171,9 @@ module.exports = {
   assertNoSymlinkPath,
   openNoFollowReadUtf8,
   inspectGitMetadataCustody,
+  acquireContinuousGitCustody,
   computeRevocationListHash,
+  expectedDeterministicSourceUrl,
   createMemoryAuthorityVerifier,
   memoryAuthorityFromEnvironment,
 };

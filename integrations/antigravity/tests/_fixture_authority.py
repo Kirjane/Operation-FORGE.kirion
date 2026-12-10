@@ -81,9 +81,11 @@ def sign_trust_bundle_fixture(
             }).encode("utf-8")
         ).hexdigest()
         now_ms = int(time.time() * 1000)
+        policy_digest = hashlib.sha256(canonical_serialize(payload).encode("utf-8")).hexdigest()
         cp_payload = {
             "version": 3,
             "policy_epoch": payload["policy_epoch"],
+            "policy_digest_sha256": policy_digest,
             "revocation_list_sha256": rev_hash,
             "issued_at": now_ms - 2000,
             "expires_at": now_ms + 3_600_000,

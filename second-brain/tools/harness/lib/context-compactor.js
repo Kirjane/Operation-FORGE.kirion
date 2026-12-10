@@ -104,21 +104,74 @@ function deriveAuthoritativeObligations({
   const signedEnv = missionEnvelope || authorityVerifier.getSignedMissionEnvelopeForRepo(repository);
   const mission = authorityVerifier.verifySignedMissionRecord(signedEnv, repository, observedHead);
 
-  // CR-09: Complete mandatory constitutional source enumeration — every mandatory source present
-  // in `observedHead` MUST be explicitly pinned in `mission.constitutional_sources`!
+  // IV-NX-07: Protected constitutional manifest independent of current repo file presence!
+  // Mandatory sources MUST remain mandatory even if deleted from the repository unless an explicit
+  // Root-signed `authorized_removals` entry authorizes removal/supersession!
   const sources = Array.isArray(mission.constitutional_sources) ? mission.constitutional_sources : [];
   if (sources.length === 0) {
     throw new Error('CONSTITUTIONAL_SOURCE_PINS_REQUIRED');
   }
-  const pinnedPaths = new Set(sources.map(s => (s && typeof s.path === 'string' ? s.path : '')));
-  const requiredConstitutionalCandidates =
-    Array.isArray(bound.mandatory_constitutional_paths) && bound.mandatory_constitutional_paths.length > 0
-      ? bound.mandatory_constitutional_paths
-      : DEFAULT_MANDATORY_CONSTITUTIONAL_PATHS;
-  for (const mandatoryPath of requiredConstitutionalCandidates) {
-    const existsInCommit = gitExec(gitTop, ['cat-file', '-e', `${observedHead}:${mandatoryPath}`]);
-    if (existsInCommit.ok && !pinnedPaths.has(mandatoryPath)) {
-      throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_UNPINNED: ${mandatoryPath}`);
+  const pinnedByPath = new Map();
+  for (const s of sources) {
+    if (s && typeof s.path === 'string') pinnedByPath.set(s.path, s);
+  }
+
+  const protectedManifest = typeof authorityVerifier.getConstitutionalManifest === 'function'
+    ? authorityVerifier.getConstitutionalManifest(repository)
+    : null;
+
+  const authorizedRemovalMap = new Map();
+  const manifestSourceMap = new Map();
+  if (protectedManifest) {
+    const activeSources = Array.isArray(protectedManifest.mandatory_sources) ? protectedManifest.mandatory_sources : [];
+    const removals = Array.isArray(protectedManifest.authorized_removals) ? protectedManifest.authorized_removals : [];
+    for (const ms of activeSources) {
+      if (!ms || typeof ms.path !== 'string' || !ms.path.trim()) {
+        throw new Error('CONSTITUTIONAL_MANIFEST_ENTRY_INVALID');
+      }
+      const st = ms.status ?? 'ACTIVE';
+      if (st !== 'ACTIVE' && st !== 'REMOVED') {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_STATUS_INVALID: ${ms.path}`);
+      }
+      if (st === 'ACTIVE') {
+        manifestSourceMap.set(ms.path, ms);
+      }
+    }
+    if (manifestSourceMap.size === 0) {
+      throw new Error('CONSTITUTIONAL_MANIFEST_EMPTY');
+    }
+    for (const rem of removals) {
+      if (!rem || typeof rem.path !== 'string' || !rem.authorization_ref || !rem.superseded_by) {
+        throw new Error('CONSTITUTIONAL_REMOVAL_ENTRY_INVALID');
+      }
+      if (!manifestSourceMap.has(rem.superseded_by)) {
+        throw new Error(`CONSTITUTIONAL_REMOVAL_REPLACEMENT_INACTIVE: ${rem.superseded_by}`);
+      }
+      authorizedRemovalMap.set(rem.path, rem);
+    }
+    for (const [mPath, ms] of manifestSourceMap.entries()) {
+      if (authorizedRemovalMap.has(mPath)) continue;
+      const existsInCommit = gitExec(gitTop, ['cat-file', '-e', `${observedHead}:${mPath}`]);
+      if (!existsInCommit.ok) {
+        throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_DELETED_OR_MISSING: ${mPath}`);
+      }
+      if (!pinnedByPath.has(mPath)) {
+        throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_UNPINNED: ${mPath}`);
+      }
+    }
+  } else {
+    const requiredConstitutionalCandidates =
+      Array.isArray(bound.mandatory_constitutional_paths) && bound.mandatory_constitutional_paths.length > 0
+        ? bound.mandatory_constitutional_paths
+        : DEFAULT_MANDATORY_CONSTITUTIONAL_PATHS;
+    for (const mandatoryPath of requiredConstitutionalCandidates) {
+      const existsInCommit = gitExec(gitTop, ['cat-file', '-e', `${observedHead}:${mandatoryPath}`]);
+      if (!existsInCommit.ok) {
+        throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_DELETED_OR_MISSING: ${mandatoryPath}`);
+      }
+      if (!pinnedByPath.has(mandatoryPath)) {
+        throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_UNPINNED: ${mandatoryPath}`);
+      }
     }
   }
   const constitutionalDigests = [];
@@ -143,7 +196,25 @@ function deriveAuthoritativeObligations({
       throw new Error(`CONSTITUTIONAL_SOURCE_TAMPERED: sha256 mismatch for ${pin.path}`);
     }
 
-    // Verify & include ACTUAL verbatim applicable constitutional rules (not merely hashes!)
+    // Cross-verify against Root-signed protected constitutional manifest when present!
+    const mEntry = manifestSourceMap.get(pin.path);
+    if (mEntry) {
+      if (mEntry.expected_blob_sha && blobIdRes.stdout !== mEntry.expected_blob_sha) {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_BLOB_MISMATCH: ${pin.path}`);
+      }
+      if (mEntry.expected_sha256 && actualSha256 !== mEntry.expected_sha256) {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_SHA256_MISMATCH: ${pin.path}`);
+      }
+      for (const mr of mEntry.mandatory_rules || []) {
+        const mrText = String(mr.text || '').trim();
+        const mrId = String(mr.rule_id || '').trim();
+        if (!mrId || !mrText || !content.includes(mrText)) {
+          throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: ${mrId} in ${pin.path}`);
+        }
+        verifiedConstitutionalRules.push(`[${pin.path} | ${mrId}] ${mrText}`);
+      }
+    }
+
     const requiredRules = Array.isArray(pin.required_rules) ? pin.required_rules : [];
     if (requiredRules.length === 0) {
       throw new Error(`CONSTITUTIONAL_REQUIRED_RULES_EMPTY: ${pin.path}`);
@@ -153,13 +224,15 @@ function deriveAuthoritativeObligations({
       if (!trimmed || !content.includes(trimmed)) {
         throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: "${trimmed}" not found in ${pin.path}`);
       }
-      verifiedConstitutionalRules.push(`[${pin.path}] ${trimmed}`);
+      if (!mEntry) {
+        verifiedConstitutionalRules.push(`[${pin.path}] ${trimmed}`);
+      }
     }
     constitutionalDigests.push({
       path: pin.path,
       blob_sha: blobIdRes.stdout,
       sha256: actualSha256,
-      rules_verified: requiredRules.length,
+      rules_verified: mEntry ? (mEntry.mandatory_rules || []).length : requiredRules.length,
     });
   }
 
@@ -217,6 +290,7 @@ function deriveAuthoritativeObligations({
     obligations: derived,
     provenance: 'AUTHORITY_DERIVED',
     authority_verified: true,
+    constitutional_manifest_verified: Boolean(protectedManifest),
     mission_id: mission.mission_id,
     observed_head: observedHead,
     observed_branch: observedBranch,

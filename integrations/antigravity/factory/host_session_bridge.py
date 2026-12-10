@@ -28,7 +28,7 @@ from .episodic_index import two_pass_redact
 from .knowledge import _is_constitutional_target
 
 DANGEROUS_GIT_CONFIG_RE = re.compile(
-    r"^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=",
+    r"(?:^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=|^\s*\[include(?:If\b[^\]]*)?\])",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -119,16 +119,34 @@ def _inspect_git_metadata_custody(git_top: Path) -> dict[str, Any]:
         raise AuthorityError("GIT_OBJECTS_CUSTODY_INVALID")
     if not stat.S_ISREG(head_st.st_mode):
         raise AuthorityError("GIT_HEAD_CUSTODY_INVALID")
-    cfg_raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    cfg_bytes = cfg_path.read_bytes()
+    cfg_raw = cfg_bytes.decode("utf-8", errors="replace")
     if DANGEROUS_GIT_CONFIG_RE.search(cfg_raw):
         raise AuthorityError("GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED")
+    cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
+
+    hooks_path = git_dir / "hooks"
+    hooks_identity: list[int] | None = None
+    if hooks_path.exists() or hooks_path.is_symlink():
+        if hooks_path.is_symlink() or (hasattr(hooks_path, "is_junction") and hooks_path.is_junction()):
+            raise AuthorityError("GIT_METADATA_SYMLINK_DENIED: hooks")
+        hst = os.stat(hooks_path, follow_symlinks=False)
+        if not stat.S_ISDIR(hst.st_mode):
+            raise AuthorityError("GIT_HOOKS_CUSTODY_INVALID")
+        for entry_h in hooks_path.iterdir():
+            if not entry_h.name.endswith(".sample"):
+                raise AuthorityError(f"LOCAL_REPOSITORY_HOOKS_UNQUALIFIED: {entry_h.name}")
+        hooks_identity = list(fenced_file.identity(hst))
+
     return {
         "worktree_identity": list(fenced_file.identity(wt_st)),
         "git_dir": str(git_dir),
         "git_dir_identity": list(fenced_file.identity(gd_st)),
         "config_identity": list(fenced_file.identity(cfg_st)),
+        "config_sha256": cfg_sha256,
         "refs_identity": list(fenced_file.identity(refs_st)),
         "objects_identity": list(fenced_file.identity(obj_st)),
+        "hooks_identity": hooks_identity,
         "head_identity": list(fenced_file.identity(head_st)),
     }
 
@@ -262,7 +280,7 @@ class HostSessionBridge:
             raise AuthorityError("WORKTREE_CUSTODY_IDENTITY_CHANGED")
         expected_meta = session.get("git_metadata_custody")
         if isinstance(expected_meta, dict):
-            for field in ("git_dir_identity", "config_identity", "refs_identity", "objects_identity"):
+            for field in ("git_dir_identity", "config_identity", "config_sha256", "refs_identity", "objects_identity", "hooks_identity"):
                 if expected_meta.get(field) != live.get(field):
                     raise AuthorityError(f"GIT_METADATA_CUSTODY_CHANGED: {field}")
         return wt, (live["worktree_identity"][0], live["worktree_identity"][1])

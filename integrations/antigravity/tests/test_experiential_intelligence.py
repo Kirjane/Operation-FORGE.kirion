@@ -112,6 +112,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
     def _repo_binding(self, repo: Path) -> dict[str, Any]:
         st = os.stat(repo, follow_symlinks=False)
         gd = repo / ".git"
+        hooks = gd / "hooks"
         return {
             "repository": "kirjane/operation-forge.kirion",
             "repo_root": str(repo),
@@ -119,8 +120,10 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             "expected_ino": str(st.st_ino),
             "expected_git_dir_ino": str(os.stat(gd, follow_symlinks=False).st_ino),
             "expected_config_ino": str(os.stat(gd / "config", follow_symlinks=False).st_ino),
+            "expected_config_sha256": hashlib.sha256((gd / "config").read_bytes()).hexdigest(),
             "expected_refs_ino": str(os.stat(gd / "refs", follow_symlinks=False).st_ino),
             "expected_objects_ino": str(os.stat(gd / "objects", follow_symlinks=False).st_ino),
+            "expected_hooks_ino": str(os.stat(hooks, follow_symlinks=False).st_ino) if hooks.exists() else None,
         }
 
     def test_cr01_and_cr04_rfc8032_vectors_small_order_rejection_and_jcs_parity(self) -> None:
@@ -157,28 +160,45 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         self.assertTrue(verify_domain_payload_ed25519(DOMAIN_TAGS["GRANT"], {"a": 1}, sig, self.issuer_pub))
         self.assertFalse(verify_domain_payload_ed25519(DOMAIN_TAGS["CAPTURE"], {"a": 1}, sig, self.issuer_pub))
 
-        # CR-04: RFC 8785 JCS exact cross-language UTF-16 code-unit sort parity with Node!
+        # CR-04 & IV-NX-02: RFC 8785 JCS exact cross-language UTF-16 code-unit sort + strict integer lexeme & prototype hazard parity!
         jcs = canonical_serialize({"\uE000": 2, "\U0001F600": 1, "a": 0})
         self.assertEqual(jcs, '{"a":0,"\U0001F600":1,"\uE000":2}')
         with self.assertRaisesRegex(ValueError, "CANONICAL_NON_SAFE_INTEGER_DENIED"):
             canonical_serialize({"x": 1.5})
-        with self.assertRaisesRegex(ValueError, "STRICT_JSON_DUPLICATE_KEY"):
+        with self.assertRaisesRegex(ValueError, "CANONICAL_JSON_DUPLICATE_KEY|STRICT_JSON_DUPLICATE_KEY"):
             parse_strict_json('{"a":1,"a":2}')
+        for bad_num in ('{"v":1.0}', '{"v":0.0}', '{"v":-0.0}', '{"v":1e2}', '{"v":1E0}', '{"v":1.5}', '{"v":9007199254740992}'):
+            with self.assertRaisesRegex(ValueError, "CANONICAL_NON_INTEGER_LEXICAL_DENIED|CANONICAL_NEGATIVE_ZERO_DENIED|CANONICAL_NON_SAFE_INTEGER_DENIED"):
+                parse_strict_json(bad_num)
+        for bad_key in ('{"__proto__":{"polluted":true}}', '{"constructor":{"x":1}}', '{"prototype":{"x":1}}'):
+            with self.assertRaisesRegex(ValueError, "CANONICAL_FORBIDDEN_KEY_DENIED"):
+                parse_strict_json(bad_key)
 
     def test_cr02_cr03_cr05_cr07_episodic_index_v3_anchor_checkpoint_revocation_and_custody(self) -> None:
         repo, base_sha = self._init_git_repo("canonical-repo")
         now_ms = int(time.time() * 1000)
 
-        # Commit 1 verified canonical V3 record
+        # Commit 1 verified canonical V3 record with full Iteration V provenance
         rec_id = "mem-1111222233334444"
         cand_payload_sha = hashlib.sha256(b"candidate-v3-1").hexdigest()
         records = [{"kind": "DECISION", "text": "Anchored Ed25519 V3 verified Git memory.", "certainty": "APPROVED_CANONICAL"}]
+        source_obj = {
+            "repository": "kirjane/operation-forge.kirion",
+            "issue": "44",
+            "comment": "101",
+            "updated_at": "2026-12-10T12:00:00Z",
+            "url": "https://github.com/kirjane/operation-forge.kirion/issues/44#issuecomment-101",
+        }
         rec_body = {
             "id": rec_id,
             "repository": "kirjane/operation-forge.kirion",
+            "target_subdir": "memory",
             "subject_key": "forge:py-v3",
+            "base_sha_at_promotion": base_sha,
+            "branch_at_promotion": "feat/py-v3",
             "candidate_sha": base_sha,
             "candidate_payload_sha256": cand_payload_sha,
+            "source": source_obj,
             "supersedes_id": None,
             "supersedes_record_sha256": None,
             "prev_lineage_head_sha256": GENESIS_LINEAGE_SHA256,
@@ -209,6 +229,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             "policy_epoch": 3,
             "issued_at": now_ms - 1000,
             "expires_at": now_ms + 3_600_000,
+            "approved_at": "2026-12-10T12:00:00Z",
             "issuer_id": "engineer-kirch",
             "issuer_key_id": "key-issuer-1",
             "reviewer_id": "kirion-nox",
@@ -216,6 +237,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             "author_id": "antigravity-executor",
             "repository": "kirjane/operation-forge.kirion",
             "candidate_sha": base_sha,
+            "expected_base_sha": base_sha,
             "payload_sha256": cand_payload_sha,
             "candidate_payload_sha256": cand_payload_sha,
             "target_subdir": "memory",
@@ -227,13 +249,6 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             "schema_version": 3,
             **rec_body,
             "trust_tier": "APPROVED_CANONICAL",
-            "source": {
-                "repository": "kirjane/operation-forge.kirion",
-                "issue": "44",
-                "comment": "101",
-                "updated_at": "2026-12-10T12:00:00Z",
-                "url": "https://github.com/Kirjane/Operation-FORGE.kirion/issues/44#issuecomment-101",
-            },
             "source_attestation": {
                 "payload": att_payload,
                 "attester_signature": sign_domain_payload_fixture(DOMAIN_TAGS["ATTESTATION"], att_payload, self.attester_priv),
@@ -323,8 +338,9 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         self.assertEqual(res["records_indexed"], 1)
         self.assertEqual(res["checkpoint_verified"], True)
         self.assertEqual(res["revocation_verification_scope"], "CURRENT_REVOCATION_CHECKPOINT_VERIFIED")
+        self.assertEqual(res["trust_assessment"]["genuine_operational_authority_established"], False)
 
-        # CR-05: Coordinated omission (checking pre-promotion base_sha commit against 1-record checkpoint) -> detected!
+        # CR-05: Coordinated omission (checking pre-promotion base_sha commit against 1-record prefix checkpoint) -> detected!
         with self.assertRaisesRegex(ValueError, "CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION"):
             idx.rebuild_from_git_memory(
                 repo,
@@ -336,10 +352,10 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 commit_ref=base_sha,
             )
 
-        # CR-03: Self-declared EXTERNAL_OPERATIONAL_KEYRING rejected by anchor!
+        # IV-NX-01: Self-declared EXTERNAL_OPERATIONAL_KEYRING on shared-UID anchor rejected!
         spoof_op = self.tmp / "spoof-op.json"
         spoof_op.write_text(json.dumps(sign_trust_bundle_fixture({**bundle_payload, "trust_mode": "EXTERNAL_OPERATIONAL_KEYRING"}, self.root_priv, self.root_pub)), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH"):
+        with self.assertRaisesRegex(ValueError, "OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR"):
             idx.rebuild_from_git_memory(
                 repo,
                 "Kirjane/Operation-FORGE.kirion",
@@ -349,9 +365,25 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 require_operational_authority=True,
             )
 
-        # CR-05: Historical record revocation hides record from default active recall
+        # IV-NX-01: Conflicting policy content at SAME policy_epoch (3) rejected!
+        same_epoch_conflict = self.tmp / "conflict-epoch3.json"
+        same_epoch_conflict.write_text(
+            json.dumps(sign_trust_bundle_fixture({**bundle_payload, "revoked_grants": ["CONFLICT-3"]}, self.root_priv, self.root_pub)),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=same_epoch_conflict,
+                state_dir=state_dir,
+                allow_fixture_trust=True,
+            )
+
+        # CR-05 & IV-NX-01: Historical record revocation advances policy_epoch (4) and hides record from active recall
         rev_bundle = self.tmp / "rev-bundle.json"
-        rev_bundle.write_text(json.dumps(sign_trust_bundle_fixture({**bundle_payload, "revoked_records": [rec_id]}, self.root_priv, self.root_pub)), encoding="utf-8")
+        rev_bundle.write_text(json.dumps(sign_trust_bundle_fixture({**bundle_payload, "policy_epoch": 4, "revoked_records": [rec_id]}, self.root_priv, self.root_pub)), encoding="utf-8")
         idx.rebuild_from_git_memory(
             repo,
             "Kirjane/Operation-FORGE.kirion",
@@ -362,16 +394,53 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         )
         self.assertEqual(idx.search("Anchored Ed25519", repository="Kirjane/Operation-FORGE.kirion")["hit_count"], 0)
 
-        # CR-07: Dangerous .git/config directive refused
-        cfg = repo / ".git" / "config"
-        orig_cfg = cfg.read_text(encoding="utf-8")
-        cfg.write_text(orig_cfg + "\n[core]\n\thooksPath = /tmp/evil\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED"):
+        # IV-NX-01: Replaying previously valid epoch 3 after advancing to epoch 4 fails closed!
+        with self.assertRaisesRegex(ValueError, "STALE_POLICY_EPOCH_REJECTED"):
             idx.rebuild_from_git_memory(
                 repo,
                 "Kirjane/Operation-FORGE.kirion",
                 root_trust_anchor_path=anchor_path,
                 trust_bundle_path=bundle_path,
+                state_dir=state_dir,
+                allow_fixture_trust=True,
+            )
+
+        # IV-NX-05: Active hook in .git/hooks/ refused!
+        hooks_dir = repo / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        evil_hook = hooks_dir / "post-commit"
+        evil_hook.write_text("#!/bin/sh\necho bad\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "LOCAL_REPOSITORY_HOOKS_UNQUALIFIED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=rev_bundle,
+                state_dir=state_dir,
+                allow_fixture_trust=True,
+            )
+        evil_hook.unlink()
+
+        # CR-07 & IV-NX-05: Dangerous .git/config directive & in-place content change refused!
+        cfg = repo / ".git" / "config"
+        orig_cfg = cfg.read_text(encoding="utf-8")
+        cfg.write_text(orig_cfg + "\n# in-place comment\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "GIT_CONFIG_DIGEST_CUSTODY_MISMATCH"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=rev_bundle,
+                state_dir=state_dir,
+                allow_fixture_trust=True,
+            )
+        cfg.write_text(orig_cfg + "\n[include]\n\tpath = /tmp/evil.cfg\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=rev_bundle,
                 state_dir=state_dir,
                 allow_fixture_trust=True,
             )
@@ -467,8 +536,9 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 authority_verifier=verifier,
             )
 
-        # CR-08: Corrupt ledger refuses instead of resetting!
-        ledger_file.write_text("{corrupt", encoding="utf-8")
+        # CR-08 & IV-NX-06: Corrupt SQLite replay ledger refuses instead of resetting!
+        sqlite_ledger = ledger_file.parent / "authority-replay-ledger.sqlite"
+        sqlite_ledger.write_text("NOT_A_VALID_SQLITE_DB_HEADER_CORRUPT", encoding="utf-8")
         with self.assertRaisesRegex(AuthorityError, "REPLAY_LEDGER_CORRUPT"):
             km.record_proposal_disposition(
                 prop["proposal_id"],

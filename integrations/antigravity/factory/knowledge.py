@@ -2,69 +2,27 @@
 from __future__ import annotations
 
 import datetime as dt
-import errno
 import hashlib
 import json
-import os
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
-from .canonical_json import DOMAIN_TAGS, parse_strict_json
+from .canonical_json import DOMAIN_TAGS
 from .canonical_json import canonical_serialize as _canonical_json
 from .ed25519_verify import (
     validate_ed25519_public_key_hex,
     verify_domain_payload_ed25519,
 )
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
+from .replay_ledger import ReplayLedger
 
 HEX128_RE_CHARS = frozenset("0123456789abcdef")
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def _fsync_dir_best_effort(dir_path: Path) -> None:
-    if os.name == "nt":
-        return
-    dfd = None
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        dfd = os.open(dir_path, flags)
-        os.fsync(dfd)
-    except OSError:
-        pass
-    finally:
-        if dfd is not None:
-            try:
-                os.close(dfd)
-            except OSError:
-                pass
-
-
 class Ed25519AuthorityGrantVerifier:
-    """Verification-only Ed25519 verifier for independent review dispositions & skill approvals.
-
-    CR-01 / CR-02 / CR-04 / CR-08:
-    - Holds ONLY validated Ed25519 public keys (zero private seeds or signing routines).
-    - Uses maintained `cryptography` OpenSSL backend + strict small-order/non-canonical rejection.
-    - Enforces distinct key material and distinct principals between AuthorityIssuer, Reviewer, and Author.
-    - Uses RFC 8785 JCS canonicalization + domain tag `FORGE-V3-PROPOSAL-GRANT`.
-    - Cross-process fenced, dead-PID recoverable replay & monotonic epoch ledger.
-    """
+    """Verification-only Ed25519 verifier backed by shared SQLite WAL replay ledger (CR-01/02, IV-NX-06)."""
 
     def __init__(
         self,
@@ -82,7 +40,7 @@ class Ed25519AuthorityGrantVerifier:
             raise AuthorityError("ISSUER_PUBLIC_KEYS_REQUIRED")
         if not reviewer_public_keys:
             raise AuthorityError("REVIEWER_PUBLIC_KEYS_REQUIRED")
-        if not isinstance(minimum_policy_epoch, int) or minimum_policy_epoch < 1:
+        if type(minimum_policy_epoch) is not int or minimum_policy_epoch < 1:
             raise AuthorityError("INVALID_POLICY_EPOCH")
 
         seen_pubs: dict[str, str] = {}
@@ -122,93 +80,9 @@ class Ed25519AuthorityGrantVerifier:
         self._revoked_grants = set(revoked_grants or set())
         self._revoked_actors = {a.lower() for a in (revoked_actors or set())}
         self._revoked_key_ids = set(revoked_key_ids or set())
-        self._nonce_ledger_path = Path(nonce_ledger_path).resolve() if nonce_ledger_path else None
+        self._ledger = ReplayLedger(Path(nonce_ledger_path).parent if Path(nonce_ledger_path).suffix else Path(nonce_ledger_path)) if nonce_ledger_path else None
         self._memory_nonces: set[str] = set()
-        self._memory_high_water_epoch = minimum_policy_epoch
         self._keyring_origin = keyring_origin
-
-    def _with_ledger_lock(self, fn):
-        if self._nonce_ledger_path is None:
-            ledger = {
-                "version": 3,
-                "high_water_epoch": self._memory_high_water_epoch,
-                "consumed_nonces": {n: True for n in self._memory_nonces},
-            }
-            res = fn(ledger)
-            self._memory_high_water_epoch = ledger["high_water_epoch"]
-            self._memory_nonces = set(ledger["consumed_nonces"].keys())
-            return res
-
-        ledger_dir = self._nonce_ledger_path.parent
-        ledger_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = ledger_dir / f".{self._nonce_ledger_path.name}.lock"
-        my_token = str(uuid.uuid4())
-        deadline = time.monotonic() + 5.0
-        acquired = False
-        while not acquired:
-            try:
-                fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    payload = json.dumps({"pid": os.getpid(), "token": my_token, "created_at": int(time.time() * 1000)}) + "\n"
-                    os.write(fd, payload.encode("utf-8"))
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                acquired = True
-            except OSError as exc:
-                if exc.errno != errno.EEXIST:
-                    raise AuthorityError(f"AUTHORITY_LEDGER_LOCK_ERROR: {exc}") from exc
-                reclaimed = False
-                try:
-                    raw = lock_path.read_text(encoding="utf-8")
-                    info = json.loads(raw) if raw.strip() else None
-                    if isinstance(info, dict) and isinstance(info.get("pid"), int) and info["pid"] != os.getpid() and not _pid_is_alive(info["pid"]):
-                        if lock_path.read_text(encoding="utf-8") == raw:
-                            lock_path.unlink()
-                            reclaimed = True
-                except OSError:
-                    pass
-                except ValueError:
-                    pass
-                if reclaimed:
-                    continue
-                if time.monotonic() > deadline:
-                    raise AuthorityError("AUTHORITY_LEDGER_LOCK_CONTENTION") from exc
-                time.sleep(0.015)
-
-        try:
-            if self._nonce_ledger_path.exists():
-                try:
-                    ledger = parse_strict_json(self._nonce_ledger_path.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    raise AuthorityError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
-                if not isinstance(ledger, dict) or ledger.get("version") != 3 or not isinstance(ledger.get("consumed_nonces"), dict):
-                    raise AuthorityError("REPLAY_LEDGER_CORRUPT: invalid schema")
-            else:
-                ledger = {
-                    "version": 3,
-                    "high_water_epoch": self._minimum_policy_epoch,
-                    "consumed_nonces": {},
-                    "durability_boundary": "PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",
-                }
-            res = fn(ledger)
-            tmp = self._nonce_ledger_path.with_name(f".{self._nonce_ledger_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(tfd, (json.dumps(ledger, indent=2) + "\n").encode("utf-8"))
-                os.fsync(tfd)
-            finally:
-                os.close(tfd)
-            os.replace(tmp, self._nonce_ledger_path)
-            _fsync_dir_best_effort(ledger_dir)
-            return res
-        finally:
-            try:
-                info = json.loads(lock_path.read_text(encoding="utf-8"))
-                if info.get("token") == my_token:
-                    lock_path.unlink()
-            except Exception:
-                pass
 
     def verify_grant(
         self,
@@ -301,21 +175,22 @@ class Ed25519AuthorityGrantVerifier:
         ):
             raise AuthorityError("SELF_APPROVAL_DENIED")
 
-        def _check_and_consume(ledger: dict[str, Any]) -> None:
-            floor = max(int(ledger.get("high_water_epoch", 0)), self._minimum_policy_epoch)
-            if grant_epoch < floor:
-                raise AuthorityError("STALE_POLICY_EPOCH")
-            if nonce in ledger["consumed_nonces"]:
-                raise AuthorityError("GRANT_NONCE_REPLAYED")
-            if grant_epoch > ledger["high_water_epoch"]:
-                ledger["high_water_epoch"] = grant_epoch
-            if consume_nonce:
-                ledger["consumed_nonces"][nonce] = {
-                    "grant_ref": grant_ref,
-                    "consumed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                }
-
-        self._with_ledger_lock(_check_and_consume)
+        if consume_nonce:
+            if self._ledger is not None:
+                try:
+                    self._ledger.consume_nonce(
+                        nonce,
+                        grant_ref,
+                        "PROPOSAL_DISPOSITION",
+                        min_epoch=self._minimum_policy_epoch,
+                        grant_epoch=grant_epoch,
+                    )
+                except ValueError as exc:
+                    raise AuthorityError(str(exc)) from exc
+            else:
+                if nonce in self._memory_nonces:
+                    raise AuthorityError("GRANT_NONCE_REPLAYED")
+                self._memory_nonces.add(nonce)
 
         return {
             **payload,

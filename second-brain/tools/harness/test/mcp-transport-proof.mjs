@@ -116,9 +116,12 @@ class StdioMcpClient {
   }
 }
 
-test('FEI-NX-03 / CR-01..CR-09: live MCP stdio adversarial & positive transport proof (protected Root Trust Anchor, zero private keys)', async t => {
+test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session transport proof (protected Root Trust Anchor, zero private keys)', async t => {
   if (!fs.existsSync(MCP_NODE_MODULES)) {
-    t.skip('MCP node_modules not installed; run inside Linux qualification or after npm install');
+    if (process.env.PSB_QUAL_STRICT_NO_SKIP === '1') {
+      assert.fail('MCP_DEPENDENCIES_MISSING: PSB_QUAL_STRICT_NO_SKIP=1 refuses silent skip of Gate 7');
+    }
+    t.skip('MCP node_modules not installed; run inside Linux qualification or after npm ci');
     return;
   }
 
@@ -251,6 +254,63 @@ test('FEI-NX-03 / CR-01..CR-09: live MCP stdio adversarial & positive transport 
       author_signature: signDomainPayloadFixture(DOMAIN_TAGS.CAPTURE, captureSigPayload, agentKp.privateKey),
     };
 
+    // IV-NX-02 live MCP ingress counterexamples: __proto__, 1.0, 1e2, -0.0, duplicate keys MUST fail at MCP ingress!
+    const badProtoRaw = await client.callTool('second_brain_handback_capture', {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      issue: '44',
+      comment: '5001',
+      source_updated_at: '2026-12-10T12:05:01Z',
+      candidate_sha: baseSha,
+      subject_key: 'forge:mcp-v3-proof',
+      author_signature_envelope_json: '{"payload":{"__proto__":{"polluted":true},"version":3},"author_signature":"' + '00'.repeat(64) + '"}',
+      records,
+    });
+    assert.equal(badProtoRaw.isError, true);
+    assert.match(badProtoRaw.structuredContent.error, /CANONICAL_FORBIDDEN_KEY_DENIED/);
+
+    for (const badNum of ['1.0', '0.0', '-0.0', '1e2']) {
+      const badFloatRes = await client.callTool('second_brain_handback_capture', {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        issue: '44',
+        comment: '5001',
+        source_updated_at: '2026-12-10T12:05:01Z',
+        candidate_sha: baseSha,
+        subject_key: 'forge:mcp-v3-proof',
+        author_signature_envelope_json: `{"payload":{"version":${badNum}},"author_signature":"${'00'.repeat(64)}"}`,
+        records,
+      });
+      assert.equal(badFloatRes.isError, true, `expected ${badNum} to fail at live MCP ingress`);
+      assert.match(badFloatRes.structuredContent.error, /CANONICAL_NON_INTEGER_LEXICAL_DENIED|CANONICAL_NEGATIVE_ZERO_DENIED/);
+    }
+
+    const badDupKey = await client.callTool('second_brain_handback_capture', {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      issue: '44',
+      comment: '5001',
+      source_updated_at: '2026-12-10T12:05:01Z',
+      candidate_sha: baseSha,
+      subject_key: 'forge:mcp-v3-proof',
+      author_signature_envelope_json: `{"payload":{"version":3,"version":3},"author_signature":"${'00'.repeat(64)}"}`,
+      records,
+    });
+    assert.equal(badDupKey.isError, true);
+    assert.match(badDupKey.structuredContent.error, /STRICT_JSON_DUPLICATE_KEY/);
+
+    // Direct parsed JSON-RPC object carrying own "__proto__" property must also fail closed!
+    const directProtoPayload = JSON.parse('{"__proto__":{"polluted":true},"version":3}');
+    const badDirectProto = await client.callTool('second_brain_handback_capture', {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      issue: '44',
+      comment: '5001',
+      source_updated_at: '2026-12-10T12:05:01Z',
+      candidate_sha: baseSha,
+      subject_key: 'forge:mcp-v3-proof',
+      author_signature_envelope: { payload: directProtoPayload, author_signature: '00'.repeat(64) },
+      records,
+    });
+    assert.equal(badDirectProto.isError, true);
+    assert.match(badDirectProto.structuredContent.error, /CANONICAL_FORBIDDEN_KEY_DENIED/);
+
     // CR-04 adversarial over MCP: substituting records after signing capture MUST fail!
     const badCap = await client.callTool('second_brain_handback_capture', {
       repository: 'Kirjane/Operation-FORGE.kirion',
@@ -291,9 +351,13 @@ test('FEI-NX-03 / CR-01..CR-09: live MCP stdio adversarial & positive transport 
     const recordBodySha256 = computeCanonicalRecordBodySha256({
       id: recordId,
       repository: 'kirjane/operation-forge.kirion',
+      target_subdir: 'memory',
       subject_key: 'forge:mcp-v3-proof',
+      base_sha_at_promotion: baseSha,
+      branch_at_promotion: 'feat/mcp-v3',
       candidate_sha: baseSha,
       candidate_payload_sha256: candidate.payload_sha256,
+      source: candidate.source,
       supersedes_id: null,
       supersedes_record_sha256: null,
       prev_lineage_head_sha256: GENESIS_LINEAGE_SHA256,

@@ -46,10 +46,10 @@ For an Internet-facing production deployment, terminate TLS and use a proper OAu
 From this directory:
 
 ```text
-npm install
+npm ci --ignore-scripts
 ```
 
-The package pins the MCP v2 server/node adapters and Zod. MCP v2 implements protocol revision `2026-07-28`.
+The package pins the MCP v2 server/node adapters and Zod via committed `package-lock.json`. MCP v2 implements protocol revision `2026-07-28`. All signed authority envelopes (`author_signature_envelope`, `grant_envelope`, `attestation_envelope`, `recovery_grant_envelope`, `mission_envelope`, and raw `*_envelope_json` strings) are validated at MCP ingress against the strict integer-only canonical JSON contract (rejecting `__proto__`/`constructor`/`prototype`, duplicate keys, and non-canonical numeric lexemes such as `1.0`, `0.0`, `-0.0`, and `1e2`).
 
 ## Run locally over stdio
 

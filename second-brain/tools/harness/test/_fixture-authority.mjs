@@ -6,7 +6,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { DOMAIN_TAGS, domainSeparatedPayloadBytes } = require('../lib/canonical-json.js');
+const { DOMAIN_TAGS, canonicalSerialize, domainSeparatedPayloadBytes } = require('../lib/canonical-json.js');
+const { sha256 } = require('../lib/io.js');
 const {
   publicKeyFingerprintSha256,
   inspectGitMetadataCustody,
@@ -46,8 +47,10 @@ export function buildRepoBindingCustody(repository, repoDir) {
     expected_ino: c.ino,
     expected_git_dir_ino: c.git_dir_ino,
     expected_config_ino: c.config_ino,
+    expected_config_sha256: c.config_sha256,
     expected_refs_ino: c.refs_ino,
     expected_objects_ino: c.objects_ino,
+    expected_hooks_ino: c.hooks_ino,
   };
 }
 
@@ -62,6 +65,7 @@ export function signTrustBundleFixture(bundlePayload, rootKp, { includeFreshness
     const cpPayload = {
       version: 3,
       policy_epoch: bundlePayload.policy_epoch,
+      policy_digest_sha256: sha256(canonicalSerialize(bundlePayload)),
       revocation_list_sha256: computeRevocationListHash(bundlePayload),
       issued_at: now - 2_000,
       expires_at: now + 3_600_000,

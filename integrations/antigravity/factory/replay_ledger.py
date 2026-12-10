@@ -1,0 +1,257 @@
+"""Shared Local Transactional SQLite WAL Replay, Policy-Revision & Lineage-Floor Store (IV-NX-01, IV-NX-03, IV-NX-06).
+
+Interoperates directly with `second-brain/tools/harness/lib/replay-ledger.js` (Node `node:sqlite`)
+on the exact same `authority-replay-ledger.sqlite` file using kernel-managed SQLite WAL +
+`BEGIN IMMEDIATE` locks. Strictly anti-replay / anti-rollback state — NEVER stores canonical memory.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import sqlite3
+import stat
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+LEDGER_FILENAME = "authority-replay-ledger.sqlite"
+REQUIRED_TABLES = ("ledger_meta", "policy_revisions", "consumed_nonces", "lineage_floors", "op_leases")
+SCHEMA_VERSION = "4"
+GENESIS_HEAD = "0" * 64
+
+
+def _assert_not_symlink_or_hardlink(file_path: Path) -> None:
+    if not file_path.exists() and not file_path.is_symlink():
+        return
+    if file_path.is_symlink() or (hasattr(file_path, "is_junction") and file_path.is_junction()):
+        raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
+    st = os.stat(file_path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
+
+
+class ReplayLedger:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = Path(state_dir).resolve()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.state_dir / LEDGER_FILENAME
+
+    def _open_db(self) -> sqlite3.Connection:
+        _assert_not_symlink_or_hardlink(self.db_path)
+        existed = self.db_path.exists()
+        if existed and self.db_path.stat().st_size == 0:
+            raise ValueError("REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file")
+
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            qc = conn.execute("PRAGMA quick_check;").fetchone()
+            if qc is None or qc[0] != "ok":
+                raise ValueError(f"quick_check={qc[0] if qc else 'null'}")
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = FULL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
+
+        try:
+            if existed:
+                existing_tables = {
+                    r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if existing_tables:
+                    for t in REQUIRED_TABLES:
+                        if t not in existing_tables:
+                            raise ValueError(f"missing required table {t}")
+                    ver = conn.execute("SELECT value FROM ledger_meta WHERE key='schema_version'").fetchone()
+                    if ver is None or ver[0] != SCHEMA_VERSION:
+                        raise ValueError(f"unexpected schema_version={ver[0] if ver else 'missing'}")
+
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS ledger_meta (
+                  key TEXT PRIMARY KEY,
+                  value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS policy_revisions (
+                  epoch INTEGER PRIMARY KEY,
+                  policy_digest_sha256 TEXT NOT NULL UNIQUE,
+                  recorded_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS consumed_nonces (
+                  nonce TEXT PRIMARY KEY,
+                  grant_ref TEXT NOT NULL,
+                  effect TEXT NOT NULL,
+                  consumed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS lineage_floors (
+                  repository TEXT NOT NULL,
+                  target_subdir TEXT NOT NULL,
+                  seq INTEGER NOT NULL,
+                  head_sha256 TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (repository, target_subdir)
+                );
+                CREATE TABLE IF NOT EXISTS op_leases (
+                  repo_key TEXT PRIMARY KEY,
+                  tx_id TEXT NOT NULL,
+                  op TEXT NOT NULL,
+                  owner_token TEXT NOT NULL,
+                  holder_pid INTEGER NOT NULL,
+                  started_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+            conn.execute(
+                "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)",
+                ("PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",),
+            )
+            if os.name != "nt":
+                try:
+                    os.chmod(self.db_path, 0o600)
+                except OSError:
+                    pass
+            return conn
+        except Exception as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
+
+    def _with_immediate(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        conn = self._open_db()
+        in_tx = False
+        try:
+            deadline = time.monotonic() + 5.0
+            while not in_tx:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    in_tx = True
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        raise
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.015)
+            result = fn(conn)
+            conn.execute("COMMIT;")
+            in_tx = False
+            return result
+        except Exception:
+            if in_tx:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def verify_and_record_policy_revision(self, policy_epoch: int, policy_digest_sha256: str, anchor_min_epoch: int) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute("SELECT MAX(epoch) AS hw FROM policy_revisions").fetchone()
+            hw = int(row["hw"]) if row is not None and row["hw"] is not None else 0
+            floor = max(hw, anchor_min_epoch)
+            if policy_epoch < floor:
+                raise ValueError(f"STALE_POLICY_EPOCH_REJECTED: presented={policy_epoch} floor={floor}")
+
+            by_digest = conn.execute(
+                "SELECT epoch FROM policy_revisions WHERE policy_digest_sha256 = ?", (policy_digest_sha256,)
+            ).fetchone()
+            if by_digest is not None and int(by_digest["epoch"]) < hw:
+                raise ValueError(f"SUPERSEDED_POLICY_REPLAY_REJECTED: digest_epoch={by_digest['epoch']} high_water={hw}")
+
+            by_epoch = conn.execute(
+                "SELECT policy_digest_sha256 FROM policy_revisions WHERE epoch = ?", (policy_epoch,)
+            ).fetchone()
+            if by_epoch is not None:
+                if by_epoch["policy_digest_sha256"] != policy_digest_sha256:
+                    raise ValueError(f"CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH: epoch={policy_epoch}")
+                return {"high_water_epoch": max(hw, policy_epoch), "recorded": False}
+
+            if by_digest is not None and int(by_digest["epoch"]) != policy_epoch:
+                raise ValueError(f"CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH: digest bound to epoch={by_digest['epoch']}")
+
+            now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            conn.execute(
+                "INSERT INTO policy_revisions (epoch, policy_digest_sha256, recorded_at) VALUES (?, ?, ?)",
+                (policy_epoch, policy_digest_sha256, now_utc),
+            )
+            return {"high_water_epoch": max(hw, policy_epoch), "recorded": True}
+
+        return self._with_immediate(_op)
+
+    def consume_nonce(self, nonce: str, grant_ref: str, effect: str = "PROPOSAL_DISPOSITION", *, min_epoch: int | None = None, grant_epoch: int | None = None) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            if grant_epoch is not None and min_epoch is not None:
+                row = conn.execute("SELECT MAX(epoch) AS hw FROM policy_revisions").fetchone()
+                hw = int(row["hw"]) if row is not None and row["hw"] is not None else 0
+                if grant_epoch < max(hw, min_epoch):
+                    raise ValueError("STALE_POLICY_EPOCH")
+            existing = conn.execute("SELECT nonce FROM consumed_nonces WHERE nonce = ?", (nonce,)).fetchone()
+            if existing is not None:
+                raise ValueError(f"GRANT_NONCE_REPLAYED: nonce={nonce}")
+            now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            try:
+                conn.execute(
+                    "INSERT INTO consumed_nonces (nonce, grant_ref, effect, consumed_at) VALUES (?, ?, ?, ?)",
+                    (nonce, grant_ref, effect, now_utc),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"GRANT_NONCE_REPLAYED: nonce={nonce}") from exc
+            return {"consumed": True, "nonce": nonce}
+
+        return self._with_immediate(_op)
+
+    def verify_and_advance_lineage_floor(
+        self,
+        repository: str,
+        target_subdir: str,
+        observed_seq: int,
+        observed_head: str,
+        hash_by_seq_fn: Callable[[int], str],
+    ) -> dict[str, Any]:
+        repo_l = repository.lower()
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT seq, head_sha256 FROM lineage_floors WHERE repository = ? AND target_subdir = ?",
+                (repo_l, target_subdir),
+            ).fetchone()
+            floor_seq = int(row["seq"]) if row is not None else 0
+            floor_head = str(row["head_sha256"]) if row is not None else GENESIS_HEAD
+
+            if observed_seq < floor_seq:
+                raise ValueError(f"CANONICAL_LINEAGE_LOCAL_ROLLBACK_OR_OMISSION: observed_seq={observed_seq} local_floor_seq={floor_seq}")
+            observed_at_floor = hash_by_seq_fn(floor_seq)
+            if observed_at_floor != floor_head:
+                raise ValueError(f"CANONICAL_LINEAGE_LOCAL_FORK_OR_OMISSION: seq={floor_seq}")
+
+            if observed_seq > floor_seq:
+                now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                conn.execute(
+                    """
+                    INSERT INTO lineage_floors (repository, target_subdir, seq, head_sha256, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(repository, target_subdir) DO UPDATE SET
+                      seq = excluded.seq,
+                      head_sha256 = excluded.head_sha256,
+                      updated_at = excluded.updated_at
+                    """,
+                    (repo_l, target_subdir, observed_seq, observed_head, now_utc),
+                )
+            return {"seq": max(floor_seq, observed_seq), "head_sha256": observed_head if observed_seq > floor_seq else floor_head}
+
+        return self._with_immediate(_op)

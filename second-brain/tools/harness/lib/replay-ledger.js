@@ -1,0 +1,293 @@
+'use strict';
+
+// Shared Local Transactional SQLite WAL Replay, Policy-Revision & Lineage-Floor Store (IV-NX-01, IV-NX-03, IV-NX-06).
+//
+// Explicit boundary:
+// - Strictly a local anti-replay / anti-rollback / monotonic-floor state store.
+// - NEVER stores canonical memory content and NEVER becomes a competing canonical memory authority.
+// - Uses built-in Node `node:sqlite` (`DatabaseSync`) with kernel-managed SQLite WAL + BEGIN IMMEDIATE
+//   locking (interoperating directly with Python `sqlite3` on the exact same DB file!).
+// - Zero custom user-space `.lock` files, zero PID-reuse deadlocks, zero empty-lock deadlocks,
+//   zero ABA simultaneous-reclaimer unlink races.
+// - Explicitly distinguishes process-crash atomicity from hardware power-loss durability.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+
+const LEDGER_FILENAME = 'authority-replay-ledger.sqlite';
+const REQUIRED_TABLES = ['ledger_meta', 'policy_revisions', 'consumed_nonces', 'lineage_floors', 'op_leases'];
+const SCHEMA_VERSION = '4';
+const GENESIS_HEAD = '0'.repeat(64);
+
+function assertNotSymlinkOrHardlink(filePath) {
+  if (!fs.existsSync(filePath)) return;
+  const st = fs.lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+    throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: ${filePath}`);
+  }
+}
+
+function openReplayLedgerDb(stateDirectory) {
+  const dir = path.resolve(stateDirectory);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dbPath = path.join(dir, LEDGER_FILENAME);
+  assertNotSymlinkOrHardlink(dbPath);
+  const existed = fs.existsSync(dbPath);
+  const existingSize = existed ? fs.statSync(dbPath).size : 0;
+
+  // Fail closed on truncated/corrupt pre-existing file (never silently wipe & reset high-water epoch!)
+  if (existed && existingSize === 0) {
+    throw new Error('REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file');
+  }
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { timeout: 5000 });
+    db.exec('PRAGMA busy_timeout = 5000;');
+    const qc = db.prepare('PRAGMA quick_check;').get();
+    if (!qc || qc.quick_check !== 'ok') {
+      throw new Error(`quick_check=${qc ? qc.quick_check : 'null'}`);
+    }
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = FULL;');
+    db.exec('PRAGMA foreign_keys = ON;');
+  } catch (err) {
+    try { if (db) db.close(); } catch {}
+    throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
+    if (existed) {
+      const existingTables = new Set(
+        db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name)
+      );
+      if (existingTables.size > 0) {
+        for (const t of REQUIRED_TABLES) {
+          if (!existingTables.has(t)) {
+            throw new Error(`missing required table ${t}`);
+          }
+        }
+        const ver = db.prepare("SELECT value FROM ledger_meta WHERE key='schema_version'").get();
+        if (!ver || ver.value !== SCHEMA_VERSION) {
+          throw new Error(`unexpected schema_version=${ver ? ver.value : 'missing'}`);
+        }
+      }
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ledger_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS policy_revisions (
+        epoch INTEGER PRIMARY KEY,
+        policy_digest_sha256 TEXT NOT NULL UNIQUE,
+        recorded_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS consumed_nonces (
+        nonce TEXT PRIMARY KEY,
+        grant_ref TEXT NOT NULL,
+        effect TEXT NOT NULL,
+        consumed_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS lineage_floors (
+        repository TEXT NOT NULL,
+        target_subdir TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        head_sha256 TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repository, target_subdir)
+      );
+      CREATE TABLE IF NOT EXISTS op_leases (
+        repo_key TEXT PRIMARY KEY,
+        tx_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        owner_token TEXT NOT NULL,
+        holder_pid INTEGER NOT NULL,
+        started_at TEXT NOT NULL
+      );
+    `);
+    db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
+    db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)").run('PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED');
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(dbPath, 0o600); } catch {}
+    }
+    return { db, dbPath };
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function withImmediateTransaction(stateDirectory, fn) {
+  const { db } = openReplayLedgerDb(stateDirectory);
+  let inTx = false;
+  try {
+    // Retry BEGIN IMMEDIATE briefly on transient SQLITE_BUSY under high contention
+    const deadline = Date.now() + 5000;
+    while (!inTx) {
+      try {
+        db.exec('BEGIN IMMEDIATE;');
+        inTx = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/locked|busy/i.test(msg) || Date.now() > deadline) {
+          throw err;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+    const result = fn(db);
+
+    // Test-only external SIGKILL hook INSIDE BEGIN IMMEDIATE before COMMIT (IV-NX-06)
+    if (process.env.PSB_LEDGER_SIGKILL_TEST_MARKER_FILE) {
+      fs.writeFileSync(
+        process.env.PSB_LEDGER_SIGKILL_TEST_MARKER_FILE,
+        JSON.stringify({ pid: process.pid, stage: 'MID_SQLITE_TX' }) + '\n'
+      );
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+    }
+
+    db.exec('COMMIT;');
+    inTx = false;
+    return result;
+  } catch (err) {
+    if (inTx) {
+      try { db.exec('ROLLBACK;'); } catch {}
+    }
+    throw err;
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
+function createReplayLedger(stateDirectory) {
+  const resolvedDir = path.resolve(stateDirectory);
+
+  // IV-NX-01: Monotonic epoch + content-digest binding (rejects same-epoch conflicts & superseded replays)
+  function verifyAndRecordPolicyRevision(policyEpoch, policyDigestSha256, anchorMinEpoch) {
+    return withImmediateTransaction(resolvedDir, db => {
+      const hwRow = db.prepare('SELECT MAX(epoch) AS hw FROM policy_revisions').get();
+      const highWater = hwRow && Number.isSafeInteger(hwRow.hw) ? hwRow.hw : 0;
+      const effectiveFloor = Math.max(highWater, anchorMinEpoch);
+
+      if (policyEpoch < effectiveFloor) {
+        throw new Error(`STALE_POLICY_EPOCH_REJECTED: presented=${policyEpoch} floor=${effectiveFloor}`);
+      }
+
+      const byDigest = db.prepare('SELECT epoch FROM policy_revisions WHERE policy_digest_sha256 = ?').get(policyDigestSha256);
+      if (byDigest && byDigest.epoch < highWater) {
+        throw new Error(`SUPERSEDED_POLICY_REPLAY_REJECTED: digest_epoch=${byDigest.epoch} high_water=${highWater}`);
+      }
+
+      const byEpoch = db.prepare('SELECT policy_digest_sha256 FROM policy_revisions WHERE epoch = ?').get(policyEpoch);
+      if (byEpoch) {
+        if (byEpoch.policy_digest_sha256 !== policyDigestSha256) {
+          throw new Error(`CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH: epoch=${policyEpoch}`);
+        }
+        return { high_water_epoch: Math.max(highWater, policyEpoch), recorded: false };
+      }
+
+      if (byDigest && byDigest.epoch !== policyEpoch) {
+        throw new Error(`CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH: digest already bound to epoch=${byDigest.epoch}`);
+      }
+
+      db.prepare('INSERT INTO policy_revisions (epoch, policy_digest_sha256, recorded_at) VALUES (?, ?, ?)').run(
+        policyEpoch,
+        policyDigestSha256,
+        new Date().toISOString()
+      );
+      return { high_water_epoch: Math.max(highWater, policyEpoch), recorded: true };
+    });
+  }
+
+  function hasConsumedNonce(nonce) {
+    return withImmediateTransaction(resolvedDir, db => {
+      const row = db.prepare('SELECT nonce FROM consumed_nonces WHERE nonce = ?').get(nonce);
+      return Boolean(row);
+    });
+  }
+
+  function consumeNonce(nonce, grantRef, effect = 'PROMOTE_MEMORY') {
+    return withImmediateTransaction(resolvedDir, db => {
+      const existing = db.prepare('SELECT nonce FROM consumed_nonces WHERE nonce = ?').get(nonce);
+      if (existing) {
+        throw new Error(`GRANT_REPLAY_DETECTED: nonce=${nonce}`);
+      }
+      try {
+        db.prepare('INSERT INTO consumed_nonces (nonce, grant_ref, effect, consumed_at) VALUES (?, ?, ?, ?)').run(
+          nonce,
+          grantRef,
+          effect,
+          new Date().toISOString()
+        );
+      } catch (err) {
+        if (/UNIQUE|PRIMARY/i.test(err instanceof Error ? err.message : String(err))) {
+          throw new Error(`GRANT_REPLAY_DETECTED: nonce=${nonce}`);
+        }
+        throw err;
+      }
+      return { consumed: true, nonce };
+    });
+  }
+
+  // IV-NX-03: Local monotonic lineage floor (detects trailing rollback/omission & forks without breaking appends!)
+  function getLineageFloor(repository, targetSubdir) {
+    return withImmediateTransaction(resolvedDir, db => {
+      const row = db.prepare('SELECT seq, head_sha256 FROM lineage_floors WHERE repository = ? AND target_subdir = ?').get(
+        repository.toLowerCase(),
+        targetSubdir
+      );
+      if (!row) return { seq: 0, head_sha256: GENESIS_HEAD };
+      return { seq: row.seq, head_sha256: row.head_sha256 };
+    });
+  }
+
+  function verifyAndAdvanceLineageFloor(repository, targetSubdir, observedSeq, observedHead, hashBySeqFn) {
+    const repoL = repository.toLowerCase();
+    return withImmediateTransaction(resolvedDir, db => {
+      const row = db.prepare('SELECT seq, head_sha256 FROM lineage_floors WHERE repository = ? AND target_subdir = ?').get(
+        repoL,
+        targetSubdir
+      );
+      const floorSeq = row ? row.seq : 0;
+      const floorHead = row ? row.head_sha256 : GENESIS_HEAD;
+
+      if (observedSeq < floorSeq) {
+        throw new Error(`CANONICAL_LINEAGE_LOCAL_ROLLBACK_OR_OMISSION: observed_seq=${observedSeq} local_floor_seq=${floorSeq}`);
+      }
+      const observedAtFloor = hashBySeqFn(floorSeq);
+      if (observedAtFloor !== floorHead) {
+        throw new Error(`CANONICAL_LINEAGE_LOCAL_FORK_OR_OMISSION: seq=${floorSeq} observed=${observedAtFloor} local_floor=${floorHead}`);
+      }
+
+      if (observedSeq > floorSeq) {
+        db.prepare(`
+          INSERT INTO lineage_floors (repository, target_subdir, seq, head_sha256, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(repository, target_subdir) DO UPDATE SET
+            seq = excluded.seq,
+            head_sha256 = excluded.head_sha256,
+            updated_at = excluded.updated_at
+        `).run(repoL, targetSubdir, observedSeq, observedHead, new Date().toISOString());
+      }
+      return { seq: Math.max(floorSeq, observedSeq), head_sha256: observedSeq > floorSeq ? observedHead : floorHead };
+    });
+  }
+
+  return Object.freeze({
+    dbPath: path.join(resolvedDir, LEDGER_FILENAME),
+    verifyAndRecordPolicyRevision,
+    hasConsumedNonce,
+    consumeNonce,
+    getLineageFloor,
+    verifyAndAdvanceLineageFloor,
+    withImmediateTransaction: fn => withImmediateTransaction(resolvedDir, fn),
+  });
+}
+
+module.exports = {
+  LEDGER_FILENAME,
+  createReplayLedger,
+};

@@ -1,11 +1,12 @@
 'use strict';
 
-// Governed Institutional Memory Lifecycle (V3 — CR-05, CR-06, CR-07):
-// - CR-05: Terminal lineage checkpoint enforcement, complete certificate semantics, explicit historical revocations
-// - CR-06: Transaction-scoped recovery & path-scoped canonical sync (ZERO whole-worktree `read-tree -u --reset`;
-//          unrelated tracked, staged, and untracked engineering work is NEVER touched or discarded),
-//          exclusive promotion/recovery serialization, tx_id-scoped temp cleanup
-// - CR-07: Complete Git metadata custody & hardened git invocation (-c core.hooksPath=/dev/null -c core.fsmonitor=false)
+// Governed Institutional Memory Lifecycle (Iteration V — IV-NX-03, IV-NX-04, IV-NX-05, IV-NX-06):
+// - IV-NX-03: Authenticated prefix checkpoint + verified authorized append transitions with monotonic
+//             Git commit ancestry + local monotonic lineage floor (promotion NEVER bricks reads!) +
+//             complete provenance authentication (source.url, base_sha_at_promotion, branch, target_subdir).
+// - IV-NX-04: Scoped sync rejects staged, unstaged, AND untracked conflicts at canonical paths;
+//             transactional SQLite `op_leases` binds recovery lock reclamation to exact `tx_id`.
+// - IV-NX-05: Continuous held-FD Git metadata custody across entire governed effect + allowed-transition checks.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,6 +19,8 @@ const {
   assertNoSymlinkPath,
   pathsEqualPlatform,
   isPidAlive,
+  acquireContinuousGitCustody,
+  expectedDeterministicSourceUrl,
 } = require('./memory-authority');
 
 const GENESIS_LINEAGE_SHA256 = '0'.repeat(64);
@@ -84,13 +87,26 @@ function computeCanonicalRecordId({ repository, subjectKey, source, candidateSha
   })).slice(0, 16)}`;
 }
 
+// IV-NX-03: Complete provenance-authenticated record body digest (zero unauthenticated metadata!)
 function computeCanonicalRecordBodySha256(recordBody) {
+  const src = recordBody.source || {};
+  const derivedUrl = expectedDeterministicSourceUrl(recordBody.repository, src.issue, src.comment);
   return sha256(canonicalSerialize({
     id: recordBody.id,
     repository: recordBody.repository,
+    target_subdir: recordBody.target_subdir,
     subject_key: recordBody.subject_key,
+    base_sha_at_promotion: recordBody.base_sha_at_promotion,
+    branch_at_promotion: recordBody.branch_at_promotion,
     candidate_sha: recordBody.candidate_sha,
     candidate_payload_sha256: recordBody.candidate_payload_sha256,
+    source: {
+      repository: src.repository,
+      issue: src.issue,
+      comment: src.comment,
+      updated_at: src.updated_at,
+      url: derivedUrl,
+    },
     supersedes_id: recordBody.supersedes_id,
     supersedes_record_sha256: recordBody.supersedes_record_sha256,
     prev_lineage_head_sha256: recordBody.prev_lineage_head_sha256,
@@ -108,7 +124,6 @@ function assertCanonicalTargetSubdir(targetSubdir) {
   return norm;
 }
 
-// CR-07: Hardened git execution neutralizing repo hooks, fsmonitor, replace objects, and ext protocol
 function gitExec(cwd, args, { input = null, extraEnv = {} } = {}) {
   const cleanEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -168,68 +183,48 @@ function assertBoundWorktree(repoRoot, { repository, authorityVerifier }) {
   return { gitTop, gitDir: bound.git_dir, bound };
 }
 
-// CR-06: Shared exclusive operation lock serializing BOTH promotions AND recovery!
-function acquireMemoryOpLock(gitDir, { op, txId, reclaimDeadPid = false }) {
-  const lockPath = path.join(gitDir, 'forge-memory-op.lock');
+// IV-NX-04 & IV-NX-06: Kernel-serialized SQLite WAL operation lease binding recovery to exact `tx_id`!
+function acquireMemoryOpLease(authorityVerifier, repoKey, { op, txId }) {
+  const ledger = authorityVerifier.replayLedger;
   const myToken = crypto.randomUUID();
   let abandonedLockCleared = false;
 
-  const tryCreate = () => {
-    const fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-    try {
-      const payload = JSON.stringify({
-        pid: process.pid,
-        op,
-        tx_id: txId,
-        token: myToken,
-        started_at: new Date().toISOString(),
-      }) + '\n';
-      fs.writeSync(fd, payload);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+  ledger.withImmediateTransaction(db => {
+    const existing = db.prepare('SELECT tx_id, op, owner_token, holder_pid FROM op_leases WHERE repo_key = ?').get(repoKey);
+    if (!existing) {
+      db.prepare(
+        'INSERT INTO op_leases (repo_key, tx_id, op, owner_token, holder_pid, started_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(repoKey, txId, op, myToken, process.pid, new Date().toISOString());
+      return;
     }
-  };
 
-  try {
-    tryCreate();
-  } catch (err) {
-    if (!err || err.code !== 'EEXIST') throw err;
-    let info = null;
-    let raw = '';
-    try {
-      raw = fs.readFileSync(lockPath, 'utf8');
-      info = raw.trim() ? JSON.parse(raw) : null;
-    } catch {
-      info = null;
+    if (op === 'PROMOTE') {
+      throw new Error(`PROMOTION_LOCK_CONTENTION: lease held by tx=${existing.tx_id} op=${existing.op} pid=${existing.holder_pid}`);
     }
-    if (info && Number.isInteger(info.pid) && isPidAlive(info.pid) && info.pid !== process.pid) {
-      throw new Error(op === 'RECOVER'
-        ? `ACTIVE_PROMOTION_LOCK_LIVE_PID: pid=${info.pid} op=${info.op}`
-        : `PROMOTION_LOCK_CONTENTION: active lock held by pid=${info.pid} op=${info.op}`);
+
+    // op === 'RECOVER': strictly verify exact tx_id ownership AND dead PID!
+    if (existing.tx_id !== txId) {
+      throw new Error(`RECOVERY_LOCK_TX_ID_MISMATCH: lease_tx=${existing.tx_id} recovery_tx=${txId}`);
     }
-    if (!reclaimDeadPid) {
-      throw new Error('PROMOTION_LOCK_CONTENTION: abandoned lock requires authorized recovery');
+    if (existing.op !== 'PROMOTE') {
+      throw new Error(`RECOVERY_LOCK_OP_CONFLICT: existing_op=${existing.op}`);
     }
-    // Authorized recovery reclaims ONLY verified dead-PID abandoned lock!
-    if (info && raw && fs.readFileSync(lockPath, 'utf8') === raw) {
-      fs.unlinkSync(lockPath);
-      abandonedLockCleared = true;
+    if (Number.isInteger(existing.holder_pid) && isPidAlive(existing.holder_pid) && existing.holder_pid !== process.pid) {
+      throw new Error(`ACTIVE_PROMOTION_LOCK_LIVE_PID: pid=${existing.holder_pid} tx=${existing.tx_id}`);
     }
-    try {
-      tryCreate();
-    } catch (err2) {
-      throw new Error(`RECOVERY_LOCK_CONTENTION: ${err2 instanceof Error ? err2.message : String(err2)}`);
-    }
-  }
+    db.prepare(
+      'UPDATE op_leases SET op = ?, owner_token = ?, holder_pid = ?, started_at = ? WHERE repo_key = ? AND tx_id = ?'
+    ).run('RECOVER', myToken, process.pid, new Date().toISOString(), repoKey, txId);
+    abandonedLockCleared = true;
+  });
 
   return {
-    lockPath,
     abandonedLockCleared,
     release() {
       try {
-        const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        if (cur && cur.token === myToken) fs.unlinkSync(lockPath);
+        ledger.withImmediateTransaction(db => {
+          db.prepare('DELETE FROM op_leases WHERE repo_key = ? AND owner_token = ?').run(repoKey, myToken);
+        });
       } catch {}
     },
   };
@@ -257,8 +252,20 @@ function hasCommittedDirectory(gitTop, commitRef, normSubdir) {
   return res.ok && res.stdout.trim().length > 0;
 }
 
-// CR-06: Strictly path-scoped canonical working-tree + index sync (NEVER touches unrelated work!)
-function syncScopedCanonicalPaths(gitTop, commitSha, relRecordPath, normSubdir) {
+function committedBlobOid(gitTop, commitSha, relPath) {
+  const r = gitExec(gitTop, ['rev-parse', '--verify', `${commitSha}:${relPath}`]);
+  return r.ok && SHA_PATTERN.test(r.stdout) ? r.stdout : null;
+}
+
+function stagedIndexBlobOid(gitTop, relPath) {
+  const r = gitExec(gitTop, ['ls-files', '-s', '--', relPath]);
+  if (!r.ok || !r.stdout) return null;
+  const parts = r.stdout.split(/\s+/);
+  return parts.length >= 2 && SHA_PATTERN.test(parts[1]) ? parts[1] : null;
+}
+
+// IV-NX-04: Scoped canonical sync rejecting staged, unstaged, AND untracked conflicts at canonical paths!
+function syncScopedCanonicalPaths(gitTop, expectedPreSha, targetPostSha, relRecordPath, normSubdir) {
   const relIndexPath = `${normSubdir}/INDEX.json`;
   const targetPaths = [relRecordPath, relIndexPath];
   for (const p of targetPaths) {
@@ -266,30 +273,50 @@ function syncScopedCanonicalPaths(gitTop, commitSha, relRecordPath, normSubdir) 
       throw new Error(`SCOPED_SYNC_PATH_INVALID: ${p}`);
     }
   }
-  // Check ONLY these 2 canonical paths for conflicting local modifications!
-  const scopedStatus = gitExec(gitTop, ['status', '--porcelain', '--', ...targetPaths]);
-  if (!scopedStatus.ok) throw new Error('SCOPED_SYNC_STATUS_CHECK_FAILED');
-  // Note: after ref CAS moves HEAD without touching index, `git status` shows the old working-tree/index
-  // state relative to new HEAD — check ONLY that worktree matches index (no unstaged user edits to these 2 files).
-  const diffWt = gitExec(gitTop, ['diff', '--name-only', '--', ...targetPaths]);
-  if (!diffWt.ok || diffWt.stdout.trim() !== '') {
-    throw new Error(`SCOPED_SYNC_UNSTAGED_CONFLICT_IN_MEMORY_PATH: ${diffWt.stdout.trim()}`);
-  }
 
   for (const relPath of targetPaths) {
-    const oidRes = gitExec(gitTop, ['rev-parse', '--verify', `${commitSha}:${relPath}`]);
-    if (!oidRes.ok || !SHA_PATTERN.test(oidRes.stdout)) {
-      throw new Error(`SCOPED_SYNC_BLOB_MISSING: ${relPath}`);
+    const postOid = committedBlobOid(gitTop, targetPostSha, relPath);
+    if (!postOid) throw new Error(`SCOPED_SYNC_BLOB_MISSING: ${relPath}`);
+    const preOid = expectedPreSha ? committedBlobOid(gitTop, expectedPreSha, relPath) : null;
+    const idxOid = stagedIndexBlobOid(gitTop, relPath);
+
+    // 1. Refuse conflicting UNSTAGED working-tree edits on this canonical path
+    const diffWt = gitExec(gitTop, ['diff', '--name-only', '--', relPath]);
+    if (!diffWt.ok || diffWt.stdout.trim() !== '') {
+      throw new Error(`SCOPED_SYNC_UNSTAGED_CONFLICT_IN_MEMORY_PATH: ${relPath}`);
     }
-    const blobOid = oidRes.stdout;
-    const blobRes = gitExec(gitTop, ['cat-file', 'blob', blobOid]);
+
+    // 2. Refuse conflicting STAGED edits on this canonical path!
+    // Allowed index states: matches preOid (not yet synced), matches postOid (already synced), or null if newly created in post!
+    const validPreMatch = idxOid === preOid;
+    const validPostMatch = idxOid === postOid;
+    if (!validPreMatch && !validPostMatch) {
+      throw new Error(`SCOPED_SYNC_STAGED_CONFLICT_IN_MEMORY_PATH: ${relPath} (staged=${idxOid} pre=${preOid} post=${postOid})`);
+    }
+
+    // 3. Refuse conflicting UNTRACKED file already sitting at a newly created canonical path!
+    const fullPath = path.resolve(gitTop, relPath);
+    if (idxOid === null && fs.existsSync(fullPath)) {
+      const st = fs.lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`SCOPED_SYNC_SYMLINK_TARGET_DENIED: ${relPath}`);
+      }
+      const wtHashRes = gitExec(gitTop, ['hash-object', fullPath]);
+      if (!wtHashRes.ok || wtHashRes.stdout !== postOid) {
+        throw new Error(`SCOPED_SYNC_UNTRACKED_CONFLICT_IN_MEMORY_PATH: ${relPath}`);
+      }
+    }
+  }
+
+  // All conflict checks passed — atomically update ONLY these 2 canonical paths in index and working tree!
+  for (const relPath of targetPaths) {
+    const postOid = committedBlobOid(gitTop, targetPostSha, relPath);
+    const blobRes = gitExec(gitTop, ['cat-file', 'blob', postOid]);
     if (!blobRes.ok) throw new Error(`SCOPED_SYNC_BLOB_READ_FAILED: ${relPath}`);
 
-    // Update ONLY this exact path in the repository's default index (leaving unrelated staged files intact!)
-    const idxRes = gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${blobOid},${relPath}`]);
+    const idxRes = gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${postOid},${relPath}`]);
     if (!idxRes.ok) throw new Error(`SCOPED_SYNC_INDEX_UPDATE_FAILED: ${relPath}`);
 
-    // Atomic no-symlink write ONLY to this exact canonical file in the working tree
     const fullPath = path.resolve(gitTop, relPath);
     const parentDir = path.dirname(fullPath);
     fs.mkdirSync(parentDir, { recursive: true });
@@ -331,7 +358,7 @@ function proposedMemoryBootstrapContract(repository) {
   };
 }
 
-// CR-05: Strict public-key-only canonical memory reader with terminal lineage checkpoint & revocation semantics
+// IV-NX-03: Authenticated Prefix Checkpoint + Verified Authorized Append Transitions + Local Monotonic Floor!
 function loadApprovedRepositoryMemory(repoRoot, {
   repository,
   authorityVerifier,
@@ -360,24 +387,28 @@ function loadApprovedRepositoryMemory(repoRoot, {
 
   const committedFiles = listCommittedRecordFiles(gitTop, commitSha, normSubdir);
   const indexRaw = readCommittedGitFile(gitTop, commitSha, `${normSubdir}/INDEX.json`);
+  const hashBySeq = new Map([[0, GENESIS_LINEAGE_SHA256]]);
 
   if (indexRaw === null) {
     if (committedFiles.length > 0) {
       throw new Error('CANONICAL_INDEX_MISSING_WITH_RECORDS');
     }
-    if (checkpoint && (checkpoint.expected_record_count > 0 || checkpoint.expected_lineage_head_sha256 !== GENESIS_LINEAGE_SHA256)) {
-      throw new Error('CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION: expected non-empty authenticated checkpoint');
+    if (checkpoint && (checkpoint.prefix_seq > 0 || checkpoint.prefix_head_sha256 !== GENESIS_LINEAGE_SHA256)) {
+      throw new Error('CANONICAL_LINEAGE_PREFIX_CHECKPOINT_VIOLATION: expected non-empty authenticated prefix');
     }
+    authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(repo, normSubdir, 0, GENESIS_LINEAGE_SHA256, seq => hashBySeq.get(seq));
     return {
       repository: repo,
       observed_head: commitSha,
       lineage_head_sha256: GENESIS_LINEAGE_SHA256,
+      total_committed_records: 0,
       index_verified: true,
       signatures_verified: true,
-      checkpoint_verified: Boolean(checkpoint),
+      prefix_checkpoint_verified: Boolean(checkpoint),
       trust_mode: bound.trust_mode,
       operational_authority_established: bound.operational_authority_established,
       revocation_verification_scope: bound.revocation_verification_scope,
+      trust_assessment: bound.trust_assessment,
       records: [],
     };
   }
@@ -398,6 +429,7 @@ function loadApprovedRepositoryMemory(repoRoot, {
   }
 
   let runningHead = GENESIS_LINEAGE_SHA256;
+  let prevBaseSha = null;
   const verifiedById = new Map();
   const supersededBy = new Map();
   const orderedRecords = [];
@@ -432,6 +464,18 @@ function loadApprovedRepositoryMemory(repoRoot, {
       supersededBy.set(rec.supersedes_id, rec.id);
     }
 
+    // IV-NX-03: Enforce monotonic Git commit ancestry for base_sha_at_promotion!
+    if (typeof rec.base_sha_at_promotion !== 'string' || !SHA_PATTERN.test(rec.base_sha_at_promotion)) {
+      throw new Error(`CANONICAL_BASE_SHA_INVALID: ${rec.id}`);
+    }
+    if (!gitExec(gitTop, ['merge-base', '--is-ancestor', rec.base_sha_at_promotion, commitSha]).ok) {
+      throw new Error(`CANONICAL_BASE_SHA_ANCESTRY_VIOLATION: ${rec.id}`);
+    }
+    if (prevBaseSha && !gitExec(gitTop, ['merge-base', '--is-ancestor', prevBaseSha, rec.base_sha_at_promotion]).ok) {
+      throw new Error(`CANONICAL_BASE_SHA_NON_MONOTONIC: ${rec.id}`);
+    }
+    prevBaseSha = rec.base_sha_at_promotion;
+
     const certStatus = authorityVerifier.verifyCanonicalRecordCertificate(rec, {
       expectedRepository: repo,
       expectedTargetSubdir: normSubdir,
@@ -442,6 +486,8 @@ function loadApprovedRepositoryMemory(repoRoot, {
       throw new Error(`INDEX_LINEAGE_HEAD_TAMPERED: ${entry.id}`);
     }
     runningHead = nextHead;
+    hashBySeq.set(i + 1, runningHead);
+
     const enriched = {
       ...rec,
       record_sha256: actualSha,
@@ -456,17 +502,26 @@ function loadApprovedRepositoryMemory(repoRoot, {
     throw new Error('INDEX_FINAL_LINEAGE_HEAD_MISMATCH');
   }
 
-  // CR-05: Enforce authenticated terminal lineage checkpoint (detects coordinated record+index omission!)
+  // IV-NX-03 Invariant 1: Authenticated Prefix Checkpoint (allows authorized appends m >= C_seq while rejecting rollback/omission!)
   if (checkpoint) {
     if (
-      runningHead !== checkpoint.expected_lineage_head_sha256 ||
-      orderedRecords.length !== checkpoint.expected_record_count
+      orderedRecords.length < checkpoint.prefix_seq ||
+      hashBySeq.get(checkpoint.prefix_seq) !== checkpoint.prefix_head_sha256
     ) {
       throw new Error(
-        `CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION: observed_head=${runningHead} count=${orderedRecords.length} expected_head=${checkpoint.expected_lineage_head_sha256} expected_count=${checkpoint.expected_record_count}`
+        `CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION: observed_count=${orderedRecords.length} prefix_seq=${checkpoint.prefix_seq}`
       );
     }
   }
+
+  // IV-NX-03 Invariant 2: Local Monotonic Lineage Floor (detects trailing rollback/omission & forks!)
+  const localFloor = authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(
+    repo,
+    normSubdir,
+    orderedRecords.length,
+    runningHead,
+    seq => hashBySeq.get(seq)
+  );
 
   const finalRecords = [];
   for (const rec of orderedRecords) {
@@ -487,12 +542,15 @@ function loadApprovedRepositoryMemory(repoRoot, {
     observed_head: commitSha,
     lineage_head_sha256: runningHead,
     total_committed_records: orderedRecords.length,
+    local_lineage_floor: localFloor,
     index_verified: true,
     signatures_verified: true,
     checkpoint_verified: Boolean(checkpoint),
+    prefix_checkpoint_verified: Boolean(checkpoint),
     trust_mode: bound.trust_mode,
     operational_authority_established: bound.operational_authority_established,
     revocation_verification_scope: bound.revocation_verification_scope,
+    trust_assessment: bound.trust_assessment,
     records: finalRecords,
   };
 }
@@ -540,273 +598,303 @@ function promoteMemoryCandidate(candidate, {
   }
 
   const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+  const continuousCustody = acquireContinuousGitCustody(gitTop, bound.binding, {
+    requireIsolatedExecutor: bound.require_isolated_executor,
+  });
 
-  const branchRes = gitExec(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  if (!branchRes.ok) throw new Error('GIT_BRANCH_UNRESOLVED');
-  const branch = branchRes.stdout;
-  if (isProtectedBranch(branch)) {
-    throw new Error(`PROTECTED_BRANCH_WRITE_DENIED: ${branch}`);
-  }
-  const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
-  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
-  const observedHead = headRes.stdout;
-  if (expectedBaseSha !== observedHead) {
-    throw new Error(`STALE_BASE_SHA: expected=${expectedBaseSha} observed=${observedHead}`);
-  }
-
-  // CR-06: Only require canonical memory directory itself to be clean — unrelated work elsewhere is preserved!
-  const memoryDirtyRes = gitExec(gitTop, ['status', '--porcelain', '--', `${normSubdir}/`]);
-  if (!memoryDirtyRes.ok || memoryDirtyRes.stdout !== '') {
-    throw new Error('CANONICAL_MEMORY_SUBDIR_DIRTY_DENIED');
-  }
-
-  const candObjRes = gitExec(gitTop, ['cat-file', '-t', candidate.candidate_sha]);
-  if (!candObjRes.ok || candObjRes.stdout !== 'commit') {
-    throw new Error(`SOURCE_SHA_NOT_FOUND_IN_REPO: ${candidate.candidate_sha}`);
-  }
-  if (!hasCommittedDirectory(gitTop, observedHead, normSubdir)) {
-    return {
-      promoted: false,
-      canonical_memory_mutated: false,
-      ...proposedMemoryBootstrapContract(repo),
-    };
-  }
-
-  const preNonce = String(grantEnvelope?.payload?.nonce || 'unknown').replace(/[^A-Za-z0-9._-]/g, '');
-  const txId = `tx-${preNonce}`;
-  const lock = acquireMemoryOpLock(gitDir, { op: 'PROMOTE', txId, reclaimDeadPid: false });
-  const tmpIndexFile = path.join(gitDir, `forge-memory-tmp-index-${txId}`);
   try {
-    const preState = loadApprovedRepositoryMemory(gitTop, {
-      repository: repo,
-      authorityVerifier,
-      commitRef: observedHead,
-      includeSuperseded: true,
-      includeRevoked: true,
-      targetSubdir: normSubdir,
-    });
-    const prevLineageHead = preState.lineage_head_sha256;
-
-    const verifiedAtt = authorityVerifier.verifySignedSourceAttestation(attestationEnvelope, candidate);
-    const verifiedGrant = authorityVerifier.verifySignedGrant(grantEnvelope, {
-      effect: 'PROMOTE_MEMORY',
-      repository: repo,
-      candidate,
-      expectedBaseSha: observedHead,
-      targetSubdir: normSubdir,
-      prevLineageHeadSha256: prevLineageHead,
-    });
-    const g = verifiedGrant.payload;
-
-    const receiptRef = `refs/forge/memory-receipts/${g.nonce}`;
-    const existingReceipt = gitExec(gitTop, ['show-ref', '--verify', '--quiet', receiptRef]);
-    if (existingReceipt.ok) {
-      throw new Error(`GRANT_REPLAY_DETECTED: git receipt ref already exists for nonce ${g.nonce}`);
+    const branchRes = gitExec(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (!branchRes.ok) throw new Error('GIT_BRANCH_UNRESOLVED');
+    const branch = branchRes.stdout;
+    if (isProtectedBranch(branch)) {
+      throw new Error(`PROTECTED_BRANCH_WRITE_DENIED: ${branch}`);
+    }
+    const symHeadBefore = gitExec(gitTop, ['symbolic-ref', 'HEAD']).stdout;
+    const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+    if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
+    const observedHead = headRes.stdout;
+    if (expectedBaseSha !== observedHead) {
+      throw new Error(`STALE_BASE_SHA: expected=${expectedBaseSha} observed=${observedHead}`);
     }
 
-    const subjectKey = candidate.subject_key || `${repo.split('/')[1]}:${candidate.source.issue}`;
-    if (!SUBJECT_PATTERN.test(subjectKey)) throw new Error('INVALID_SUBJECT_KEY');
-    const promotedRecords = (candidate.records || []).map(r => ({
-      kind: r.kind,
-      text: r.text,
-      certainty: 'APPROVED_CANONICAL',
-    }));
-    const recordId = computeCanonicalRecordId({
-      repository: repo,
-      subjectKey,
-      source: candidate.source,
-      candidateSha: candidate.candidate_sha,
-      records: promotedRecords,
-    });
-    const relPath = path.posix.join(normSubdir, 'records', `${recordId}.json`);
-    if (!CANONICAL_RECORD_PATH_RE.test(relPath)) throw new Error('CANONICAL_RECORD_PATH_INVALID');
+    const memoryDirtyRes = gitExec(gitTop, ['status', '--porcelain', '--', `${normSubdir}/`]);
+    if (!memoryDirtyRes.ok || memoryDirtyRes.stdout !== '') {
+      throw new Error('CANONICAL_MEMORY_SUBDIR_DIRTY_DENIED');
+    }
 
-    const activeSameSubject = preState.records.filter(r => r.status === 'ACTIVE' && r.subject_key === subjectKey);
-    let supersedesId = null;
-    let supersedesRecordSha256 = null;
-    if (activeSameSubject.length > 0) {
-      if (!candidate.supersedes_id) {
-        throw new Error(`CONTRADICTORY_ACTIVE_RECORD: active record ${activeSameSubject[0].id} exists for ${subjectKey}`);
+    const candObjRes = gitExec(gitTop, ['cat-file', '-t', candidate.candidate_sha]);
+    if (!candObjRes.ok || candObjRes.stdout !== 'commit') {
+      throw new Error(`SOURCE_SHA_NOT_FOUND_IN_REPO: ${candidate.candidate_sha}`);
+    }
+    if (!hasCommittedDirectory(gitTop, observedHead, normSubdir)) {
+      return {
+        promoted: false,
+        canonical_memory_mutated: false,
+        ...proposedMemoryBootstrapContract(repo),
+      };
+    }
+
+    const preNonce = String(grantEnvelope?.payload?.nonce || 'unknown').replace(/[^A-Za-z0-9._-]/g, '');
+    const txId = `tx-${preNonce}`;
+    const repoKey = `${repo}:${normSubdir}`;
+    const lease = acquireMemoryOpLease(authorityVerifier, repoKey, { op: 'PROMOTE', txId });
+    const tmpIndexFile = path.join(gitDir, `forge-memory-tmp-index-${txId}`);
+    try {
+      const preState = loadApprovedRepositoryMemory(gitTop, {
+        repository: repo,
+        authorityVerifier,
+        commitRef: observedHead,
+        includeSuperseded: true,
+        includeRevoked: true,
+        targetSubdir: normSubdir,
+      });
+      const prevLineageHead = preState.lineage_head_sha256;
+
+      const verifiedAtt = authorityVerifier.verifySignedSourceAttestation(attestationEnvelope, candidate);
+      const verifiedGrant = authorityVerifier.verifySignedGrant(grantEnvelope, {
+        effect: 'PROMOTE_MEMORY',
+        repository: repo,
+        candidate,
+        expectedBaseSha: observedHead,
+        targetSubdir: normSubdir,
+        prevLineageHeadSha256: prevLineageHead,
+      });
+      const g = verifiedGrant.payload;
+
+      const receiptRef = `refs/forge/memory-receipts/${g.nonce}`;
+      const existingReceipt = gitExec(gitTop, ['show-ref', '--verify', '--quiet', receiptRef]);
+      if (existingReceipt.ok) {
+        throw new Error(`GRANT_REPLAY_DETECTED: git receipt ref already exists for nonce ${g.nonce}`);
       }
-      const prior = activeSameSubject.find(r => r.id === candidate.supersedes_id);
-      if (!prior) {
-        throw new Error(`SUPERSESSION_TARGET_NOT_ACTIVE: ${candidate.supersedes_id}`);
+
+      const subjectKey = candidate.subject_key || `${repo.split('/')[1]}:${candidate.source.issue}`;
+      if (!SUBJECT_PATTERN.test(subjectKey)) throw new Error('INVALID_SUBJECT_KEY');
+      const promotedRecords = (candidate.records || []).map(r => ({
+        kind: r.kind,
+        text: r.text,
+        certainty: 'APPROVED_CANONICAL',
+      }));
+      const derivedUrl = expectedDeterministicSourceUrl(repo, candidate.source.issue, candidate.source.comment);
+      const canonicalSource = {
+        repository: repo,
+        issue: candidate.source.issue,
+        comment: candidate.source.comment,
+        updated_at: candidate.source.updated_at,
+        url: derivedUrl,
+      };
+      const recordId = computeCanonicalRecordId({
+        repository: repo,
+        subjectKey,
+        source: canonicalSource,
+        candidateSha: candidate.candidate_sha,
+        records: promotedRecords,
+      });
+      const relPath = path.posix.join(normSubdir, 'records', `${recordId}.json`);
+      if (!CANONICAL_RECORD_PATH_RE.test(relPath)) throw new Error('CANONICAL_RECORD_PATH_INVALID');
+
+      const activeSameSubject = preState.records.filter(r => r.status === 'ACTIVE' && r.subject_key === subjectKey);
+      let supersedesId = null;
+      let supersedesRecordSha256 = null;
+      if (activeSameSubject.length > 0) {
+        if (!candidate.supersedes_id) {
+          throw new Error(`CONTRADICTORY_ACTIVE_RECORD: active record ${activeSameSubject[0].id} exists for ${subjectKey}`);
+        }
+        const prior = activeSameSubject.find(r => r.id === candidate.supersedes_id);
+        if (!prior) {
+          throw new Error(`SUPERSESSION_TARGET_NOT_ACTIVE: ${candidate.supersedes_id}`);
+        }
+        supersedesId = prior.id;
+        supersedesRecordSha256 = prior.record_sha256;
       }
-      supersedesId = prior.id;
-      supersedesRecordSha256 = prior.record_sha256;
-    }
 
-    const recordBody = {
-      id: recordId,
-      repository: repo,
-      subject_key: subjectKey,
-      candidate_sha: candidate.candidate_sha,
-      candidate_payload_sha256: payload_sha256,
-      supersedes_id: supersedesId,
-      supersedes_record_sha256: supersedesRecordSha256,
-      prev_lineage_head_sha256: prevLineageHead,
-      records: promotedRecords,
-    };
-    const recordBodySha256 = computeCanonicalRecordBodySha256(recordBody);
+      const recordBody = {
+        id: recordId,
+        repository: repo,
+        target_subdir: normSubdir,
+        subject_key: subjectKey,
+        base_sha_at_promotion: observedHead,
+        branch_at_promotion: branch,
+        candidate_sha: candidate.candidate_sha,
+        candidate_payload_sha256: payload_sha256,
+        source: canonicalSource,
+        supersedes_id: supersedesId,
+        supersedes_record_sha256: supersedesRecordSha256,
+        prev_lineage_head_sha256: prevLineageHead,
+        records: promotedRecords,
+      };
+      const recordBodySha256 = computeCanonicalRecordBodySha256(recordBody);
 
-    if (g.record_id !== recordId || g.record_body_sha256 !== recordBodySha256) {
-      throw new Error('GRANT_RECORD_BINDING_MISMATCH');
-    }
+      if (g.record_id !== recordId || g.record_body_sha256 !== recordBodySha256) {
+        throw new Error('GRANT_RECORD_BINDING_MISMATCH');
+      }
 
-    const promotedAt = g.approved_at || new Date(g.issued_at).toISOString();
-    const canonicalRecord = {
-      schema_version: 3,
-      ...recordBody,
-      trust_tier: 'APPROVED_CANONICAL',
-      base_sha_at_promotion: observedHead,
-      branch_at_promotion: branch,
-      source: candidate.source,
-      source_attestation: {
-        payload: verifiedAtt.payload,
-        attester_signature: verifiedAtt.attester_signature,
-      },
-      authority_certificate: {
-        grant_payload: g,
-        issuer_signature: verifiedGrant.issuer_signature,
-        reviewer_signature: verifiedGrant.reviewer_signature,
-      },
-      promoted_at: promotedAt,
-    };
-    authorityVerifier.verifyCanonicalRecordCertificate(canonicalRecord, {
-      expectedRepository: repo,
-      expectedTargetSubdir: normSubdir,
-    });
-
-    const newRecordRaw = JSON.stringify(canonicalRecord, null, 2) + '\n';
-    const newRecordSha = normalizedLfHash(newRecordRaw);
-    const newRecordBytes = Buffer.byteLength(newRecordRaw, 'utf8');
-    const newLineageHead = computeLineageHead(prevLineageHead, recordId, newRecordSha);
-
-    const priorIndexRaw = readCommittedGitFile(gitTop, observedHead, `${normSubdir}/INDEX.json`);
-    const priorEntries = priorIndexRaw ? parseStrictJson(priorIndexRaw).records : [];
-    const nextIndex = {
-      schema_version: 3,
-      repository: repo,
-      lineage_head_sha256: newLineageHead,
-      updated_at: promotedAt,
-      records: [
-        ...priorEntries,
-        {
-          seq: priorEntries.length + 1,
-          id: recordId,
-          subject_key: subjectKey,
-          path: relPath,
-          sha256: newRecordSha,
-          bytes: newRecordBytes,
-          supersedes_id: supersedesId,
-          supersedes_record_sha256: supersedesRecordSha256,
-          prev_lineage_head_sha256: prevLineageHead,
-          lineage_head_sha256: newLineageHead,
-          candidate_sha: candidate.candidate_sha,
-          promoted_at: promotedAt,
+      const promotedAt = g.approved_at || new Date(g.issued_at).toISOString();
+      const canonicalRecord = {
+        schema_version: 3,
+        ...recordBody,
+        trust_tier: 'APPROVED_CANONICAL',
+        source_attestation: {
+          payload: verifiedAtt.payload,
+          attester_signature: verifiedAtt.attester_signature,
         },
-      ],
-    };
-    const nextIndexRaw = JSON.stringify(nextIndex, null, 2) + '\n';
-    const nextIndexSha = normalizedLfHash(nextIndexRaw);
+        authority_certificate: {
+          grant_payload: g,
+          issuer_signature: verifiedGrant.issuer_signature,
+          reviewer_signature: verifiedGrant.reviewer_signature,
+        },
+        promoted_at: promotedAt,
+      };
+      authorityVerifier.verifyCanonicalRecordCertificate(canonicalRecord, {
+        expectedRepository: repo,
+        expectedTargetSubdir: normSubdir,
+      });
 
-    const hashRec = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: newRecordRaw });
-    if (!hashRec.ok || !SHA_PATTERN.test(hashRec.stdout)) throw new Error('GIT_HASH_OBJECT_RECORD_FAILED');
-    const hashIdx = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: nextIndexRaw });
-    if (!hashIdx.ok || !SHA_PATTERN.test(hashIdx.stdout)) throw new Error('GIT_HASH_OBJECT_INDEX_FAILED');
+      const newRecordRaw = JSON.stringify(canonicalRecord, null, 2) + '\n';
+      const newRecordSha = normalizedLfHash(newRecordRaw);
+      const newRecordBytes = Buffer.byteLength(newRecordRaw, 'utf8');
+      const newLineageHead = computeLineageHead(prevLineageHead, recordId, newRecordSha);
 
-    const idxEnv = { GIT_INDEX_FILE: tmpIndexFile };
-    if (!gitExec(gitTop, ['read-tree', observedHead], { extraEnv: idxEnv }).ok) {
-      throw new Error('GIT_READ_TREE_FAILED');
+      const priorIndexRaw = readCommittedGitFile(gitTop, observedHead, `${normSubdir}/INDEX.json`);
+      const priorEntries = priorIndexRaw ? parseStrictJson(priorIndexRaw).records : [];
+      const nextSeq = priorEntries.length + 1;
+      const nextIndex = {
+        schema_version: 3,
+        repository: repo,
+        lineage_head_sha256: newLineageHead,
+        updated_at: promotedAt,
+        records: [
+          ...priorEntries,
+          {
+            seq: nextSeq,
+            id: recordId,
+            subject_key: subjectKey,
+            path: relPath,
+            sha256: newRecordSha,
+            bytes: newRecordBytes,
+            supersedes_id: supersedesId,
+            supersedes_record_sha256: supersedesRecordSha256,
+            prev_lineage_head_sha256: prevLineageHead,
+            lineage_head_sha256: newLineageHead,
+            candidate_sha: candidate.candidate_sha,
+            promoted_at: promotedAt,
+          },
+        ],
+      };
+      const nextIndexRaw = JSON.stringify(nextIndex, null, 2) + '\n';
+      const nextIndexSha = normalizedLfHash(nextIndexRaw);
+
+      // Re-verify continuous FD custody right before creating Git objects & CAS ref update
+      continuousCustody.verifyUnchanged();
+
+      const hashRec = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: newRecordRaw });
+      if (!hashRec.ok || !SHA_PATTERN.test(hashRec.stdout)) throw new Error('GIT_HASH_OBJECT_RECORD_FAILED');
+      const hashIdx = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: nextIndexRaw });
+      if (!hashIdx.ok || !SHA_PATTERN.test(hashIdx.stdout)) throw new Error('GIT_HASH_OBJECT_INDEX_FAILED');
+
+      const idxEnv = { GIT_INDEX_FILE: tmpIndexFile };
+      if (!gitExec(gitTop, ['read-tree', observedHead], { extraEnv: idxEnv }).ok) {
+        throw new Error('GIT_READ_TREE_FAILED');
+      }
+      if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashRec.stdout},${relPath}`], { extraEnv: idxEnv }).ok) {
+        throw new Error('GIT_UPDATE_INDEX_RECORD_FAILED');
+      }
+      if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashIdx.stdout},${normSubdir}/INDEX.json`], { extraEnv: idxEnv }).ok) {
+        throw new Error('GIT_UPDATE_INDEX_MANIFEST_FAILED');
+      }
+      const writeTreeRes = gitExec(gitTop, ['write-tree'], { extraEnv: idxEnv });
+      if (!writeTreeRes.ok || !SHA_PATTERN.test(writeTreeRes.stdout)) throw new Error('GIT_WRITE_TREE_FAILED');
+      const newTreeSha = writeTreeRes.stdout;
+
+      const commitRes = gitExec(gitTop, [
+        '-c', 'core.fsync=all',
+        'commit-tree', newTreeSha, '-p', observedHead,
+        '-m', `memory: promote ${recordId} (grant ${g.grant_ref}, nonce ${g.nonce})`,
+      ], {
+        extraEnv: {
+          GIT_AUTHOR_NAME: g.reviewer_id,
+          GIT_AUTHOR_EMAIL: `${g.reviewer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
+          GIT_COMMITTER_NAME: g.issuer_id,
+          GIT_COMMITTER_EMAIL: `${g.issuer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
+        },
+      });
+      if (!commitRes.ok || !SHA_PATTERN.test(commitRes.stdout)) throw new Error('GIT_COMMIT_TREE_FAILED');
+      const newCommitSha = commitRes.stdout;
+
+      if (process.env.PSB_SIGKILL_TEST_STAGE === 'BEFORE_REF_CAS' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+        fs.writeFileSync(
+          process.env.PSB_SIGKILL_TEST_MARKER_FILE,
+          JSON.stringify({ pid: process.pid, stage: 'BEFORE_REF_CAS', tx_id: txId, new_commit: newCommitSha, record_path: relPath }) + '\n'
+        );
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+      }
+
+      const refTxScript = [
+        'start',
+        `update refs/heads/${branch} ${newCommitSha} ${observedHead}`,
+        `update ${receiptRef} ${newCommitSha} ${ZERO_OID}`,
+        'prepare',
+        'commit',
+        '',
+      ].join('\n');
+      const casRes = gitExec(gitTop, ['-c', 'core.fsync=all', 'update-ref', '--stdin'], { input: refTxScript });
+      if (!casRes.ok) {
+        throw new Error(`CONCURRENT_REF_CAS_CONFLICT: ${casRes.stderr || 'atomic ref update rejected'}`);
+      }
+
+      authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref, 'PROMOTE_MEMORY');
+      // Advance local monotonic lineage floor immediately upon authorized commit
+      const hashMap = new Map([[nextSeq - 1, prevLineageHead], [nextSeq, newLineageHead]]);
+      authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(repo, normSubdir, nextSeq, newLineageHead, seq => hashMap.get(seq) ?? prevLineageHead);
+
+      if (process.env.PSB_SIGKILL_TEST_STAGE === 'AFTER_REF_CAS_BEFORE_SYNC' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+        fs.writeFileSync(
+          process.env.PSB_SIGKILL_TEST_MARKER_FILE,
+          JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SYNC', tx_id: txId, new_commit: newCommitSha, record_path: relPath }) + '\n'
+        );
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+      }
+
+      // Re-verify continuous FD custody and unchanged HEAD symbolic ref target
+      continuousCustody.verifyUnchanged();
+      const symHeadAfter = gitExec(gitTop, ['symbolic-ref', 'HEAD']).stdout;
+      if (symHeadAfter !== symHeadBefore) {
+        throw new Error('CONTINUOUS_GIT_HEAD_SYMBOLIC_REF_CHANGED');
+      }
+
+      const syncedPaths = syncScopedCanonicalPaths(gitTop, observedHead, newCommitSha, relPath, normSubdir);
+
+      return {
+        promoted: true,
+        created: true,
+        canonical_memory_mutated: true,
+        tx_id: txId,
+        seq: nextSeq,
+        commit_sha: newCommitSha,
+        tree_sha: newTreeSha,
+        branch,
+        base_sha: observedHead,
+        superseded_record_id: supersedesId,
+        lineage_head_sha256: newLineageHead,
+        record: canonicalRecord,
+        path: relPath,
+        synced_paths: syncedPaths,
+        record_sha256: newRecordSha,
+        index_sha256: nextIndexSha,
+        trust_mode: bound.trust_mode,
+        operational_authority_established: bound.operational_authority_established,
+        revocation_verification_scope: bound.revocation_verification_scope,
+        trust_assessment: bound.trust_assessment,
+        durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
+      };
+    } finally {
+      try { fs.unlinkSync(tmpIndexFile); } catch {}
+      lease.release();
     }
-    if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashRec.stdout},${relPath}`], { extraEnv: idxEnv }).ok) {
-      throw new Error('GIT_UPDATE_INDEX_RECORD_FAILED');
-    }
-    if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashIdx.stdout},${normSubdir}/INDEX.json`], { extraEnv: idxEnv }).ok) {
-      throw new Error('GIT_UPDATE_INDEX_MANIFEST_FAILED');
-    }
-    const writeTreeRes = gitExec(gitTop, ['write-tree'], { extraEnv: idxEnv });
-    if (!writeTreeRes.ok || !SHA_PATTERN.test(writeTreeRes.stdout)) throw new Error('GIT_WRITE_TREE_FAILED');
-    const newTreeSha = writeTreeRes.stdout;
-
-    const commitRes = gitExec(gitTop, [
-      '-c', 'core.fsync=all',
-      'commit-tree', newTreeSha, '-p', observedHead,
-      '-m', `memory: promote ${recordId} (grant ${g.grant_ref}, nonce ${g.nonce})`,
-    ], {
-      extraEnv: {
-        GIT_AUTHOR_NAME: g.reviewer_id,
-        GIT_AUTHOR_EMAIL: `${g.reviewer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
-        GIT_COMMITTER_NAME: g.issuer_id,
-        GIT_COMMITTER_EMAIL: `${g.issuer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
-      },
-    });
-    if (!commitRes.ok || !SHA_PATTERN.test(commitRes.stdout)) throw new Error('GIT_COMMIT_TREE_FAILED');
-    const newCommitSha = commitRes.stdout;
-
-    if (process.env.PSB_SIGKILL_TEST_STAGE === 'BEFORE_REF_CAS' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
-      fs.writeFileSync(
-        process.env.PSB_SIGKILL_TEST_MARKER_FILE,
-        JSON.stringify({ pid: process.pid, stage: 'BEFORE_REF_CAS', tx_id: txId, new_commit: newCommitSha, record_path: relPath }) + '\n'
-      );
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
-    }
-
-    const refTxScript = [
-      'start',
-      `update refs/heads/${branch} ${newCommitSha} ${observedHead}`,
-      `update ${receiptRef} ${newCommitSha} ${ZERO_OID}`,
-      'prepare',
-      'commit',
-      '',
-    ].join('\n');
-    const casRes = gitExec(gitTop, ['-c', 'core.fsync=all', 'update-ref', '--stdin'], { input: refTxScript });
-    if (!casRes.ok) {
-      throw new Error(`CONCURRENT_REF_CAS_CONFLICT: ${casRes.stderr || 'atomic ref update rejected'}`);
-    }
-
-    authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref);
-
-    if (process.env.PSB_SIGKILL_TEST_STAGE === 'AFTER_REF_CAS_BEFORE_SYNC' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
-      fs.writeFileSync(
-        process.env.PSB_SIGKILL_TEST_MARKER_FILE,
-        JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SYNC', tx_id: txId, new_commit: newCommitSha, record_path: relPath }) + '\n'
-      );
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
-    }
-
-    // CR-06: Path-scoped sync of ONLY the 2 canonical files (unrelated engineering work stays 100% untouched!)
-    assertBoundWorktree(gitTop, { repository: repo, authorityVerifier });
-    const syncedPaths = syncScopedCanonicalPaths(gitTop, newCommitSha, relPath, normSubdir);
-
-    return {
-      promoted: true,
-      created: true,
-      canonical_memory_mutated: true,
-      tx_id: txId,
-      commit_sha: newCommitSha,
-      tree_sha: newTreeSha,
-      branch,
-      base_sha: observedHead,
-      superseded_record_id: supersedesId,
-      lineage_head_sha256: newLineageHead,
-      record: canonicalRecord,
-      path: relPath,
-      synced_paths: syncedPaths,
-      record_sha256: newRecordSha,
-      index_sha256: nextIndexSha,
-      trust_mode: bound.trust_mode,
-      operational_authority_established: bound.operational_authority_established,
-      revocation_verification_scope: bound.revocation_verification_scope,
-      durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
-    };
   } finally {
-    try { fs.unlinkSync(tmpIndexFile); } catch {}
-    lock.release();
+    continuousCustody.release();
   }
 }
 
-// CR-06: Transaction-scoped authorized recovery serialized against promotion (NEVER touches unrelated work!)
 function recoverMemoryPromotion(repoRoot, {
   repository,
   authorityVerifier,
@@ -822,75 +910,83 @@ function recoverMemoryPromotion(repoRoot, {
   const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
   const repo = String(repository || '').toLowerCase();
   const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
-
-  const verifiedGrant = authorityVerifier.verifySignedGrant(recoveryGrantEnvelope, {
-    effect: 'RECOVER_PROMOTION',
-    repository: repo,
-    expectedPreSha,
-    expectedPostSha,
-    expectedTxId,
-    targetSubdir: normSubdir,
+  const continuousCustody = acquireContinuousGitCustody(gitTop, bound.binding, {
+    requireIsolatedExecutor: bound.require_isolated_executor,
   });
-  const g = verifiedGrant.payload;
 
-  // Serialize recovery against active promotions using the SAME exclusive lock!
-  const lock = acquireMemoryOpLock(gitDir, { op: 'RECOVER', txId: g.tx_id, reclaimDeadPid: true });
   try {
-    const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
-    if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
-    const observedHead = headRes.stdout;
-    if (observedHead !== expectedPreSha && observedHead !== expectedPostSha) {
-      throw new Error(`RECOVERY_UNEXPECTED_HEAD: observed=${observedHead}`);
-    }
-
-    // Scoped cleanup: remove ONLY the exact transaction's temp index file!
-    const scopedTmpIndex = path.join(gitDir, `forge-memory-tmp-index-${g.tx_id}`);
-    let scopedTempIndexCleared = false;
-    if (fs.existsSync(scopedTmpIndex)) {
-      const st = fs.lstatSync(scopedTmpIndex);
-      if (st.isFile() && !st.isSymbolicLink()) {
-        fs.unlinkSync(scopedTmpIndex);
-        scopedTempIndexCleared = true;
-      }
-    }
-
-    const verifiedState = loadApprovedRepositoryMemory(gitTop, {
+    const verifiedGrant = authorityVerifier.verifySignedGrant(recoveryGrantEnvelope, {
+      effect: 'RECOVER_PROMOTION',
       repository: repo,
-      authorityVerifier,
-      commitRef: observedHead,
-      includeSuperseded: true,
-      includeRevoked: true,
+      expectedPreSha,
+      expectedPostSha,
+      expectedTxId,
       targetSubdir: normSubdir,
     });
+    const g = verifiedGrant.payload;
 
-    let syncedPaths = [];
-    if (g.allowed_action === 'SYNC_SCOPED_RECORD_AND_INDEX') {
-      if (observedHead !== expectedPostSha) {
-        throw new Error('RECOVERY_SYNC_REQUIRES_COMMITTED_POST_SHA');
+    const repoKey = `${repo}:${normSubdir}`;
+    const lease = acquireMemoryOpLease(authorityVerifier, repoKey, { op: 'RECOVER', txId: g.tx_id });
+    try {
+      const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+      if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
+      const observedHead = headRes.stdout;
+      if (observedHead !== expectedPreSha && observedHead !== expectedPostSha) {
+        throw new Error(`RECOVERY_UNEXPECTED_HEAD: observed=${observedHead}`);
       }
-      // Strictly sync ONLY the exact record file + INDEX.json (unrelated tracked, staged, untracked work untouched!)
-      syncedPaths = syncScopedCanonicalPaths(gitTop, observedHead, g.target_record_path, normSubdir);
+
+      const scopedTmpIndex = path.join(gitDir, `forge-memory-tmp-index-${g.tx_id}`);
+      let scopedTempIndexCleared = false;
+      if (fs.existsSync(scopedTmpIndex)) {
+        const st = fs.lstatSync(scopedTmpIndex);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          fs.unlinkSync(scopedTmpIndex);
+          scopedTempIndexCleared = true;
+        }
+      }
+
+      const verifiedState = loadApprovedRepositoryMemory(gitTop, {
+        repository: repo,
+        authorityVerifier,
+        commitRef: observedHead,
+        includeSuperseded: true,
+        includeRevoked: true,
+        targetSubdir: normSubdir,
+      });
+
+      let syncedPaths = [];
+      if (g.allowed_action === 'SYNC_SCOPED_RECORD_AND_INDEX') {
+        if (observedHead !== expectedPostSha) {
+          throw new Error('RECOVERY_SYNC_REQUIRES_COMMITTED_POST_SHA');
+        }
+        continuousCustody.verifyUnchanged();
+        syncedPaths = syncScopedCanonicalPaths(gitTop, expectedPreSha, observedHead, g.target_record_path, normSubdir);
+      }
+
+      continuousCustody.verifyUnchanged();
+      authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref, 'RECOVER_PROMOTION');
+
+      return {
+        recovered: true,
+        tx_id: g.tx_id,
+        resolution: observedHead === expectedPostSha ? 'COMMITTED_HEAD_SCOPED_SYNC' : 'UNCOMMITTED_PRE_STATE_PRESERVED',
+        observed_head: observedHead,
+        abandoned_lock_cleared: lease.abandonedLockCleared,
+        scoped_temp_index_cleared: scopedTempIndexCleared,
+        synced_paths: syncedPaths,
+        unrelated_worktree_untouched: true,
+        lineage_head_sha256: verifiedState.lineage_head_sha256,
+        trust_mode: bound.trust_mode,
+        operational_authority_established: bound.operational_authority_established,
+        revocation_verification_scope: bound.revocation_verification_scope,
+        trust_assessment: bound.trust_assessment,
+        durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
+      };
+    } finally {
+      lease.release();
     }
-
-    authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref);
-
-    return {
-      recovered: true,
-      tx_id: g.tx_id,
-      resolution: observedHead === expectedPostSha ? 'COMMITTED_HEAD_SCOPED_SYNC' : 'UNCOMMITTED_PRE_STATE_PRESERVED',
-      observed_head: observedHead,
-      abandoned_lock_cleared: lock.abandonedLockCleared,
-      scoped_temp_index_cleared: scopedTempIndexCleared,
-      synced_paths: syncedPaths,
-      unrelated_worktree_untouched: true,
-      lineage_head_sha256: verifiedState.lineage_head_sha256,
-      trust_mode: bound.trust_mode,
-      operational_authority_established: bound.operational_authority_established,
-      revocation_verification_scope: bound.revocation_verification_scope,
-      durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
-    };
   } finally {
-    lock.release();
+    continuousCustody.release();
   }
 }
 

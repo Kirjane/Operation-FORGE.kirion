@@ -351,9 +351,13 @@ function signPromotionBundle(fixture, {
   const recordBodySha256 = computeCanonicalRecordBodySha256({
     id: recordId,
     repository: repo,
+    target_subdir: targetSubdir,
     subject_key: subjectKey,
+    base_sha_at_promotion: expectedBaseSha,
+    branch_at_promotion: 'feat/memory-v3',
     candidate_sha: candidate.candidate_sha,
     candidate_payload_sha256: candidate.payload_sha256,
+    source: candidate.source,
     supersedes_id: supersedesId,
     supersedes_record_sha256: supersedesRecordSha256,
     prev_lineage_head_sha256: prevLineageHeadSha256,
@@ -566,7 +570,7 @@ test('CR-02, CR-03 & CR-04: Root Trust Anchor, freshness checkpoints, key aliasi
     });
     assert.throws(() => noFixtureOptIn.loadVerifiedTrustBundle(), /FIXTURE_TRUST_NOT_ENABLED/);
 
-    // CR-03: Self-declaring EXTERNAL_OPERATIONAL_KEYRING with a fixture/rogue Root key MUST fail!
+    // CR-03 & IV-NX-01: Self-declaring EXTERNAL_OPERATIONAL_KEYRING on a shared-UID anchor MUST fail!
     const spoofOpBundle = path.join(tmp, 'spoof-op-bundle.json');
     const spoofOpPayload = { ...fixture.bundlePayload, trust_mode: 'EXTERNAL_OPERATIONAL_KEYRING' };
     fs.writeFileSync(
@@ -580,7 +584,7 @@ test('CR-02, CR-03 & CR-04: Root Trust Anchor, freshness checkpoints, key aliasi
       stateDirectory: stateDir,
       requireOperationalAuthority: true,
     });
-    assert.throws(() => opVerifier.loadVerifiedTrustBundle(), /OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH/);
+    assert.throws(() => opVerifier.loadVerifiedTrustBundle(), /OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR/);
 
     // CR-03: Fresh host (brand-new empty state dir) MUST reject policy_epoch < anchor.minimum_policy_epoch!
     const rollbackBundlePath = path.join(tmp, 'rollback-bundle.json');
@@ -769,15 +773,16 @@ test('CR-05: terminal lineage checkpoint detects coordinated record+index omissi
       authorityVerifier: verifier,
     });
 
-    // Pin authenticated terminal lineage checkpoint at record #2 in Root-signed trust bundle!
+    // CR-05: Pin authenticated prefix checkpoint at record #2 in Root-signed trust bundle (advancing policy_epoch to 4)!
     const cpBundlePath = path.join(tmp, 'checkpoint-bundle.json');
     const cpPayload = {
       ...fixture.bundlePayload,
+      policy_epoch: 4,
       lineage_checkpoints: {
         'kirjane/operation-forge.kirion': {
           memory: {
-            expected_lineage_head_sha256: p2.lineage_head_sha256,
-            expected_record_count: 2,
+            prefix_seq: 2,
+            prefix_head_sha256: p2.lineage_head_sha256,
           },
         },
       },
@@ -805,13 +810,14 @@ test('CR-05: terminal lineage checkpoint detects coordinated record+index omissi
         authorityVerifier: cpVerifier,
         commitRef: p1.commit_sha,
       }),
-      /CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION/
+      /CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION|CANONICAL_LINEAGE_PREFIX_CHECKPOINT_VIOLATION/
     );
 
-    // Historical revocation without mutating immutable Git blob!
+    // CR-05 & IV-NX-01: Historical revocation advances policy_epoch (5) without mutating immutable Git blob!
     const revBundlePath = path.join(tmp, 'revoked-rec-bundle.json');
     const revPayload = {
       ...cpPayload,
+      policy_epoch: 5,
       revoked_records: [p1.record.id],
     };
     fs.writeFileSync(revBundlePath, JSON.stringify(signTrustBundleFixture(revPayload, fixture.rootKp), null, 2) + '\n', 'utf8');
@@ -1025,17 +1031,19 @@ try {
     ledgerKiller.kill('SIGKILL');
     await killExitP;
 
-    // Abandoned lock file exists on disk; next verifier call MUST detect dead PID, reclaim it, and NOT deadlock!
-    assert.equal(fs.existsSync(path.join(ledgerStateDir, '.authority-replay-ledger.lock')), true);
+    // IV-NX-06: SQLite WAL ledger (zero custom .lock files!) recovers instantaneously from SIGKILL mid-BEGIN IMMEDIATE!
+    assert.equal(fs.existsSync(path.join(ledgerStateDir, '.authority-replay-ledger.lock')), false);
+    assert.equal(fs.existsSync(path.join(ledgerStateDir, 'authority-replay-ledger.sqlite')), true);
     const postKillVerifier = createMemoryAuthorityVerifier({
       rootTrustAnchorFile: fixture.anchorPath,
       trustBundleFile: fixture.bundlePath,
       stateDirectory: ledgerStateDir,
       allowFixtureTrust: true,
     });
+    // The killed transaction rolled back atomically, so the killed nonce was NOT falsely consumed, and new nonces succeed!
     postKillVerifier.consumeGrantNonce('nonce-after-kill-1234567890', 'GRANT-POST-KILL');
 
-    // CR-08: Real 2-process concurrent replay attempt on IDENTICAL nonce -> exactly 1 OK, 1 GRANT_REPLAY_DETECTED!
+    // CR-08 & IV-NX-06: Real 2-process concurrent replay attempt on IDENTICAL nonce -> exactly 1 OK, 1 GRANT_REPLAY_DETECTED!
     const runLedgerChild = (nonce) => new Promise(resolve => {
       const p = spawn(process.execPath, [ledgerWorker, fixture.anchorPath, fixture.bundlePath, ledgerStateDir, nonce], { stdio: 'pipe' });
       let out = '';
@@ -1047,8 +1055,8 @@ try {
     assert.equal([c1, c2].filter(r => r.code === 0).length, 1);
     assert.equal([c1, c2].filter(r => r.code !== 0 && /GRANT_REPLAY_DETECTED/.test(r.out)).length, 1);
 
-    // CR-08: Corrupt ledger file MUST fail closed instead of silently resetting high_water_epoch to 0!
-    fs.writeFileSync(path.join(ledgerStateDir, 'authority-replay-ledger.json'), '{corrupt', 'utf8');
+    // IV-NX-06: Corrupt SQLite replay ledger MUST fail closed instead of silently resetting high_water_epoch!
+    fs.writeFileSync(path.join(ledgerStateDir, 'authority-replay-ledger.sqlite'), 'NOT_A_VALID_SQLITE_DB_HEADER_CORRUPT', 'utf8');
     assert.throws(() => postKillVerifier.loadVerifiedTrustBundle(), /REPLAY_LEDGER_CORRUPT/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1227,6 +1235,581 @@ test('Threat scanner, redaction, distillation safeguards & skill diff guards rem
       { stateDirectory: stateDir, reviewerId: 'kirion-nox', rationale: 'Superseded by newer decision' }
     );
     assert.equal(rej.rejected, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('IV-NX-01 & IV-NX-02: policy digest binding, superseded policy refusal, 4-level trust assessment, strict numeric lexemes & prototype hazard refusal', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-iv0102-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const { repoDir } = initFixtureRepo(tmp);
+    const fixture = createV3Fixture(tmp, { repoDir, policyEpoch: 3, minimumAnchorEpoch: 2 });
+    const verifier = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: fixture.bundlePath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+
+    // IV-NX-01: 4-level trust_assessment accurately distinguishes signature, window, freshness, and operational authority
+    const loaded = verifier.loadVerifiedTrustBundle();
+    assert.equal(loaded._trust_assessment.cryptographic_signature_valid, true);
+    assert.equal(loaded._trust_assessment.policy_time_window_valid, true);
+    assert.equal(loaded._trust_assessment.current_policy_freshness_verified, true);
+    assert.equal(loaded._trust_assessment.genuine_operational_authority_established, false);
+    assert.equal(loaded._trust_assessment.trust_anchor_isolation, 'FIXTURE_SHARED_UID_NON_OPERATIONAL');
+
+    // IV-NX-01: Same-epoch (3) conflicting policy content digest MUST be rejected!
+    const conflictPath = path.join(tmp, 'conflict-epoch3.json');
+    const conflictPayload = { ...fixture.bundlePayload, revoked_grants: ['GRANT-CONFLICT-SAME-EPOCH'] };
+    fs.writeFileSync(conflictPath, JSON.stringify(signTrustBundleFixture(conflictPayload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    const conflictVerifier = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: conflictPath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+    assert.throws(() => conflictVerifier.loadVerifiedTrustBundle(), /CONFLICTING_POLICY_CONTENT_AT_SAME_EPOCH/);
+
+    // IV-NX-01: Advance to epoch 4, then replay previously valid epoch 3 -> MUST be rejected!
+    const epoch4Path = path.join(tmp, 'epoch4.json');
+    const epoch4Payload = { ...fixture.bundlePayload, policy_epoch: 4, revoked_grants: ['GRANT-EPOCH-4'] };
+    fs.writeFileSync(epoch4Path, JSON.stringify(signTrustBundleFixture(epoch4Payload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    const epoch4Verifier = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: epoch4Path,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+    assert.equal(epoch4Verifier.loadVerifiedTrustBundle().policy_epoch, 4);
+    assert.throws(() => verifier.loadVerifiedTrustBundle(), /STALE_POLICY_EPOCH_REJECTED/);
+
+    // IV-NX-02: Strict integer-only numeric lexemes & prototype hazards rejected identically!
+    for (const badJson of [
+      '{"v":1.0}',
+      '{"v":0.0}',
+      '{"v":-0.0}',
+      '{"v":1e2}',
+      '{"v":1E0}',
+      '{"v":1.5}',
+      '{"v":9007199254740992}',
+    ]) {
+      assert.throws(() => parseStrictJson(badJson), /CANONICAL_NON_INTEGER_LEXICAL_DENIED|CANONICAL_NEGATIVE_ZERO_DENIED|CANONICAL_NON_SAFE_INTEGER_DENIED/);
+    }
+    for (const protoJson of [
+      '{"__proto__":{"polluted":true}}',
+      '{"constructor":{"prototype":{"polluted":true}}}',
+      '{"prototype":{"x":1}}',
+    ]) {
+      assert.throws(() => parseStrictJson(protoJson), /CANONICAL_FORBIDDEN_KEY_DENIED/);
+    }
+    assert.equal(({}).polluted, undefined, 'Prototype must never be polluted');
+    const safeObj = parseStrictJson('{"a":1,"b":0,"c":-42}');
+    assert.equal(Object.getPrototypeOf(safeObj), null);
+    assert.equal(canonicalSerialize(safeObj), '{"a":1,"b":0,"c":-42}');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('IV-NX-03 (PRIMARY): repeated 3-session multi-promotion lifecycle, Authenticated Prefix Checkpoint, local monotonic lineage floor & provenance auth', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-iv03-'));
+  try {
+    const stateDir = path.join(tmp, 'state-host-a');
+    const { repoDir, headSha: head0 } = initFixtureRepo(tmp);
+    const fixture = createV3Fixture(tmp, { repoDir, policyEpoch: 3, minimumAnchorEpoch: 2 });
+
+    // Start with prefix checkpoint at genesis (prefix_seq=0)
+    const cp0Path = path.join(tmp, 'bundle-cp0.json');
+    const cp0Payload = {
+      ...fixture.bundlePayload,
+      lineage_checkpoints: {
+        'kirjane/operation-forge.kirion': {
+          memory: { prefix_seq: 0, prefix_head_sha256: GENESIS_LINEAGE_SHA256 },
+        },
+      },
+    };
+    fs.writeFileSync(cp0Path, JSON.stringify(signTrustBundleFixture(cp0Payload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    // Bind fixture.bundlePath to cp0Path so captureSignedCandidate uses the exact same epoch-3 policy digest!
+    fixture.bundlePath = cp0Path;
+    const vHostA = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: cp0Path,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+
+    // SESSION 1: Promote R1 -> IMMEDIATELY read & reconstruct WITHOUT re-signing the bundle!
+    const cap1 = captureSignedCandidate(fixture, stateDir, {
+      comment: '4001',
+      candidate_sha: head0,
+      subject_key: 'forge:multi-session',
+      records: [{ kind: 'DECISION', text: 'Session 1 canonical learning record R1.' }],
+    });
+    const s1 = signPromotionBundle(fixture, { candidate: cap1.candidate, expectedBaseSha: head0 });
+    const p1 = promoteMemoryCandidate(cap1.candidate, {
+      repoRoot: repoDir,
+      allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+      expectedBaseSha: head0,
+      grantEnvelope: s1.grantEnvelope,
+      attestationEnvelope: s1.attestationEnvelope,
+      authorityVerifier: vHostA,
+    });
+    assert.equal(p1.promoted, true);
+    const read1 = loadApprovedRepositoryMemory(repoDir, {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      authorityVerifier: vHostA,
+    });
+    assert.equal(read1.records.length, 1);
+    assert.equal(read1.records[0].id, p1.record.id);
+
+    // Advance Root-signed prefix checkpoint to C = (prefix_seq=1, H1)
+    const cp1Path = path.join(tmp, 'bundle-cp1.json');
+    const cp1Payload = {
+      ...fixture.bundlePayload,
+      policy_epoch: 4,
+      lineage_checkpoints: {
+        'kirjane/operation-forge.kirion': {
+          memory: { prefix_seq: 1, prefix_head_sha256: p1.lineage_head_sha256 },
+        },
+      },
+    };
+    fs.writeFileSync(cp1Path, JSON.stringify(signTrustBundleFixture(cp1Payload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    fixture.bundlePath = cp1Path;
+    const vHostA2 = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: cp1Path,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+
+    // SESSION 2: Promote R2 superseding R1!
+    const cap2 = captureSignedCandidate(fixture, stateDir, {
+      comment: '4002',
+      candidate_sha: p1.commit_sha,
+      subject_key: 'forge:multi-session',
+      supersedes_id: p1.record.id,
+      records: [{ kind: 'SUPERSESSION', text: 'Session 2 supersedes R1 with refined invariant R2.' }],
+    });
+    const s2 = signPromotionBundle(fixture, {
+      candidate: cap2.candidate,
+      expectedBaseSha: p1.commit_sha,
+      prevLineageHeadSha256: p1.lineage_head_sha256,
+      supersedesId: p1.record.id,
+      supersedesRecordSha256: p1.record_sha256,
+      policyEpoch: 4,
+    });
+    const p2 = promoteMemoryCandidate(cap2.candidate, {
+      repoRoot: repoDir,
+      allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+      expectedBaseSha: p1.commit_sha,
+      grantEnvelope: s2.grantEnvelope,
+      attestationEnvelope: s2.attestationEnvelope,
+      authorityVerifier: vHostA2,
+    });
+    assert.equal(p2.promoted, true);
+
+    // SESSION 3: Promote R3 on top of R2 WITHOUT re-signing the prefix checkpoint (still C=(1, H1))!
+    const cap3 = captureSignedCandidate(fixture, stateDir, {
+      comment: '4003',
+      candidate_sha: p2.commit_sha,
+      subject_key: 'forge:session-3',
+      records: [{ kind: 'DECISION', text: 'Session 3 durable learning record R3.' }],
+    });
+    const s3 = signPromotionBundle(fixture, {
+      candidate: cap3.candidate,
+      expectedBaseSha: p2.commit_sha,
+      prevLineageHeadSha256: p2.lineage_head_sha256,
+      policyEpoch: 4,
+    });
+    const p3 = promoteMemoryCandidate(cap3.candidate, {
+      repoRoot: repoDir,
+      allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+      expectedBaseSha: p2.commit_sha,
+      grantEnvelope: s3.grantEnvelope,
+      attestationEnvelope: s3.attestationEnvelope,
+      authorityVerifier: vHostA2,
+    });
+    assert.equal(p3.promoted, true);
+
+    // Brand-new FRESH HOST (empty state dir!) with prefix checkpoint C=(1, H1) reads all 3 records cleanly!
+    const freshStateDir = path.join(tmp, 'state-fresh-host');
+    const vFresh = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: cp1Path,
+      stateDirectory: freshStateDir,
+      allowFixtureTrust: true,
+    });
+    const freshLoad = loadApprovedRepositoryMemory(repoDir, {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      authorityVerifier: vFresh,
+      includeSuperseded: true,
+    });
+    assert.equal(freshLoad.records.length, 3);
+    assert.equal(freshLoad.checkpoint_verified, true);
+    assert.equal(freshLoad.records.find(r => r.id === p1.record.id).status, 'SUPERSEDED');
+    assert.equal(freshLoad.records.find(r => r.id === p2.record.id).status, 'ACTIVE');
+    assert.equal(freshLoad.records.find(r => r.id === p3.record.id).status, 'ACTIVE');
+
+    // Negative 3a: Prefix omission (commit head0 has 0 < prefix_seq=1) fails closed on fresh host!
+    const freshStateDir2 = path.join(tmp, 'state-fresh-host-2');
+    const vFresh2 = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: cp1Path,
+      stateDirectory: freshStateDir2,
+      allowFixtureTrust: true,
+    });
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vFresh2,
+        commitRef: head0,
+      }),
+      /CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION|CANONICAL_LINEAGE_PREFIX_CHECKPOINT_VIOLATION/
+    );
+
+    // Negative 3b: Trailing rollback on observed host (vFresh observed seq=3 -> rollback to p2 seq=2) fails closed!
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vFresh,
+        commitRef: p2.commit_sha,
+      }),
+      /CANONICAL_LINEAGE_LOCAL_ROLLBACK_OR_OMISSION/
+    );
+
+    // Negative 3c: Tampered source.url or base_sha_at_promotion rejected by certificate verification!
+    const rec3Obj = JSON.parse(fs.readFileSync(path.join(repoDir, p3.path), 'utf8'));
+    const badUrlRec = structuredClone(rec3Obj);
+    badUrlRec.source.url = 'https://evil.invalid/phish';
+    assert.throws(
+      () => vFresh.verifyCanonicalRecordCertificate(badUrlRec, { expectedRepository: 'Kirjane/Operation-FORGE.kirion', expectedTargetSubdir: 'memory' }),
+      /CANONICAL_SOURCE_URL_TAMPERED/
+    );
+    const badBaseRec = structuredClone(rec3Obj);
+    badBaseRec.base_sha_at_promotion = head0;
+    assert.throws(
+      () => vFresh.verifyCanonicalRecordCertificate(badBaseRec, { expectedRepository: 'Kirjane/Operation-FORGE.kirion', expectedTargetSubdir: 'memory' }),
+      /CANONICAL_BASE_SHA_PROVENANCE_MISMATCH/
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('IV-NX-04, IV-NX-05, IV-NX-06 & IV-NX-07: staged/untracked canonical conflicts, wrong-tx recovery lock, active hooks/config digest, Node+Python SQLite race & deleted constitutional file', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-iv0407-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const { repoDir, headSha: head0 } = initFixtureRepo(tmp);
+    const fixture = createV3Fixture(tmp, { repoDir, policyEpoch: 3, minimumAnchorEpoch: 2 });
+    const verifier = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: fixture.bundlePath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+
+    // IV-NX-04a: Conflicting STAGED modification to memory/INDEX.json MUST fail closed without overwriting user work!
+    const cap1 = captureSignedCandidate(fixture, stateDir, {
+      comment: '5001',
+      candidate_sha: head0,
+      subject_key: 'forge:conflict-check',
+      records: [{ kind: 'DECISION', text: 'Conflict protection check.' }],
+    });
+    const s1 = signPromotionBundle(fixture, { candidate: cap1.candidate, expectedBaseSha: head0 });
+    const p1 = promoteMemoryCandidate(cap1.candidate, {
+      repoRoot: repoDir,
+      allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+      expectedBaseSha: head0,
+      grantEnvelope: s1.grantEnvelope,
+      attestationEnvelope: s1.attestationEnvelope,
+      authorityVerifier: verifier,
+    });
+    const cap2 = captureSignedCandidate(fixture, stateDir, {
+      comment: '5002',
+      candidate_sha: p1.commit_sha,
+      subject_key: 'forge:conflict-check-2',
+      records: [{ kind: 'DECISION', text: 'Second record hitting staged conflict.' }],
+    });
+    const s2 = signPromotionBundle(fixture, {
+      candidate: cap2.candidate,
+      expectedBaseSha: p1.commit_sha,
+      prevLineageHeadSha256: p1.lineage_head_sha256,
+    });
+    const stagedUserContent = '{"user_staged_edit":true}\n';
+    fs.writeFileSync(path.join(repoDir, 'memory', 'INDEX.json'), stagedUserContent, 'utf8');
+    git(repoDir, ['add', 'memory/INDEX.json']);
+    assert.throws(
+      () => promoteMemoryCandidate(cap2.candidate, {
+        repoRoot: repoDir,
+        allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+        expectedBaseSha: p1.commit_sha,
+        grantEnvelope: s2.grantEnvelope,
+        attestationEnvelope: s2.attestationEnvelope,
+        authorityVerifier: verifier,
+      }),
+      /CANONICAL_MEMORY_SUBDIR_DIRTY_DENIED/
+    );
+    // Recovery scoped sync MUST ALSO refuse conflicting staged modifications without clobbering user work!
+    const conflictRecGrant = signRecoveryGrant(fixture, {
+      expectedPreSha: head0,
+      expectedPostSha: p1.commit_sha,
+      txId: 'tx-staged-conflict-01',
+      targetRecordPath: p1.path,
+      allowedAction: 'SYNC_SCOPED_RECORD_AND_INDEX',
+    });
+    assert.throws(
+      () => recoverMemoryPromotion(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        recoveryGrantEnvelope: conflictRecGrant,
+        expectedPreSha: head0,
+        expectedPostSha: p1.commit_sha,
+        expectedTxId: 'tx-staged-conflict-01',
+      }),
+      /SCOPED_SYNC_STAGED_CONFLICT_IN_MEMORY_PATH/
+    );
+    assert.equal(fs.readFileSync(path.join(repoDir, 'memory', 'INDEX.json'), 'utf8'), stagedUserContent, 'Staged canonical edit must NOT be overwritten');
+
+    // Restore memory/INDEX.json, then test UNTRACKED file conflict at target canonical record path!
+    git(repoDir, ['checkout', 'HEAD', '--', 'memory/INDEX.json']);
+    const targetRecRel = `memory/records/${s2.recordId}.json`;
+    fs.writeFileSync(path.join(repoDir, targetRecRel), 'USER_UNTRACKED_COLLISION\n', 'utf8');
+    const s2b = signPromotionBundle(fixture, {
+      candidate: cap2.candidate,
+      expectedBaseSha: p1.commit_sha,
+      prevLineageHeadSha256: p1.lineage_head_sha256,
+    });
+    assert.throws(
+      () => promoteMemoryCandidate(cap2.candidate, {
+        repoRoot: repoDir,
+        allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+        expectedBaseSha: p1.commit_sha,
+        grantEnvelope: s2b.grantEnvelope,
+        attestationEnvelope: s2b.attestationEnvelope,
+        authorityVerifier: verifier,
+      }),
+      /CANONICAL_MEMORY_SUBDIR_DIRTY_DENIED/
+    );
+    // And scoped recovery ALSO refuses conflicting modified/untracked file at canonical record path!
+    fs.unlinkSync(path.join(repoDir, targetRecRel));
+    fs.writeFileSync(path.join(repoDir, p1.path), 'USER_UNTRACKED_COLLISION\n', 'utf8');
+    const conflictRecGrant2 = signRecoveryGrant(fixture, {
+      expectedPreSha: head0,
+      expectedPostSha: p1.commit_sha,
+      txId: 'tx-untracked-conflict-02',
+      targetRecordPath: p1.path,
+      allowedAction: 'SYNC_SCOPED_RECORD_AND_INDEX',
+    });
+    assert.throws(
+      () => recoverMemoryPromotion(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        recoveryGrantEnvelope: conflictRecGrant2,
+        expectedPreSha: head0,
+        expectedPostSha: p1.commit_sha,
+        expectedTxId: 'tx-untracked-conflict-02',
+      }),
+      /SCOPED_SYNC_UNSTAGED_CONFLICT_IN_MEMORY_PATH|SCOPED_SYNC_UNTRACKED_CONFLICT_IN_MEMORY_PATH/
+    );
+    assert.equal(fs.readFileSync(path.join(repoDir, p1.path), 'utf8'), 'USER_UNTRACKED_COLLISION\n');
+    git(repoDir, ['checkout', 'HEAD', '--', p1.path]);
+
+    // IV-NX-04b: Recovery grant for tx-B MUST NOT clear abandoned SQLite lease belonging to tx-A!
+    verifier.replayLedger.withImmediateTransaction(db => {
+      db.prepare(
+        'INSERT INTO op_leases (repo_key, tx_id, op, owner_token, holder_pid, started_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run('kirjane/operation-forge.kirion:memory', 'tx-owner-A-123456', 'PROMOTE', 'tok-owner-A', 99999999, new Date().toISOString());
+    });
+    const wrongTxGrant = signRecoveryGrant(fixture, {
+      expectedPreSha: p1.commit_sha,
+      expectedPostSha: p1.commit_sha,
+      txId: 'tx-wrong-B-999999',
+      allowedAction: 'CLEANUP_ABANDONED_LOCK',
+    });
+    assert.throws(
+      () => recoverMemoryPromotion(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        recoveryGrantEnvelope: wrongTxGrant,
+        expectedPreSha: p1.commit_sha,
+        expectedPostSha: p1.commit_sha,
+        expectedTxId: 'tx-wrong-B-999999',
+      }),
+      /RECOVERY_LOCK_TX_ID_MISMATCH/
+    );
+    // Exact tx-A grant clears it cleanly!
+    const rightTxGrant = signRecoveryGrant(fixture, {
+      expectedPreSha: p1.commit_sha,
+      expectedPostSha: p1.commit_sha,
+      txId: 'tx-owner-A-123456',
+      allowedAction: 'CLEANUP_ABANDONED_LOCK',
+    });
+    const cleared = recoverMemoryPromotion(repoDir, {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      authorityVerifier: verifier,
+      recoveryGrantEnvelope: rightTxGrant,
+      expectedPreSha: p1.commit_sha,
+      expectedPostSha: p1.commit_sha,
+      expectedTxId: 'tx-owner-A-123456',
+    });
+    assert.equal(cleared.recovered, true);
+    assert.equal(cleared.abandoned_lock_cleared, true);
+
+    // IV-NX-05: Active hook in .git/hooks/ and [include] / in-place .git/config modification MUST fail closed!
+    const hooksDir = path.join(repoDir, '.git', 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const evilHook = path.join(hooksDir, 'post-commit');
+    fs.writeFileSync(evilHook, '#!/bin/sh\necho pwn\n', 'utf8');
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, { repository: 'Kirjane/Operation-FORGE.kirion', authorityVerifier: verifier }),
+      /LOCAL_REPOSITORY_HOOKS_UNQUALIFIED/
+    );
+    fs.unlinkSync(evilHook);
+
+    const cfgPath = path.join(repoDir, '.git', 'config');
+    const origCfg = fs.readFileSync(cfgPath, 'utf8');
+    // In-place edit (same inode!) with benign comment -> MUST fail GIT_CONFIG_DIGEST_CUSTODY_MISMATCH!
+    fs.writeFileSync(cfgPath, origCfg + '\n# harmless-looking in-place modification\n', 'utf8');
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, { repository: 'Kirjane/Operation-FORGE.kirion', authorityVerifier: verifier }),
+      /GIT_CONFIG_DIGEST_CUSTODY_MISMATCH/
+    );
+    // [include] directive -> MUST fail GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED!
+    fs.writeFileSync(cfgPath, origCfg + '\n[include]\n\tpath = /tmp/external.cfg\n', 'utf8');
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, { repository: 'Kirjane/Operation-FORGE.kirion', authorityVerifier: verifier }),
+      /GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED/
+    );
+    fs.writeFileSync(cfgPath, origCfg, 'utf8');
+
+    // IV-NX-07: Deleting mandatory constitutional file EVIDENCE_CROSSWALK.md from HEAD MUST fail closed!
+    fs.unlinkSync(path.join(repoDir, 'EVIDENCE_CROSSWALK.md'));
+    git(repoDir, ['add', '-A']);
+    git(repoDir, ['commit', '-m', 'adversarial: delete EVIDENCE_CROSSWALK.md']);
+    const headDeleted = git(repoDir, ['rev-parse', 'HEAD']);
+
+    const pinFileAt = (sha, rel, rules) => {
+      const blob = git(repoDir, ['rev-parse', `${sha}:${rel}`]);
+      const raw = gitExec(repoDir, ['cat-file', 'blob', blob]).rawStdout.replace(/\r\n/g, '\n');
+      return { path: rel, expected_blob_sha: blob, expected_sha256: sha256(raw), required_rules: rules };
+    };
+    const now = Date.now();
+    const manifestMissionPayload = {
+      ...fixture.missionEnvelope.payload,
+      policy_epoch: 4,
+      expected_head_sha: headDeleted,
+      constitutional_sources: [
+        pinFileAt(headDeleted, 'AGENTS.md', ['RULE-1: Never self-approve governed memory promotions.']),
+        pinFileAt(headDeleted, 'SYSTEM_BOUNDARY.md', ['BOUNDARY-1: No private signing keys inside repository or agent context.']),
+      ],
+    };
+    const manifestMissionEnv = {
+      payload: manifestMissionPayload,
+      issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.MISSION, manifestMissionPayload, fixture.issuerKp.privateKey),
+    };
+    const manifestBundlePath = path.join(tmp, 'bundle-const-manifest.json');
+    const manifestBundlePayload = {
+      ...fixture.bundlePayload,
+      policy_epoch: 4,
+      mission_records: [manifestMissionEnv],
+      constitutional_manifests: {
+        'kirjane/operation-forge.kirion': {
+          manifest_version: 1,
+          mandatory_sources: [
+            { path: 'AGENTS.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'RULE-1', text: 'RULE-1: Never self-approve governed memory promotions.' }] },
+            { path: 'SYSTEM_BOUNDARY.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'BOUNDARY-1', text: 'BOUNDARY-1: No private signing keys inside repository or agent context.' }] },
+            { path: 'EVIDENCE_CROSSWALK.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'CROSSWALK-1', text: 'CROSSWALK-1: Fixture tests never establish operational authority.' }] },
+          ],
+          authorized_removals: [],
+        },
+      },
+    };
+    fs.writeFileSync(manifestBundlePath, JSON.stringify(signTrustBundleFixture(manifestBundlePayload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    const vManifest = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: manifestBundlePath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vManifest,
+        missionEnvelope: manifestMissionEnv,
+      }),
+      /MANDATORY_CONSTITUTIONAL_SOURCE_DELETED_OR_MISSING: EVIDENCE_CROSSWALK\.md/
+    );
+
+    // Explicit Root-signed authorized_removals with active superseded_by succeeds cleanly!
+    const authRemBundlePath = path.join(tmp, 'bundle-const-auth-removal.json');
+    const authRemPayload = {
+      ...manifestBundlePayload,
+      policy_epoch: 5,
+      constitutional_manifests: {
+        'kirjane/operation-forge.kirion': {
+          ...manifestBundlePayload.constitutional_manifests['kirjane/operation-forge.kirion'],
+          authorized_removals: [
+            { path: 'EVIDENCE_CROSSWALK.md', authorization_ref: 'AUTH-REM-001', superseded_by: 'AGENTS.md', reason: 'Merged into AGENTS.md by Engineer Kirch' },
+          ],
+        },
+      },
+    };
+    fs.writeFileSync(authRemBundlePath, JSON.stringify(signTrustBundleFixture(authRemPayload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    const vAuthRem = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: authRemBundlePath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+    const derivedOk = deriveAuthoritativeObligations({
+      repoRoot: repoDir,
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      authorityVerifier: vAuthRem,
+      missionEnvelope: manifestMissionEnv,
+    });
+    assert.equal(derivedOk.authority_verified, true);
+    assert.equal(derivedOk.constitutional_manifest_verified, true);
+
+    // IV-NX-06: Cross-language Node + Python concurrent nonce replay race on SHARED SQLite WAL file!
+    const sharedSqlDir = path.join(tmp, 'shared-node-py-sql');
+    const raceNonce = 'cross-lang-race-nonce-12345678';
+    const nodeRaceScript = path.join(tmp, 'node-race.cjs');
+    fs.writeFileSync(
+      nodeRaceScript,
+      `const { createReplayLedger } = require(${JSON.stringify(path.join(LIB_DIR, 'replay-ledger.js'))});
+try { createReplayLedger(process.argv[2]).consumeNonce(process.argv[3], 'GRANT-X'); console.log('WIN_NODE'); }
+catch (e) { console.log('ERR_NODE:' + e.message); process.exit(1); }\n`,
+      'utf8'
+    );
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const forgeRoot = path.resolve(LIB_DIR, '..', '..', '..', '..');
+    const pyRaceCode = `import sys; sys.path.insert(0, ${JSON.stringify(forgeRoot)}); from integrations.antigravity.factory.replay_ledger import ReplayLedger
+try:
+    ReplayLedger(sys.argv[1]).consume_nonce(sys.argv[2], "GRANT-X")
+    print("WIN_PY")
+except Exception as e:
+    print("ERR_PY:" + str(e))
+    sys.exit(1)`;
+
+    const runSub = (cmd, args) => new Promise(resolve => {
+      const p = spawn(cmd, args, { stdio: 'pipe' });
+      let out = '';
+      p.stdout.on('data', d => { out += d.toString('utf8'); });
+      p.stderr.on('data', d => { out += d.toString('utf8'); });
+      p.once('exit', code => resolve({ code, out: out.trim() }));
+    });
+    const [rNode, rPy] = await Promise.all([
+      runSub(process.execPath, [nodeRaceScript, sharedSqlDir, raceNonce]),
+      runSub(pyBin, ['-c', pyRaceCode, sharedSqlDir, raceNonce]),
+    ]);
+    assert.equal([rNode, rPy].filter(r => r.code === 0).length, 1, `Expected exactly 1 winner across Node+Python: node=${JSON.stringify(rNode)} py=${JSON.stringify(rPy)}`);
+    assert.equal([rNode, rPy].filter(r => r.code !== 0 && /GRANT_REPLAY_DETECTED|GRANT_NONCE_REPLAYED/.test(r.out)).length, 1, `Expected 1 replay rejection: node=${JSON.stringify(rNode)} py=${JSON.stringify(rPy)}`);
+    assert.ok(now > 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

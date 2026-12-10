@@ -18,6 +18,7 @@ const repoRoot=path.resolve(here,'..','..','..');
 const runtime=require('../lib/runtime.js');
 const lifecycle=require('../lib/lifecycle.js');
 const {buildBootstrapToolResponse}=require('../lib/mcp-bootstrap.js');
+const {assertNormativeIngressValue,parseStrictJson}=require('../lib/canonical-json.js');
 const {memoryAuthorityFromEnvironment}=require('../lib/memory-authority.js');
 const {promoteMemoryCandidate,recoverMemoryPromotion}=require('../lib/memory-lifecycle.js');
 const {ingestEpisode,rebuildFromGitMemory,searchEpisodicMemory}=require('../lib/episodic-index.js');
@@ -32,6 +33,21 @@ function allowedMemoryRepositories(){
 }
 function activeMemoryAuthorityVerifier(){
   return memoryAuthorityFromEnvironment(process.env,{stateDirectory:defaultStateDirectory()});
+}
+const rawPayloadObjectSchema=z.custom(val=>val!==null&&typeof val==='object'&&!Array.isArray(val),'Expected JSON object payload');
+function resolveStrictEnvelope(objVal,rawJsonVal,label,{required=false}={}){
+  if(rawJsonVal!==undefined){
+    if(objVal!==undefined) throw new Error(`AMBIGUOUS_ENVELOPE_INPUT: supply either ${label} or ${label}_json, not both`);
+    const parsed=parseStrictJson(rawJsonVal);
+    assertNormativeIngressValue(parsed);
+    return parsed;
+  }
+  if(objVal!==undefined){
+    assertNormativeIngressValue(objVal);
+    return objVal;
+  }
+  if(required) throw new Error(`MISSING_SIGNED_ENVELOPE: ${label}`);
+  return null;
 }
 
 const journeySchema=z.object({id:z.string().regex(/^[a-z0-9][a-z0-9._-]*$/),description:z.string().min(1),method:z.string().optional(),path:z.string().optional()});
@@ -114,12 +130,14 @@ function createHarnessServer(){
 
   server.registerTool('second_brain_learning_candidate',{title:'Second Brain Failure Learning Candidate',description:'Use this after an OBSERVED or VERIFIED runtime failure to create a review-only learning candidate. This never mutates permanent doctrine automatically.',inputSchema:z.object({task:taskSchema,evidence:evidenceSchema,failure_claim:z.string().min(1),proposal:z.string().optional(),scope:z.string().optional(),confidence:z.enum(['LOW','MEDIUM','HIGH']).optional()}),annotations:{readOnlyHint:true,idempotentHint:true,openWorldHint:false}},toolHandler(async({task,evidence,failure_claim,proposal,scope,confidence})=>{task=normalizeServerTask(task);const r=runtime.learningCandidate(task,evidence,{root:repoRoot,featureContextHost,requireFeaturePolicy:true,taskBaseDir:process.cwd(),failureClaim:failure_claim,proposal,scope,confidence});return output(r,`Learning candidate ${r.id}: ${r.review_status}; doctrine_mutated=${r.doctrine_mutated}.`);}));
 
-  server.registerTool('second_brain_handback_capture',{title:'Second Brain Issue Handback Capture',description:'At worker handback, capture bounded issue-comment claims for human review. Source pointers are caller-reported, not verified. Optional Ed25519 agent signature cryptographically binds author_id without trusting launcher env vars. Never submit credentials.',inputSchema:z.strictObject({repository:z.string().max(200),issue:z.string().max(20),comment:z.string().max(20),source_updated_at:z.string().max(20),candidate_sha:z.string().length(40),subject_key:z.string().max(128).optional(),supersedes_id:z.string().max(64).optional(),author_id:z.string().max(128).optional(),author_signature_envelope:z.strictObject({payload:z.record(z.string(),z.any()),author_signature:z.string().length(128)}).optional(),records:z.array(z.strictObject({kind:z.enum(['DECISION','FAILURE','SUPERSESSION','NEXT_ACTION']),text:z.string().min(1).max(2000)})).min(1).max(16)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+  server.registerTool('second_brain_handback_capture',{title:'Second Brain Issue Handback Capture',description:'At worker handback, capture bounded issue-comment claims for human review. Source pointers are caller-reported, not verified. Optional Ed25519 agent signature cryptographically binds author_id without trusting launcher env vars. Never submit credentials.',inputSchema:z.strictObject({repository:z.string().max(200),issue:z.string().max(20),comment:z.string().max(20),source_updated_at:z.string().max(20),candidate_sha:z.string().length(40),subject_key:z.string().max(128).optional(),supersedes_id:z.string().max(64).optional(),author_id:z.string().max(128).optional(),author_signature_envelope:z.strictObject({payload:rawPayloadObjectSchema,author_signature:z.string().length(128)}).optional(),author_signature_envelope_json:z.string().max(65536).optional(),records:z.array(z.strictObject({kind:z.enum(['DECISION','FAILURE','SUPERSESSION','NEXT_ACTION']),text:z.string().min(1).max(2000)})).min(1).max(16)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+    assertNormativeIngressValue(args);
+    const captureEnv=resolveStrictEnvelope(args.author_signature_envelope,args.author_signature_envelope_json,'author_signature_envelope');
     let verifiedAuthor=null;
-    if(args.author_signature_envelope){
+    if(captureEnv){
       const verifier=activeMemoryAuthorityVerifier();
       if(!verifier) throw new Error('TRUST_BUNDLE_UNAVAILABLE');
-      verifiedAuthor=verifier.verifyAgentCaptureSignature(args.author_signature_envelope,args);
+      verifiedAuthor=verifier.verifyAgentCaptureSignature(captureEnv,args);
     }
     const result=captureHandback(args,{stateDirectory:defaultStateDirectory(),allowedRepositories:allowedMemoryRepositories(),verifiedAuthor});
     return output(result,'Handback '+result.candidate.id+': '+(result.created?'captured':'reused')+'; PENDING_HUMAN_REVIEW; source unverified; canonical memory unchanged.');
@@ -141,24 +159,31 @@ function createHarnessServer(){
     return output({rebuild,ingested,search},`Memory recall (${search.repository}): ${search.hit_count} hit(s); authoritative_git_outranks_memory=true.`);
   }));
 
-  server.registerTool('second_brain_memory_reconstruct',{title:'Second Brain Fresh-Session Memory Reconstruction',description:'Reconstruct a fresh engineering session from Ed25519-verified Git memory and authority-derived obligations (verbatim pinned constitutional rules, signed mission record, live Git HEAD, and complete untruncated blockers). Fails closed when trust bundle is missing or mandatory obligations exceed budget.',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),query:z.string().max(500).default(''),max_bytes:z.number().int().min(512).max(262144).default(12288),include_episodic:z.boolean().default(true),rebuild_index:z.boolean().default(true),mission_envelope:z.strictObject({payload:z.record(z.string(),z.any()),issuer_signature:z.string().length(128)}).optional(),caller_obligations:z.strictObject({authority_rules:z.array(z.string().min(1)).max(32).optional(),mission_state:z.string().min(1).max(1000).optional(),source_sha:z.string().length(40).optional(),safety_constraints:z.array(z.string().min(1)).max(32).optional(),open_blockers:z.array(z.string().min(1)).max(64).optional(),acceptance_obligations:z.array(z.string().min(1)).max(64).optional(),evidence_links:z.array(z.string().min(1)).max(64).optional()}).optional(),operator_preferences:z.record(z.string(),z.string().max(200)).optional()}),annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+  server.registerTool('second_brain_memory_reconstruct',{title:'Second Brain Fresh-Session Memory Reconstruction',description:'Reconstruct a fresh engineering session from Ed25519-verified Git memory and authority-derived obligations (verbatim pinned constitutional rules, signed mission record, live Git HEAD, and complete untruncated blockers). Fails closed when trust bundle is missing or mandatory obligations exceed budget.',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),query:z.string().max(500).default(''),max_bytes:z.number().int().min(512).max(262144).default(12288),include_episodic:z.boolean().default(true),rebuild_index:z.boolean().default(true),mission_envelope:z.strictObject({payload:rawPayloadObjectSchema,issuer_signature:z.string().length(128)}).optional(),mission_envelope_json:z.string().max(65536).optional(),caller_obligations:z.strictObject({authority_rules:z.array(z.string().min(1)).max(32).optional(),mission_state:z.string().min(1).max(1000).optional(),source_sha:z.string().length(40).optional(),safety_constraints:z.array(z.string().min(1)).max(32).optional(),open_blockers:z.array(z.string().min(1)).max(64).optional(),acceptance_obligations:z.array(z.string().min(1)).max(64).optional(),evidence_links:z.array(z.string().min(1)).max(64).optional()}).optional(),operator_preferences:z.record(z.string(),z.string().max(200)).optional()}),annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+    assertNormativeIngressValue(args);
+    const missionEnvelope=resolveStrictEnvelope(args.mission_envelope,args.mission_envelope_json,'mission_envelope');
     const authorityVerifier=activeMemoryAuthorityVerifier();
-    const r=reconstructFreshSessionContext({repoRoot:args.repo_path,repository:args.repository,authorityVerifier,missionEnvelope:args.mission_envelope||null,allowedRepositories:allowedMemoryRepositories(),stateDirectory:defaultStateDirectory(),query:args.query,callerSuppliedObligations:args.caller_obligations||null,maxBytes:args.max_bytes,includeEpisodic:args.include_episodic,rebuildIndex:args.rebuild_index,operatorPreferences:args.operator_preferences||null});
+    const r=reconstructFreshSessionContext({repoRoot:args.repo_path,repository:args.repository,authorityVerifier,missionEnvelope,allowedRepositories:allowedMemoryRepositories(),stateDirectory:defaultStateDirectory(),query:args.query,callerSuppliedObligations:args.caller_obligations||null,maxBytes:args.max_bytes,includeEpisodic:args.include_episodic,rebuildIndex:args.rebuild_index,operatorPreferences:args.operator_preferences||null});
     return output(r,`Reconstructed ${r.repository}: approved=${r.approved_records_loaded}, trust_mode=${r.trust_mode}, obligations_authority_verified=${r.manifest.obligations_authority_verified}.`);
   }));
 
-  server.registerTool('second_brain_memory_promote',{title:'Second Brain Authorized Atomic Git Memory Promotion',description:'Atomically promote a server-stored handback candidate into an immutable Git tree via `git update-ref --stdin` CAS using public-key Ed25519 verification of AuthorityIssuer signature, Independent Reviewer countersignature, SourceAttester signature, replay nonce, and (st_dev, st_ino) custody.',inputSchema:z.strictObject({candidate_id:z.string().regex(/^handback-[a-f0-9]{32}$/),repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_base_sha:z.string().length(40),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),grant_envelope:z.strictObject({payload:z.record(z.string(),z.any()),issuer_signature:z.string().length(128),reviewer_signature:z.string().length(128)}),attestation_envelope:z.strictObject({payload:z.record(z.string(),z.any()),attester_signature:z.string().length(128)})}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+  server.registerTool('second_brain_memory_promote',{title:'Second Brain Authorized Atomic Git Memory Promotion',description:'Atomically promote a server-stored handback candidate into an immutable Git tree via `git update-ref --stdin` CAS using public-key Ed25519 verification of AuthorityIssuer signature, Independent Reviewer countersignature, SourceAttester signature, replay nonce, and (st_dev, st_ino) custody.',inputSchema:z.strictObject({candidate_id:z.string().regex(/^handback-[a-f0-9]{32}$/),repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_base_sha:z.string().length(40),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),grant_envelope:z.strictObject({payload:rawPayloadObjectSchema,issuer_signature:z.string().length(128),reviewer_signature:z.string().length(128)}).optional(),grant_envelope_json:z.string().max(65536).optional(),attestation_envelope:z.strictObject({payload:rawPayloadObjectSchema,attester_signature:z.string().length(128)}).optional(),attestation_envelope_json:z.string().max(65536).optional()}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+    assertNormativeIngressValue(args);
+    const grantEnvelope=resolveStrictEnvelope(args.grant_envelope,args.grant_envelope_json,'grant_envelope',{required:true});
+    const attestationEnvelope=resolveStrictEnvelope(args.attestation_envelope,args.attestation_envelope_json,'attestation_envelope',{required:true});
     const authorityVerifier=activeMemoryAuthorityVerifier();
     if(!authorityVerifier) throw new Error('TRUST_BUNDLE_UNAVAILABLE');
     const storedCandidate=loadStoredHandbackCandidate(args.candidate_id,{stateDirectory:defaultStateDirectory()});
     if(storedCandidate.source.repository!==args.repository.toLowerCase()) throw new Error('CANDIDATE_REPOSITORY_MISMATCH');
-    const r=promoteMemoryCandidate(storedCandidate,{repoRoot:args.repo_path,allowedRepositories:allowedMemoryRepositories(),expectedBaseSha:args.expected_base_sha,grantEnvelope:args.grant_envelope,attestationEnvelope:args.attestation_envelope,authorityVerifier,targetSubdir:args.target_subdir});
+    const r=promoteMemoryCandidate(storedCandidate,{repoRoot:args.repo_path,allowedRepositories:allowedMemoryRepositories(),expectedBaseSha:args.expected_base_sha,grantEnvelope,attestationEnvelope,authorityVerifier,targetSubdir:args.target_subdir});
     return output(r,r.promoted?`Promoted ${r.record.id} atomically at commit ${r.commit_sha} (trust_mode=${r.trust_mode}).`:`Promotion blocked: ${r.status}.`);
   }));
 
-  server.registerTool('second_brain_memory_recover',{title:'Second Brain Authorized Transaction-Scoped Memory Recovery',description:'Recover abandoned locks or path-scoped canonical files after an interrupted promotion without touching unrelated engineering work. Requires an independently dual-signed Ed25519 recovery grant bound to exact tx_id and pre/post SHAs.',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_pre_sha:z.string().length(40),expected_post_sha:z.string().length(40),expected_tx_id:z.string().min(8).max(128).optional(),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),recovery_grant_envelope:z.strictObject({payload:z.record(z.string(),z.any()),issuer_signature:z.string().length(128),reviewer_signature:z.string().length(128)})}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+  server.registerTool('second_brain_memory_recover',{title:'Second Brain Authorized Transaction-Scoped Memory Recovery',description:'Recover abandoned locks or path-scoped canonical files after an interrupted promotion without touching unrelated engineering work. Requires an independently dual-signed Ed25519 recovery grant bound to exact tx_id and pre/post SHAs.',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_pre_sha:z.string().length(40),expected_post_sha:z.string().length(40),expected_tx_id:z.string().min(8).max(128).optional(),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),recovery_grant_envelope:z.strictObject({payload:rawPayloadObjectSchema,issuer_signature:z.string().length(128),reviewer_signature:z.string().length(128)}).optional(),recovery_grant_envelope_json:z.string().max(65536).optional()}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+    assertNormativeIngressValue(args);
+    const recoveryGrantEnvelope=resolveStrictEnvelope(args.recovery_grant_envelope,args.recovery_grant_envelope_json,'recovery_grant_envelope',{required:true});
     const authorityVerifier=activeMemoryAuthorityVerifier();
-    const r=recoverMemoryPromotion(args.repo_path,{repository:args.repository,authorityVerifier,recoveryGrantEnvelope:args.recovery_grant_envelope,expectedPreSha:args.expected_pre_sha,expectedPostSha:args.expected_post_sha,expectedTxId:args.expected_tx_id||null,targetSubdir:args.target_subdir});
+    const r=recoverMemoryPromotion(args.repo_path,{repository:args.repository,authorityVerifier,recoveryGrantEnvelope,expectedPreSha:args.expected_pre_sha,expectedPostSha:args.expected_post_sha,expectedTxId:args.expected_tx_id||null,targetSubdir:args.target_subdir});
     return output(r,`Memory recovery (${args.repository}): resolution=${r.resolution}, observed_head=${r.observed_head}, unrelated_worktree_untouched=true.`);
   }));
 

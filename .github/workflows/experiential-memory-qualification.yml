@@ -49,30 +49,62 @@ jobs:
       - name: Gate 1 — Entity validation (pre-npm-install)
         run: python3 tools/entity_check.py
 
-      - name: Gate 2 — Handback compatibility suite
-        run: node --test second-brain/tools/harness/test/handback-memory.mjs
-
-      - name: Gate 3 — Node adversarial suite (CR-01..CR-09)
-        run: node --test second-brain/tools/harness/test/experiential-intelligence.mjs
-
-      - name: Gate 4 — Python adversarial suite (CR-01..CR-08)
-        run: python3 -m unittest -v integrations.antigravity.tests.test_experiential_intelligence
-
-      - name: Gate 5 — Local Git command regression suite
-        run: python3 -m unittest -v integrations.antigravity.tests.test_local_git_command
-
-      - name: Gate 6 — Harness convergence regression suite
-        run: python3 -m unittest -v integrations.antigravity.tests.test_harness_convergence
-
-      - name: Gate 7 — Live MCP stdio adversarial transport proof
+      - name: Gate 2 — Handback compatibility suite (zero-skip)
         run: |
-          (cd second-brain/tools/harness/mcp && npm install --no-package-lock --no-audit --no-fund)
-          node --test second-brain/tools/harness/test/mcp-transport-proof.mjs
+          OUT="$(mktemp)"
+          node --test --test-reporter=tap second-brain/tools/harness/test/handback-memory.mjs | tee "$OUT"
+          grep -Eq '^# skipped 0$' "$OUT"
+          grep -Eq '^# cancelled 0$' "$OUT"
+          grep -Eq '^# todo 0$' "$OUT"
+          grep -Eq '^# fail 0$' "$OUT"
 
-      - name: Build and offline-verify exact-tree qualification package
+      - name: Gate 3 — Node adversarial suite (zero-skip)
+        run: |
+          OUT="$(mktemp)"
+          node --test --test-reporter=tap second-brain/tools/harness/test/experiential-intelligence.mjs | tee "$OUT"
+          grep -Eq '^# skipped 0$' "$OUT"
+          grep -Eq '^# cancelled 0$' "$OUT"
+          grep -Eq '^# todo 0$' "$OUT"
+          grep -Eq '^# fail 0$' "$OUT"
+
+      - name: Gate 4 — Python adversarial suite (zero-skip)
+        run: |
+          OUT="$(mktemp)"
+          python3 -m unittest -v integrations.antigravity.tests.test_experiential_intelligence 2>&1 | tee "$OUT"
+          if grep -Eq '\(skipped=' "$OUT"; then echo "UNEXPECTED_PYTHON_SKIP"; exit 1; fi
+          grep -Eq '^OK$' "$OUT"
+
+      - name: Gate 5 — Local Git command regression suite (zero-skip)
+        run: |
+          OUT="$(mktemp)"
+          python3 -m unittest -v integrations.antigravity.tests.test_local_git_command 2>&1 | tee "$OUT"
+          if grep -Eq '\(skipped=' "$OUT"; then echo "UNEXPECTED_PYTHON_SKIP"; exit 1; fi
+          grep -Eq '^OK$' "$OUT"
+
+      - name: Gate 6 — Harness convergence regression suite (zero-skip)
+        run: |
+          OUT="$(mktemp)"
+          python3 -m unittest -v integrations.antigravity.tests.test_harness_convergence 2>&1 | tee "$OUT"
+          if grep -Eq '\(skipped=' "$OUT"; then echo "UNEXPECTED_PYTHON_SKIP"; exit 1; fi
+          grep -Eq '^OK$' "$OUT"
+
+      - name: Gate 7 — Live MCP stdio adversarial transport proof (strict zero-skip)
+        env:
+          PSB_QUAL_STRICT_NO_SKIP: '1'
+        run: |
+          (cd second-brain/tools/harness/mcp && npm ci --ignore-scripts --no-audit --no-fund)
+          OUT="$(mktemp)"
+          node --test --test-reporter=tap second-brain/tools/harness/test/mcp-transport-proof.mjs | tee "$OUT"
+          grep -Eq '^# skipped 0$' "$OUT"
+          grep -Eq '^# cancelled 0$' "$OUT"
+          grep -Eq '^# todo 0$' "$OUT"
+          grep -Eq '^# fail 0$' "$OUT"
+
+      - name: Build complete offline exact-tree qualification package (IV-NX-08)
         run: |
           PKG="${{ runner.temp }}/qualification-package"
-          mkdir -p "$PKG"
+          rm -rf "$PKG"
+          mkdir -p "$PKG/python-wheels"
           SHA="${{ steps.meta.outputs.sha }}"
           SHA12="${{ steps.meta.outputs.sha12 }}"
           TREE="${{ steps.meta.outputs.tree }}"
@@ -84,18 +116,76 @@ jobs:
           git bundle verify "$BUNDLE"
           git archive --format=tar.gz -o "$ARCHIVE" "$SHA"
 
+          # Bundle offline Python wheelhouse for both Python 3.12 (ubuntu-latest) and Python 3.11 (node:22-bookworm)
+          python3 -m pip download --disable-pip-version-check --only-binary=:all: \
+            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
+            --implementation cp --python-version 3.12 \
+            -d "$PKG/python-wheels" cryptography==44.0.2 jsonschema==4.23.0
+          python3 -m pip download --disable-pip-version-check --only-binary=:all: \
+            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
+            --implementation cp --python-version 3.11 \
+            -d "$PKG/python-wheels" cryptography==44.0.2 jsonschema==4.23.0
+
+          # Bundle exact pinned MCP node_modules tarball + resolved tree
+          tar -czf "$PKG/mcp-node-modules.tar.gz" -C second-brain/tools/harness/mcp node_modules
           (cd second-brain/tools/harness/mcp && npm ls --json > "$PKG/mcp-deps-resolved.json" || true)
 
           cat > "$PKG/run_qualification.sh" << 'EOS'
           #!/usr/bin/env bash
           set -euo pipefail
+
           PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
           BUNDLE="$(ls "$PKG_DIR"/Operation-FORGE-*.bundle | head -n 1)"
+          ARCHIVE="$(ls "$PKG_DIR"/Operation-FORGE-*-tree.tar.gz | head -n 1)"
           MANIFEST="$PKG_DIR/MANIFEST.json"
+          DEP_MANIFEST="$PKG_DIR/DEPENDENCY_MANIFEST.json"
+          MCP_TAR="$PKG_DIR/mcp-node-modules.tar.gz"
+
+          echo "=== Verifying package & dependency integrity (offline) ==="
+          python3 - "$PKG_DIR" "$MANIFEST" "$DEP_MANIFEST" << 'PYVERIFY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          pkg_dir = Path(sys.argv[1])
+          manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          dep_manifest = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+
+          def fsha(p: Path) -> str:
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          for name, meta in manifest["artifacts"].items():
+              if name == "runner_script":
+                  continue
+              p = pkg_dir / meta["filename"]
+              if not p.is_file():
+                  raise SystemExit(f"MISSING_ARTIFACT: {p}")
+              actual = fsha(p)
+              if actual != meta["sha256"]:
+                  raise SystemExit(f"ARTIFACT_SHA256_MISMATCH: {p} expected={meta['sha256']} actual={actual}")
+
+          for entry in dep_manifest["python_wheels"]:
+              p = pkg_dir / "python-wheels" / entry["filename"]
+              if not p.is_file():
+                  raise SystemExit(f"MISSING_WHEEL: {p}")
+              actual = fsha(p)
+              if actual != entry["sha256"]:
+                  raise SystemExit(f"WHEEL_SHA256_MISMATCH: {p}")
+
+          mcp_meta = dep_manifest["mcp_node_modules_tarball"]
+          mcp_actual = fsha(pkg_dir / mcp_meta["filename"])
+          if mcp_actual != mcp_meta["sha256"]:
+              raise SystemExit(f"MCP_TARBALL_SHA256_MISMATCH: expected={mcp_meta['sha256']} actual={mcp_actual}")
+
+          print(f"INTEGRITY_VERIFIED wheels={len(dep_manifest['python_wheels'])} commit={manifest['commit_sha']} tree={manifest['tree_sha']}")
+          PYVERIFY
+
           EXPECTED_SHA="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['commit_sha'])" "$MANIFEST")"
           EXPECTED_TREE="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['tree_sha'])" "$MANIFEST")"
 
-          sha256sum "$BUNDLE" "$PKG_DIR"/Operation-FORGE-*-tree.tar.gz "$MANIFEST"
           git bundle verify "$BUNDLE"
           WORKDIR="$(mktemp -d /tmp/forge-qual-XXXXXX)"
           trap 'rm -rf "$WORKDIR"' EXIT
@@ -106,12 +196,88 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
           echo "EXACT_TREE_VERIFIED HEAD=$EXPECTED_SHA TREE=$EXPECTED_TREE"
 
+          # Verify committed package-lock.json matches dependency manifest
+          python3 - "$DEP_MANIFEST" "second-brain/tools/harness/mcp/package-lock.json" << 'PYLOCK'
+          import hashlib, json, sys
+          from pathlib import Path
+          dm = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          lock_p = Path(sys.argv[2])
+          actual = hashlib.sha256(lock_p.read_bytes()).hexdigest()
+          expected = dm["mcp_package_lock"]["sha256"]
+          if actual != expected:
+              raise SystemExit(f"PACKAGE_LOCK_SHA256_MISMATCH: expected={expected} actual={actual}")
+          print("PACKAGE_LOCK_SHA256_VERIFIED=" + actual)
+          PYLOCK
+
+          # Install offline Python dependencies from verified wheelhouse (zero network!)
+          mkdir -p "$WORKDIR/pydeps"
+          if python3 -m pip --version >/dev/null 2>&1; then
+            python3 -m pip install --disable-pip-version-check --no-index --find-links "$PKG_DIR/python-wheels" --target "$WORKDIR/pydeps" cryptography==44.0.2 jsonschema==4.23.0
+          else
+            python3 - "$PKG_DIR/python-wheels" "$WORKDIR/pydeps" << 'PYUNPACK'
+          import sys, zipfile
+          from pathlib import Path
+
+          wheels_dir = Path(sys.argv[1])
+          target_dir = Path(sys.argv[2])
+          py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+          extracted = []
+          for whl in sorted(wheels_dir.glob("*.whl")):
+              name = whl.name
+              if (f"-{py_tag}-" in name) or ("-abi3-" in name) or ("-none-any.whl" in name):
+                  with zipfile.ZipFile(whl, "r") as zf:
+                      zf.extractall(target_dir)
+                  extracted.append(name)
+          if not extracted:
+              raise SystemExit(f"NO_COMPATIBLE_OFFLINE_WHEELS_FOR_{py_tag}")
+          print(f"OFFLINE_WHEELS_EXTRACTED ({py_tag}): {len(extracted)}")
+          PYUNPACK
+          fi
+
+          export PYTHONPATH="$WORKDIR/pydeps:$WORKDIR/forge"
+          export PSB_QUAL_STRICT_NO_SKIP="1"
+
+          python3 -c "import cryptography, jsonschema; print('OFFLINE_PYTHON_DEPS cryptography=' + cryptography.__version__ + ' jsonschema=' + jsonschema.__version__)"
+
+          run_node_gate() {
+            local label="$1"
+            local script="$2"
+            local out="$WORKDIR/node_gate.tap"
+            echo "=== $label ==="
+            node --test --test-reporter=tap "$script" | tee "$out"
+            grep -Eq '^# skipped 0$' "$out" || { echo "FAIL_ZERO_SKIP: $label had skipped tests"; exit 1; }
+            grep -Eq '^# cancelled 0$' "$out" || { echo "FAIL_ZERO_SKIP: $label had cancelled tests"; exit 1; }
+            grep -Eq '^# todo 0$' "$out" || { echo "FAIL_ZERO_SKIP: $label had todo tests"; exit 1; }
+            grep -Eq '^# fail 0$' "$out" || { echo "FAIL_NODE_GATE: $label had failures"; exit 1; }
+          }
+
+          run_python_gate() {
+            local label="$1"
+            local mod="$2"
+            local out="$WORKDIR/py_gate.log"
+            echo "=== $label ==="
+            python3 -m unittest -v "$mod" 2>&1 | tee "$out"
+            if grep -Eq '\(skipped=' "$out"; then
+              echo "FAIL_ZERO_SKIP: $label had skipped Python tests"
+              exit 1
+            fi
+            grep -Eq '^OK$' "$out" || { echo "FAIL_PYTHON_GATE: $label did not report OK"; exit 1; }
+          }
+
+          echo "=== Gate 1: Entity validation (pre-node_modules extraction) ==="
           python3 tools/entity_check.py
-          node --test second-brain/tools/harness/test/handback-memory.mjs
-          node --test second-brain/tools/harness/test/experiential-intelligence.mjs
-          python3 -m unittest -v integrations.antigravity.tests.test_experiential_intelligence
-          python3 -m unittest -v integrations.antigravity.tests.test_local_git_command
-          python3 -m unittest -v integrations.antigravity.tests.test_harness_convergence
+
+          run_node_gate "Gate 2: Handback compatibility suite" "second-brain/tools/harness/test/handback-memory.mjs"
+          run_node_gate "Gate 3: Node adversarial suite" "second-brain/tools/harness/test/experiential-intelligence.mjs"
+          run_python_gate "Gate 4: Python adversarial suite" "integrations.antigravity.tests.test_experiential_intelligence"
+          run_python_gate "Gate 5: Local Git command regression suite" "integrations.antigravity.tests.test_local_git_command"
+          run_python_gate "Gate 6: Harness convergence regression suite" "integrations.antigravity.tests.test_harness_convergence"
+
+          echo "=== Extracting verified offline MCP node_modules for Gate 7 ==="
+          tar -xzf "$MCP_TAR" -C "$WORKDIR/forge/second-brain/tools/harness/mcp"
+          run_node_gate "Gate 7: Live MCP stdio adversarial transport proof" "second-brain/tools/harness/test/mcp-transport-proof.mjs"
+
+          echo "ALL_7_GATES_PASSED_OFFLINE_ZERO_SKIP=true"
           EOS
           chmod +x "$PKG/run_qualification.sh"
 
@@ -122,7 +288,7 @@ jobs:
           pkg, sha, tree, parent, bundle_p, archive_p = sys.argv[1:]
           pkg_dir = Path(pkg)
 
-          def fsha(p):
+          def fsha(p: Path) -> str:
               h = hashlib.sha256()
               with open(p, "rb") as f:
                   for chunk in iter(lambda: f.read(65536), b""):
@@ -131,6 +297,35 @@ jobs:
 
           def git(*args):
               return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+          wheels = []
+          for whl in sorted((pkg_dir / "python-wheels").glob("*.whl")):
+              wheels.append({
+                  "filename": whl.name,
+                  "sha256": fsha(whl),
+                  "bytes": whl.stat().st_size,
+              })
+
+          mcp_tar = pkg_dir / "mcp-node-modules.tar.gz"
+          lock_path = Path("second-brain/tools/harness/mcp/package-lock.json")
+          dep_manifest = {
+              "schema_version": 1,
+              "python_requirements": ["cryptography==44.0.2", "jsonschema==4.23.0"],
+              "python_wheel_targets": ["cp311-manylinux_x86_64", "cp312-manylinux_x86_64"],
+              "python_wheels": wheels,
+              "mcp_package_lock": {
+                  "path": str(lock_path),
+                  "sha256": fsha(lock_path),
+                  "bytes": lock_path.stat().st_size,
+              },
+              "mcp_node_modules_tarball": {
+                  "filename": mcp_tar.name,
+                  "sha256": fsha(mcp_tar),
+                  "bytes": mcp_tar.stat().st_size,
+              },
+          }
+          dep_manifest_path = pkg_dir / "DEPENDENCY_MANIFEST.json"
+          dep_manifest_path.write_text(json.dumps(dep_manifest, indent=2) + "\n", encoding="utf-8")
 
           changed = []
           for line in git("diff", "--name-status", f"{parent}..{sha}").splitlines():
@@ -146,7 +341,7 @@ jobs:
               })
 
           manifest = {
-              "schema_version": 2,
+              "schema_version": 3,
               "repository": "Kirjane/Operation-FORGE.kirion",
               "commit_sha": sha,
               "tree_sha": tree,
@@ -154,27 +349,29 @@ jobs:
               "pinned_dependencies": {
                   "python": ["cryptography==44.0.2", "jsonschema==4.23.0"],
                   "node_mcp_package_json": "second-brain/tools/harness/mcp/package.json",
+                  "node_mcp_package_lock": "second-brain/tools/harness/mcp/package-lock.json",
                   "node_mcp_resolved_manifest": "mcp-deps-resolved.json",
+                  "dependency_manifest": "DEPENDENCY_MANIFEST.json",
               },
               "artifacts": {
-                  "git_bundle": {"filename": Path(bundle_p).name, "sha256": fsha(bundle_p), "bytes": Path(bundle_p).stat().st_size},
-                  "source_archive": {"filename": Path(archive_p).name, "sha256": fsha(archive_p), "bytes": Path(archive_p).stat().st_size},
+                  "git_bundle": {"filename": Path(bundle_p).name, "sha256": fsha(Path(bundle_p)), "bytes": Path(bundle_p).stat().st_size},
+                  "source_archive": {"filename": Path(archive_p).name, "sha256": fsha(Path(archive_p)), "bytes": Path(archive_p).stat().st_size},
+                  "mcp_node_modules": {"filename": mcp_tar.name, "sha256": fsha(mcp_tar), "bytes": mcp_tar.stat().st_size},
+                  "dependency_manifest": {"filename": dep_manifest_path.name, "sha256": fsha(dep_manifest_path), "bytes": dep_manifest_path.stat().st_size},
                   "runner_script": {"filename": "run_qualification.sh", "sha256": fsha(pkg_dir / "run_qualification.sh"), "bytes": (pkg_dir / "run_qualification.sh").stat().st_size},
               },
               "changed_files": changed,
           }
           (pkg_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           print("MANIFEST_SHA256=" + fsha(pkg_dir / "MANIFEST.json"))
+          print("DEPENDENCY_MANIFEST_SHA256=" + fsha(dep_manifest_path))
           print(json.dumps(manifest["artifacts"], indent=2))
           PYEOF
 
-          # Self-verify exact clone from bundle before upload
-          VERIFY_DIR="${{ runner.temp }}/verify-clone"
-          git clone "$BUNDLE" "$VERIFY_DIR"
-          (cd "$VERIFY_DIR" && git checkout --detach "$SHA" && test "$(git rev-parse HEAD)" = "$SHA" && test "$(git rev-parse 'HEAD^{tree}')" = "$TREE")
-          echo "BUNDLE_CLONE_EXACT_TREE_VERIFIED=true"
+          # Self-verify complete 7-gate runner from the assembled package before upload
+          bash "$PKG/run_qualification.sh"
 
-      - name: Upload retrievable qualification artifact
+      - name: Upload retrievable offline qualification artifact
         uses: actions/upload-artifact@v4
         with:
           name: forge-qualification-package-${{ steps.meta.outputs.sha12 }}

@@ -1,11 +1,14 @@
 'use strict';
 
-// Normative formally constrained RFC 8785 JCS Canonical JSON Serializer & Strict Parser (CR-04).
-// Identical semantics and rejection behavior across Node.js and Python:
+// Normative formally constrained RFC 8785 JCS Canonical JSON Serializer & Strict Parser (CR-04 & IV-NX-02).
+// Guaranteed 100% identical acceptance/rejection decisions and canonical bytes across Node.js and Python:
 // - UTF-16 code-unit key ordering (RFC 8785 Section 3.2.3)
-// - Safe integers only in signed payloads (rejects floats, NaN, Infinity, unsafe ints)
-// - Rejects lone UTF-16 surrogates, NUL chars in strings, undefined, and duplicate JSON keys
-// - Domain-separated byte framing so signatures from one envelope type never replay as another
+// - Strict integer-only lexical grammar ^(?:0|-?[1-9]\d*)$ within safe integer bounds [-2^53+1, 2^53-1]:
+//   rejects 1.0, 0.0, -0.0, 1.5, 1e2, 1E0, NaN, Infinity identically in Node and Python!
+// - Rejects prototype-hazard keys (`__proto__`, `constructor`, `prototype`) in signed payloads and
+//   uses null-prototype objects + Object.defineProperty during parsing (zero prototype pollution).
+// - Rejects lone UTF-16 surrogates, NUL chars, undefined, and duplicate object keys.
+// - Domain-separated byte framing (`<DOMAIN_TAG>\0<canonical_json>`).
 
 const DOMAIN_TAGS = Object.freeze({
   TRUST_BUNDLE: 'FORGE-V3-TRUST-BUNDLE',
@@ -18,6 +21,8 @@ const DOMAIN_TAGS = Object.freeze({
 });
 
 const VALID_DOMAIN_SET = new Set(Object.values(DOMAIN_TAGS));
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const STRICT_INT_LEXEME_RE = /^(?:0|-?[1-9]\d*)$/;
 
 function assertNoLoneSurrogates(str) {
   for (let i = 0; i < str.length; i += 1) {
@@ -74,7 +79,6 @@ function serializeValue(value, depth, seen) {
     if (!Number.isFinite(value) || !Number.isSafeInteger(value)) {
       throw new Error('CANONICAL_NON_SAFE_INTEGER_DENIED');
     }
-    // Reject negative zero (-0) explicitly
     if (Object.is(value, -0)) {
       throw new Error('CANONICAL_NEGATIVE_ZERO_DENIED');
     }
@@ -100,6 +104,9 @@ function serializeValue(value, depth, seen) {
     const keys = Object.keys(value).sort(compareUtf16CodeUnits);
     const entries = [];
     for (const k of keys) {
+      if (FORBIDDEN_KEYS.has(k)) {
+        throw new Error(`CANONICAL_FORBIDDEN_KEY_DENIED: ${k}`);
+      }
       const v = value[k];
       if (v === undefined) throw new Error(`CANONICAL_UNDEFINED_VALUE_DENIED: ${k}`);
       entries.push(`${escapeJcsString(k)}:${serializeValue(v, depth + 1, seen)}`);
@@ -114,7 +121,7 @@ function canonicalSerialize(value) {
   return serializeValue(value, 0, new Set());
 }
 
-// Strict JSON parser rejecting duplicate object keys at any nesting depth
+// Strict JSON parser enforcing integer-only numeric lexemes, zero duplicate keys, and zero __proto__ hazards
 function parseStrictJson(rawText) {
   if (typeof rawText !== 'string' || !rawText.trim()) {
     throw new Error('STRICT_JSON_EMPTY');
@@ -140,7 +147,9 @@ function parseStrictJson(rawText) {
         pos += 2;
       } else if (ch === '"') {
         pos += 1;
-        return JSON.parse(rawText.slice(start, pos));
+        const parsed = JSON.parse(rawText.slice(start, pos));
+        assertNoLoneSurrogates(parsed);
+        return parsed;
       } else {
         pos += 1;
       }
@@ -156,7 +165,7 @@ function parseStrictJson(rawText) {
     if (ch === '{') {
       pos += 1;
       skipWs();
-      const obj = {};
+      const obj = Object.create(null);
       const seenKeys = new Set();
       if (rawText[pos] === '}') {
         pos += 1;
@@ -165,12 +174,19 @@ function parseStrictJson(rawText) {
       while (pos < len) {
         skipWs();
         const k = parseString();
+        if (FORBIDDEN_KEYS.has(k)) throw new Error(`CANONICAL_FORBIDDEN_KEY_DENIED: ${k}`);
         if (seenKeys.has(k)) throw new Error(`STRICT_JSON_DUPLICATE_KEY: ${k}`);
         seenKeys.add(k);
         skipWs();
         if (rawText[pos] !== ':') throw new Error('STRICT_JSON_EXPECTED_COLON');
         pos += 1;
-        obj[k] = parseValue(depth + 1);
+        const val = parseValue(depth + 1);
+        Object.defineProperty(obj, k, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         skipWs();
         if (rawText[pos] === ',') {
           pos += 1;
@@ -216,7 +232,14 @@ function parseStrictJson(rawText) {
       const token = m[0];
       pos += token.length;
       if (token === '-0') throw new Error('CANONICAL_NEGATIVE_ZERO_DENIED');
-      return JSON.parse(token);
+      if (!STRICT_INT_LEXEME_RE.test(token)) {
+        throw new Error(`CANONICAL_NON_INTEGER_LEXICAL_DENIED: ${token}`);
+      }
+      const num = Number(token);
+      if (!Number.isSafeInteger(num)) {
+        throw new Error(`CANONICAL_NON_SAFE_INTEGER_DENIED: ${token}`);
+      }
+      return num;
     }
     throw new Error(`STRICT_JSON_UNEXPECTED_TOKEN at ${pos}`);
   }
@@ -225,6 +248,46 @@ function parseStrictJson(rawText) {
   skipWs();
   if (pos !== len) throw new Error('STRICT_JSON_TRAILING_DATA');
   return result;
+}
+
+// Validate already-parsed JS objects at MCP tool ingress (IV-NX-02)
+function assertNormativeIngressValue(value, depth = 0, seen = new Set()) {
+  if (depth > 64) throw new Error('CANONICAL_MAX_DEPTH_EXCEEDED');
+  if (value === null) return;
+  const t = typeof value;
+  if (t === 'boolean') return;
+  if (t === 'string') {
+    assertNoLoneSurrogates(value);
+    return;
+  }
+  if (t === 'number') {
+    if (!Number.isFinite(value) || !Number.isSafeInteger(value)) {
+      throw new Error('CANONICAL_NON_SAFE_INTEGER_DENIED');
+    }
+    if (Object.is(value, -0)) throw new Error('CANONICAL_NEGATIVE_ZERO_DENIED');
+    return;
+  }
+  if (t !== 'object') throw new Error(`CANONICAL_UNSUPPORTED_TYPE: ${t}`);
+  if (seen.has(value)) throw new Error('CANONICAL_CYCLE_DENIED');
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (const item of value) assertNormativeIngressValue(item, depth + 1, seen);
+      return;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error('CANONICAL_NON_PLAIN_OBJECT_DENIED');
+    }
+    for (const k of Object.getOwnPropertyNames(value)) {
+      if (FORBIDDEN_KEYS.has(k)) {
+        throw new Error(`CANONICAL_FORBIDDEN_KEY_DENIED: ${k}`);
+      }
+      assertNormativeIngressValue(value[k], depth + 1, seen);
+    }
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function domainSeparatedPayloadBytes(domainTag, payload) {
@@ -237,7 +300,9 @@ function domainSeparatedPayloadBytes(domainTag, payload) {
 
 module.exports = {
   DOMAIN_TAGS,
+  FORBIDDEN_KEYS,
   canonicalSerialize,
   parseStrictJson,
+  assertNormativeIngressValue,
   domainSeparatedPayloadBytes,
 };

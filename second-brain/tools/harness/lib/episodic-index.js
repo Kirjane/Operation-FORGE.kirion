@@ -1,8 +1,9 @@
 'use strict';
 
 // Rebuildable, repo-isolated BM25 episodic index for Forge Second Brain MCP.
-// FEI-NX-02: Public caller ingestion (`ingestEpisode`) can NEVER set `APPROVED_CANONICAL`;
-// canonical trust is derived strictly from verified Git memory (`rebuildFromGitMemory`).
+// FEI-NX-02: Zero optional canonical verification paths! `rebuildFromGitMemory` ALWAYS requires
+// `authorityVerifier` (public Ed25519 keys) and reads strictly from verified committed Git objects.
+// Public `ingestEpisode` NEVER permits `APPROVED_CANONICAL`.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -63,7 +64,7 @@ function indexFilePath(stateDirectory, repository) {
 function readIndex(stateDirectory, repository) {
   const file = indexFilePath(stateDirectory, repository);
   if (!fs.existsSync(file)) {
-    return { schema_version: 1, repository: repository.toLowerCase(), authoritative: false, documents: {} };
+    return { schema_version: 2, repository: repository.toLowerCase(), authoritative: false, documents: {} };
   }
   const st = fs.lstatSync(file);
   if (!st.isFile() || st.isSymbolicLink()) throw new Error('SYMLINK_OR_JUNCTION_DENIED: episodic index');
@@ -96,7 +97,6 @@ function ingestEpisode(episode, { stateDirectory, allowedRepositories }) {
     throw new Error('INVALID_CANDIDATE_SHA');
   }
   const trustTier = episode.trust_tier || 'UNVERIFIED_EPISODE';
-  // FEI-NX-02: Caller-supplied episodic records can NEVER elevate themselves to APPROVED_CANONICAL!
   if (trustTier === 'APPROVED_CANONICAL') {
     throw new Error('CANONICAL_TRUST_ELEVATION_DENIED: callers cannot assert APPROVED_CANONICAL on episodic ingestion');
   }
@@ -150,30 +150,30 @@ function ingestEpisode(episode, { stateDirectory, allowedRepositories }) {
 function rebuildFromGitMemory(repoRoot, {
   repository,
   allowedRepositories,
-  allowedRepoRoots = null,
-  authorityHost = null,
+  authorityVerifier,
   stateDirectory,
   targetSubdir = 'memory',
-  requirePromotionSeal = Boolean(authorityHost),
 }) {
+  if (!authorityVerifier) {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE: rebuild requires public Ed25519 trust bundle');
+  }
   const repo = String(repository || '').toLowerCase();
   if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
     throw new Error('REPOSITORY_NOT_ALLOWED');
   }
   const loaded = loadApprovedRepositoryMemory(repoRoot, {
     repository: repo,
-    authorityHost,
-    allowedRepoRoots,
+    authorityVerifier,
     includeSuperseded: true,
     targetSubdir,
-    requirePromotionSeal,
   });
   const fresh = {
-    schema_version: 1,
+    schema_version: 2,
     repository: repo,
     authoritative: false,
     rebuilt_from_git_head: loaded.observed_head,
-    promotion_seals_verified: loaded.promotion_seals_verified,
+    lineage_head_sha256: loaded.lineage_head_sha256,
+    signatures_verified: true,
     updated_at: new Date().toISOString(),
     documents: {},
   };
@@ -204,8 +204,10 @@ function rebuildFromGitMemory(repoRoot, {
     authoritative: false,
     repository: repo,
     observed_head: loaded.observed_head,
+    lineage_head_sha256: loaded.lineage_head_sha256,
     records_indexed: Object.keys(fresh.documents).length,
-    promotion_seals_verified: loaded.promotion_seals_verified,
+    signatures_verified: true,
+    trust_mode: loaded.trust_mode,
     index_path: indexPath,
   };
 }

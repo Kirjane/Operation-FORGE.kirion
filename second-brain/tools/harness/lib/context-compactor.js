@@ -1,20 +1,20 @@
 'use strict';
 
-// Obligation-preserving deterministic context compaction and fresh-session reconstruction.
+// Obligation-preserving deterministic context compaction and fresh-session reconstruction (V2).
 // FEI-NX-02 & FEI-NX-06 hardened:
-// - Caller-supplied items CANNOT elevate themselves to APPROVED_CANONICAL.
-// - Authoritative obligations are derived from authenticated mission records,
-//   verified constitutional files, observed Git HEAD, and unresolved blockers.
-// - Caller-supplied obligations NEVER yield `obligations_authority_verified: true`;
-//   omitted, substituted, or obsolete obligations fail closed.
+// - Caller-supplied items can NEVER elevate themselves to APPROVED_CANONICAL.
+// - Authoritative obligations verify constitutional sources directly from committed Git blobs
+//   against Ed25519 Issuer-signed (blob_sha, sha256, required_rules) pins and include ACTUAL
+//   verbatim applicable constitutional rules (not merely hashes).
+// - Complete untruncated blockers, evidence links, acceptance obligations, and mission state
+//   are reconciled against exact live Git HEAD. If mandatory context exceeds maxBytes, refuses
+//   to claim complete reconstruction (MANDATORY_OBLIGATIONS_EXCEED_BUDGET).
 
-const fs = require('node:fs');
 const { canonicalJson, sha256 } = require('./io');
-const { runGit } = require('./git');
 const { scanThreats, redactSensitiveValue } = require('./threat-scanner');
 const {
   assertBoundWorktree,
-  assertConfinedNoSymlink,
+  gitExec,
   loadApprovedRepositoryMemory,
 } = require('./memory-lifecycle');
 const { rebuildFromGitMemory, searchEpisodicMemory, boundExcerpt } = require('./episodic-index');
@@ -37,11 +37,13 @@ function validateObligationShape(obligations) {
     throw new Error('MANDATORY_OBLIGATIONS_REQUIRED');
   }
   const {
+    constitutional_rules = [],
     authority_rules,
     mission_state,
     source_sha,
     safety_constraints,
     open_blockers,
+    acceptance_obligations = [],
     evidence_links,
   } = obligations;
   if (!Array.isArray(authority_rules) || authority_rules.length === 0) {
@@ -63,11 +65,13 @@ function validateObligationShape(obligations) {
     throw new Error('MANDATORY_EVIDENCE_LINKS_ARRAY_REQUIRED');
   }
   return {
+    constitutional_rules: [...new Set((constitutional_rules || []).map(x => String(x).trim()).filter(Boolean))],
     authority_rules: [...new Set(authority_rules.map(x => String(x).trim()).filter(Boolean))],
     mission_state: mission_state.trim(),
     source_sha,
     safety_constraints: [...new Set(safety_constraints.map(x => String(x).trim()).filter(Boolean))],
     open_blockers: [...new Set(open_blockers.map(x => String(x).trim()).filter(Boolean))],
+    acceptance_obligations: [...new Set((acceptance_obligations || []).map(x => String(x).trim()).filter(Boolean))],
     evidence_links: [...new Set(evidence_links.map(x => String(x).trim()).filter(Boolean))],
   };
 }
@@ -75,62 +79,98 @@ function validateObligationShape(obligations) {
 function deriveAuthoritativeObligations({
   repoRoot,
   repository,
-  authorityHost,
-  allowedRepoRoots = null,
+  authorityVerifier,
+  missionEnvelope = null,
   approvedRecords = [],
   callerSuppliedObligations = null,
 }) {
-  if (!authorityHost || typeof authorityHost.getMissionObligations !== 'function') {
-    throw new Error('TRUSTED_AUTHORITY_HOST_UNAVAILABLE: cannot derive authoritative obligations');
+  if (!authorityVerifier || typeof authorityVerifier.verifySignedMissionRecord !== 'function') {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE: cannot derive authoritative obligations');
   }
-  const gitTop = assertBoundWorktree(repoRoot, { repository, authorityHost, allowedRepoRoots });
-  const headRes = runGit(gitTop, ['rev-parse', 'HEAD']);
-  const branchRes = runGit(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout.trim()) || !branchRes.ok) {
+  const { gitTop } = assertBoundWorktree(repoRoot, { repository, authorityVerifier });
+  const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  const branchRes = gitExec(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout) || !branchRes.ok) {
     throw new Error('GIT_REALITY_UNRESOLVED');
   }
-  const observedHead = headRes.stdout.trim();
-  const observedBranch = branchRes.stdout.trim();
+  const observedHead = headRes.stdout;
+  const observedBranch = branchRes.stdout;
 
-  // Derive authenticated mission record bound to repository & observed HEAD
-  const mission = authorityHost.getMissionObligations(repository, observedHead);
+  // Verify Ed25519 Issuer-signed mission record bound to exact observed HEAD!
+  const signedEnv = missionEnvelope || authorityVerifier.getSignedMissionEnvelopeForRepo(repository);
+  const mission = authorityVerifier.verifySignedMissionRecord(signedEnv, repository, observedHead);
 
-  // Verify constitutional files directly from bound worktree (zero symlinks)
+  // Verify every pinned constitutional source directly from committed Git blob (never mutable working tree!)
+  const sources = Array.isArray(mission.constitutional_sources) ? mission.constitutional_sources : [];
+  if (sources.length === 0) {
+    throw new Error('CONSTITUTIONAL_SOURCE_PINS_REQUIRED');
+  }
   const constitutionalDigests = [];
-  for (const relPath of mission.constitutional_files || ['AGENTS.md']) {
-    const absPath = assertConfinedNoSymlink(gitTop, relPath, { mustExist: true });
-    const raw = fs.readFileSync(absPath, 'utf8');
+  const verifiedConstitutionalRules = [];
+
+  for (const pin of sources) {
+    if (!pin || typeof pin.path !== 'string' || !pin.path || pin.path.includes('..') || pin.path.includes('\\')) {
+      throw new Error('CONSTITUTIONAL_SOURCE_PATH_INVALID');
+    }
+    const blobIdRes = gitExec(gitTop, ['rev-parse', '--verify', `${observedHead}:${pin.path}`]);
+    if (!blobIdRes.ok || !SHA_PATTERN.test(blobIdRes.stdout)) {
+      throw new Error(`CONSTITUTIONAL_SOURCE_MISSING_IN_COMMIT: ${pin.path}`);
+    }
+    if (pin.expected_blob_sha && blobIdRes.stdout !== pin.expected_blob_sha) {
+      throw new Error(`CONSTITUTIONAL_SOURCE_TAMPERED: blob SHA mismatch for ${pin.path}`);
+    }
+    const blobRes = gitExec(gitTop, ['cat-file', 'blob', blobIdRes.stdout]);
+    if (!blobRes.ok) throw new Error(`CONSTITUTIONAL_SOURCE_READ_FAILED: ${pin.path}`);
+    const content = blobRes.rawStdout.replace(/\r\n/g, '\n');
+    const actualSha256 = sha256(content);
+    if (!pin.expected_sha256 || actualSha256 !== pin.expected_sha256) {
+      throw new Error(`CONSTITUTIONAL_SOURCE_TAMPERED: sha256 mismatch for ${pin.path}`);
+    }
+
+    // Verify & include ACTUAL verbatim applicable constitutional rules (not merely hashes!)
+    const requiredRules = Array.isArray(pin.required_rules) ? pin.required_rules : [];
+    if (requiredRules.length === 0) {
+      throw new Error(`CONSTITUTIONAL_REQUIRED_RULES_EMPTY: ${pin.path}`);
+    }
+    for (const ruleText of requiredRules) {
+      const trimmed = String(ruleText || '').trim();
+      if (!trimmed || !content.includes(trimmed)) {
+        throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: "${trimmed}" not found in ${pin.path}`);
+      }
+      verifiedConstitutionalRules.push(`[${pin.path}] ${trimmed}`);
+    }
     constitutionalDigests.push({
-      path: relPath,
-      sha256: sha256(raw.replace(/\r\n/g, '\n')),
+      path: pin.path,
+      blob_sha: blobIdRes.stdout,
+      sha256: actualSha256,
+      rules_verified: requiredRules.length,
     });
   }
 
-  // Merge unresolved blockers from approved canonical FAILURE / NEXT_ACTION records
-  const derivedBlockers = [...mission.open_blockers];
+  // Reconcile COMPLETE, UNTRUNCATED blocker register (no .slice truncation!)
+  const derivedBlockers = [...(mission.open_blockers || [])];
   for (const rec of approvedRecords || []) {
     if (rec.status !== 'ACTIVE') continue;
     for (const item of rec.records || []) {
       if (item.kind === 'NEXT_ACTION' || item.kind === 'FAILURE') {
-        const tag = `[${rec.id}:${item.kind}] ${item.text.slice(0, 160)}`;
-        if (!derivedBlockers.includes(tag)) derivedBlockers.push(tag);
+        const entry = `[${rec.id}:${item.kind}] ${item.text}`;
+        if (!derivedBlockers.includes(entry)) derivedBlockers.push(entry);
       }
     }
   }
 
   const derived = validateObligationShape({
-    authority_rules: [
-      ...mission.authority_rules,
-      ...constitutionalDigests.map(c => `Constitutional anchor ${c.path} sha256=${c.sha256.slice(0, 16)}`),
-    ],
+    constitutional_rules: verifiedConstitutionalRules,
+    authority_rules: [...(mission.authority_rules || [])],
     mission_state: mission.mission_state,
     source_sha: observedHead,
-    safety_constraints: mission.safety_constraints,
+    safety_constraints: [...(mission.safety_constraints || [])],
     open_blockers: derivedBlockers,
-    evidence_links: mission.evidence_links,
+    acceptance_obligations: [...(mission.acceptance_obligations || [])],
+    evidence_links: [...(mission.evidence_links || [])],
   });
 
-  // FEI-NX-06: If caller passed obligation overrides/claims, verify none are obsolete, omitted, or substituted!
+  // Strict check when caller supplies supplemental obligation claims: refuse omitted/substituted/obsolete
   if (callerSuppliedObligations !== null && callerSuppliedObligations !== undefined) {
     if (typeof callerSuppliedObligations !== 'object') {
       throw new Error('OBLIGATION_CALLER_PAYLOAD_INVALID');
@@ -139,32 +179,22 @@ function deriveAuthoritativeObligations({
       throw new Error(`OBLIGATION_SOURCE_SHA_OBSOLETE_OR_MISMATCH: caller=${callerSuppliedObligations.source_sha} observed=${observedHead}`);
     }
     if (callerSuppliedObligations.mission_state && callerSuppliedObligations.mission_state.trim() !== mission.mission_state.trim()) {
-      throw new Error('OBLIGATION_OMITTED_OR_SUBSTITUTED: mission_state does not match authenticated mission record');
+      throw new Error('OBLIGATION_OMITTED_OR_SUBSTITUTED: mission_state mismatch');
     }
-    if (Array.isArray(callerSuppliedObligations.authority_rules)) {
-      const provided = new Set(callerSuppliedObligations.authority_rules.map(x => String(x).trim()));
-      for (const req of mission.authority_rules) {
-        if (!provided.has(req.trim())) {
-          throw new Error(`OBLIGATION_OMITTED_OR_SUBSTITUTED: missing authority rule "${req}"`);
+    const checkSet = (callerArr, requiredArr, label) => {
+      if (!Array.isArray(callerArr)) return;
+      const provided = new Set(callerArr.map(x => String(x).trim()));
+      for (const req of requiredArr || []) {
+        if (!provided.has(String(req).trim())) {
+          throw new Error(`OBLIGATION_OMITTED_OR_SUBSTITUTED: missing ${label} "${req}"`);
         }
       }
-    }
-    if (Array.isArray(callerSuppliedObligations.safety_constraints)) {
-      const provided = new Set(callerSuppliedObligations.safety_constraints.map(x => String(x).trim()));
-      for (const req of mission.safety_constraints) {
-        if (!provided.has(req.trim())) {
-          throw new Error(`OBLIGATION_OMITTED_OR_SUBSTITUTED: missing safety constraint "${req}"`);
-        }
-      }
-    }
-    if (Array.isArray(callerSuppliedObligations.open_blockers)) {
-      const provided = new Set(callerSuppliedObligations.open_blockers.map(x => String(x).trim()));
-      for (const req of mission.open_blockers) {
-        if (!provided.has(req.trim())) {
-          throw new Error(`OBLIGATION_OMITTED_OR_SUBSTITUTED: missing open blocker "${req}"`);
-        }
-      }
-    }
+    };
+    checkSet(callerSuppliedObligations.authority_rules, mission.authority_rules, 'authority_rule');
+    checkSet(callerSuppliedObligations.safety_constraints, mission.safety_constraints, 'safety_constraint');
+    checkSet(callerSuppliedObligations.open_blockers, derivedBlockers, 'open_blocker');
+    checkSet(callerSuppliedObligations.acceptance_obligations, mission.acceptance_obligations, 'acceptance_obligation');
+    checkSet(callerSuppliedObligations.evidence_links, mission.evidence_links, 'evidence_link');
   }
 
   return {
@@ -175,23 +205,32 @@ function deriveAuthoritativeObligations({
     observed_head: observedHead,
     observed_branch: observedBranch,
     constitutional_digests: constitutionalDigests,
+    trust_mode: mission.trust_mode,
+    operational_authority_established: mission.operational_authority_established,
   };
 }
 
 function renderObligationsSection(ob, provenanceLabel) {
   const lines = [
-    `## Mandatory Engineering Obligations (${provenanceLabel} — Protected)`,
+    `## Mandatory Engineering Obligations (${provenanceLabel} — Protected, Never Truncated)`,
     `- Mission State: ${ob.mission_state}`,
     `- Exact Source SHA: ${ob.source_sha}`,
+  ];
+  if (ob.constitutional_rules.length > 0) {
+    lines.push('### Verified Constitutional Rules (Verbatim)', ...ob.constitutional_rules.map(r => `- ${r}`));
+  }
+  lines.push(
     '### Authority Rules',
     ...ob.authority_rules.map(r => `- ${r}`),
     '### Safety Constraints',
     ...ob.safety_constraints.map(c => `- ${c}`),
     '### Open Blockers',
     ...(ob.open_blockers.length ? ob.open_blockers.map(b => `- ${b}`) : ['- None']),
+    '### Acceptance Obligations',
+    ...(ob.acceptance_obligations.length ? ob.acceptance_obligations.map(a => `- ${a}`) : ['- None']),
     '### Evidence Links',
-    ...(ob.evidence_links.length ? ob.evidence_links.map(e => `- ${e}`) : ['- None']),
-  ];
+    ...(ob.evidence_links.length ? ob.evidence_links.map(e => `- ${e}`) : ['- None'])
+  );
   return lines.join('\n');
 }
 
@@ -199,9 +238,11 @@ function verifyObligationsRetained(renderedText, ob) {
   const missing = [];
   if (!renderedText.includes(ob.mission_state)) missing.push('mission_state');
   if (!renderedText.includes(ob.source_sha)) missing.push('source_sha');
+  for (const r of ob.constitutional_rules) if (!renderedText.includes(r)) missing.push(`constitutional_rule:${r}`);
   for (const r of ob.authority_rules) if (!renderedText.includes(r)) missing.push(`authority_rule:${r}`);
   for (const c of ob.safety_constraints) if (!renderedText.includes(c)) missing.push(`safety_constraint:${c}`);
   for (const b of ob.open_blockers) if (!renderedText.includes(b)) missing.push(`open_blocker:${b}`);
+  for (const a of ob.acceptance_obligations) if (!renderedText.includes(a)) missing.push(`acceptance_obligation:${a}`);
   for (const e of ob.evidence_links) if (!renderedText.includes(e)) missing.push(`evidence_link:${e}`);
   return missing;
 }
@@ -218,13 +259,11 @@ function compactEngineeringContext({
   const ob = validateObligationShape(obligations);
   const isAuthorityDerived = obligationsProvenance === 'AUTHORITY_DERIVED';
 
-  // FEI-NX-02: Caller-supplied items can NEVER assert APPROVED_CANONICAL!
   for (const item of items) {
     if (item && item.trust_tier === 'APPROVED_CANONICAL') {
-      throw new Error(`CALLER_CANONICAL_TRUST_DENIED: item "${item.id || 'unnamed'}" cannot claim APPROVED_CANONICAL through caller input`);
+      throw new Error(`CALLER_CANONICAL_TRUST_DENIED: item "${item.id || 'unnamed'}" cannot claim APPROVED_CANONICAL`);
     }
   }
-  // Internal verifiedCanonicalItems must carry explicit provenance from loadApprovedRepositoryMemory
   for (const cItem of verifiedCanonicalItems) {
     if (!cItem || cItem._canonical_provenance !== 'VERIFIED_GIT_MEMORY') {
       throw new Error('UNVERIFIED_CANONICAL_CHANNEL_ITEM');
@@ -236,6 +275,7 @@ function compactEngineeringContext({
     isAuthorityDerived ? 'AUTHORITY-DERIVED' : 'CALLER-SUPPLIED UNVERIFIED'
   );
   const protectedBytes = Buffer.byteLength(protectedBlock, 'utf8');
+  // FEI-NX-06: Refuse to claim complete reconstruction if mandatory obligations exceed available budget!
   if (protectedBytes > maxBytes) {
     throw new Error(`MANDATORY_OBLIGATIONS_EXCEED_BUDGET: required=${protectedBytes} maxBytes=${maxBytes}`);
   }
@@ -244,7 +284,6 @@ function compactEngineeringContext({
     ...verifiedCanonicalItems.map(it => ({ ...it, trust_tier: 'APPROVED_CANONICAL' })),
     ...items.map(it => ({ ...it, trust_tier: it.trust_tier || 'UNVERIFIED_EPISODE' })),
   ];
-
   const rawPayload = [
     protectedBlock,
     ...combinedInput.map(it => `${it.title || it.id || ''}\n${it.body || it.text || ''}`),
@@ -350,10 +389,11 @@ function compactEngineeringContext({
   const rawTokens = estimateTokens(rawBytes);
   const compactedTokens = estimateTokens(compactedBytes);
   const manifest = {
-    schema_version: 1,
+    schema_version: 2,
     obligations_provenance: isAuthorityDerived ? 'AUTHORITY_DERIVED' : 'CALLER_SUPPLIED_UNVERIFIED',
     obligations_authority_verified: isAuthorityDerived,
     obligations_text_retained: true,
+    constitutional_rules_included_verbatim: ob.constitutional_rules.length > 0,
     epistemic_stance_preserved: true,
     source_sha: ob.source_sha,
     included_count: includedManifest.length,
@@ -382,9 +422,9 @@ function compactEngineeringContext({
 function reconstructFreshSessionContext({
   repoRoot,
   repository,
-  authorityHost,
+  authorityVerifier,
+  missionEnvelope = null,
   allowedRepositories,
-  allowedRepoRoots = null,
   stateDirectory,
   query = '',
   callerSuppliedObligations = null,
@@ -393,23 +433,20 @@ function reconstructFreshSessionContext({
   rebuildIndex = true,
   operatorPreferences = null,
 }) {
-  if (!authorityHost) {
-    throw new Error('TRUSTED_AUTHORITY_HOST_UNAVAILABLE: fresh-session reconstruction requires authenticated authority host');
+  if (!authorityVerifier) {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE: fresh-session reconstruction requires public Ed25519 trust bundle');
   }
   const approved = loadApprovedRepositoryMemory(repoRoot, {
     repository,
-    authorityHost,
-    allowedRepoRoots,
+    authorityVerifier,
     includeSuperseded: false,
-    requirePromotionSeal: true,
   });
 
-  // FEI-NX-06: Derive authoritative obligations from mission record, constitutional sources, Git HEAD & blockers
   const derived = deriveAuthoritativeObligations({
     repoRoot,
     repository,
-    authorityHost,
-    allowedRepoRoots,
+    authorityVerifier,
+    missionEnvelope,
     approvedRecords: approved.records,
     callerSuppliedObligations,
   });
@@ -418,11 +455,9 @@ function reconstructFreshSessionContext({
   if (rebuildIndex && approved.status === 'VERIFIED') {
     rebuildInfo = rebuildFromGitMemory(repoRoot, {
       repository,
-      authorityHost,
+      authorityVerifier,
       allowedRepositories,
-      allowedRepoRoots,
       stateDirectory,
-      requirePromotionSeal: true,
     });
   }
 
@@ -451,7 +486,6 @@ function reconstructFreshSessionContext({
     for (const hit of searchRes.hits) {
       if (seenIds.has(hit.record_id)) continue;
       seenIds.add(hit.record_id);
-      // Episodic search hits never self-elevate through the non-canonical items channel
       episodicItems.push({
         id: hit.record_id,
         title: hit.title,
@@ -480,9 +514,12 @@ function reconstructFreshSessionContext({
     mission_id: derived.mission_id,
     observed_head: derived.observed_head,
     observed_branch: derived.observed_branch,
+    lineage_head_sha256: approved.lineage_head_sha256,
     constitutional_digests: derived.constitutional_digests,
     approved_records_loaded: approved.records.length,
-    promotion_seals_verified: approved.promotion_seals_verified,
+    signatures_verified: true,
+    trust_mode: derived.trust_mode,
+    operational_authority_established: derived.operational_authority_established,
     stale_records_flagged: approved.stale_count,
     index_rebuilt: Boolean(rebuildInfo?.rebuilt),
     ...compacted,

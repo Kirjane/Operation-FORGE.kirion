@@ -15,10 +15,12 @@ import datetime as dt
 import hashlib
 import json
 import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import fenced_file
 from .authority import AuthorityError, is_valid_git_sha
 from .episodic_index import canonical_json, two_pass_redact
 from .knowledge import _is_constitutional_target
@@ -119,13 +121,23 @@ class HostSessionBridge:
         if not is_valid_git_sha(expected_base_sha):
             raise AuthorityError("INVALID_EXPECTED_BASE_SHA")
 
-        resolved_wt = Path(worktree_root).resolve()
+        raw_wt = Path(worktree_root)
+        if raw_wt.is_symlink() or (hasattr(raw_wt, "is_junction") and raw_wt.is_junction()):
+            raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
+        resolved_wt = raw_wt.resolve()
         if not any(_is_within(resolved_wt, root) for root in self._allowed_roots):
             raise AuthorityError("WORKTREE_OUTSIDE_ALLOWED_ROOTS")
 
         git_top = Path(_git(resolved_wt, "rev-parse", "--show-toplevel")).resolve()
+        if git_top.is_symlink() or (hasattr(git_top, "is_junction") and git_top.is_junction()):
+            raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
         if not any(_is_within(git_top, root) for root in self._allowed_roots):
             raise AuthorityError("GIT_TOPLEVEL_OUTSIDE_ALLOWED_ROOTS")
+
+        git_top_st = os.stat(git_top, follow_symlinks=False)
+        if not stat.S_ISDIR(git_top_st.st_mode):
+            raise AuthorityError("WORKTREE_NOT_DIRECTORY")
+        worktree_identity = list(fenced_file.identity(git_top_st))
 
         branch = _git(git_top, "rev-parse", "--abbrev-ref", "HEAD")
         if _is_protected_branch(branch):
@@ -146,13 +158,14 @@ class HostSessionBridge:
 
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         envelope = {
-            "schema_version": 1,
+            "schema_version": 2,
             "session_id": session_id,
             "mission_id": mission_id,
             "host_id": host_id,
             "actor_id": actor_id.strip(),
             "grant_ref": grant_ref.strip(),
             "worktree_root": str(git_top),
+            "worktree_identity": worktree_identity,
             "branch": branch,
             "base_sha": observed_head,
             "allowed_write_paths": sorted(set(clean_paths)),
@@ -165,6 +178,22 @@ class HostSessionBridge:
         _atomic_write_json(self._session_file(session_id), envelope)
         return envelope
 
+    def _verify_worktree_custody(self, session: dict[str, Any]) -> tuple[Path, tuple[int, int]]:
+        wt = Path(session["worktree_root"])
+        if wt.is_symlink() or (hasattr(wt, "is_junction") and wt.is_junction()):
+            raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
+        try:
+            st = os.stat(wt, follow_symlinks=False)
+        except OSError as exc:
+            raise AuthorityError("WORKTREE_UNREACHABLE") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise AuthorityError("WORKTREE_NOT_DIRECTORY")
+        observed = fenced_file.identity(st)
+        expected = tuple(session.get("worktree_identity") or ())
+        if len(expected) != 2 or observed != expected:
+            raise AuthorityError("WORKTREE_CUSTODY_IDENTITY_CHANGED")
+        return wt, observed
+
     def _load_session(self, session_id: str) -> dict[str, Any]:
         sf = self._session_file(session_id)
         if not sf.is_file():
@@ -172,7 +201,7 @@ class HostSessionBridge:
         return json.loads(sf.read_text(encoding="utf-8"))
 
     def validate_effect_scope(self, session_id: str, target_rel_path: str, *, actor_id: str) -> dict[str, Any]:
-        """Enforce per-effect write fence inside bound worktree and refuse symlinks/junctions on every segment."""
+        """Enforce per-effect write fence inside bound worktree and verify (st_dev, st_ino) custody."""
         session = self._load_session(session_id)
         if actor_id.strip() != session["actor_id"]:
             raise AuthorityError("EFFECT_ACTOR_MISMATCH")
@@ -181,7 +210,7 @@ class HostSessionBridge:
             raise AuthorityError("EFFECT_PATH_INVALID")
         if _is_constitutional_target(norm):
             raise AuthorityError(f"CONSTITUTIONAL_WRITE_DENIED: {norm}")
-        wt = Path(session["worktree_root"]).resolve()
+        wt, wt_id = self._verify_worktree_custody(session)
         # Walk every path component from worktree root to target to reject symlinks & Windows junctions
         cur = wt
         for part in norm.split("/"):
@@ -189,10 +218,10 @@ class HostSessionBridge:
             if cur.exists() or cur.is_symlink():
                 if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
                     raise AuthorityError("EFFECT_SYMLINK_TARGET_DENIED")
-                if not _is_within(cur.resolve(), wt):
+                if not _is_within(cur.resolve(), wt.resolve()):
                     raise AuthorityError("EFFECT_PATH_ESCAPES_WORKTREE")
         abs_target = (wt / norm).resolve()
-        if not _is_within(abs_target, wt):
+        if not _is_within(abs_target, wt.resolve()):
             raise AuthorityError("EFFECT_PATH_ESCAPES_WORKTREE")
 
         allowed = session["allowed_write_paths"]
@@ -202,7 +231,130 @@ class HostSessionBridge:
         )
         if not permitted:
             raise AuthorityError(f"EFFECT_SCOPE_DENIED: {norm}")
-        return {"permitted": True, "session_id": session_id, "normalized_path": norm, "worktree_root": str(wt)}
+        return {
+            "permitted": True,
+            "session_id": session_id,
+            "normalized_path": norm,
+            "worktree_root": str(wt),
+            "worktree_identity": list(wt_id),
+        }
+
+    def confined_write_text(
+        self,
+        session_id: str,
+        target_rel_path: str,
+        content: str,
+        *,
+        actor_id: str,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any]:
+        """Descriptor-confined POSIX write inside the bound worktree (O_NOFOLLOW + dir_fd + fstat custody).
+
+        Fails closed with DESCRIPTOR_CONFINEMENT_UNAVAILABLE on platforms lacking POSIX dir_fd/O_NOFOLLOW
+        (e.g. Windows). Reuses Forge's `fenced_file.supported()` and `(st_dev, st_ino)` custody checks
+        throughout the entire open-write-fsync sequence to resist TOCTOU symlink and directory swaps.
+        """
+        if not fenced_file.supported():
+            raise AuthorityError("DESCRIPTOR_CONFINEMENT_UNAVAILABLE")
+
+        scope = self.validate_effect_scope(session_id, target_rel_path, actor_id=actor_id)
+        session = self._load_session(session_id)
+        expected_wt_id = tuple(session["worktree_identity"])
+        wt = Path(scope["worktree_root"])
+        norm = scope["normalized_path"]
+        segments = norm.split("/")
+        if not segments or any(seg in ("", ".", "..", ".git") for seg in segments):
+            raise AuthorityError("EFFECT_PATH_INVALID")
+
+        _, secrets = two_pass_redact(content)
+        if secrets:
+            raise AuthorityError(f"CREDENTIAL_DETECTED_IN_CONFINED_WRITE: {','.join(secrets)}")
+        payload_bytes = content.encode("utf-8")
+
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        open_fds: list[int] = []
+        try:
+            try:
+                root_fd = os.open(wt, dir_flags)
+            except OSError as exc:
+                raise AuthorityError("WORKTREE_DESCRIPTOR_OPEN_FAILED") from exc
+            open_fds.append(root_fd)
+            if fenced_file.identity(os.fstat(root_fd)) != expected_wt_id:
+                raise AuthorityError("WORKTREE_CUSTODY_IDENTITY_CHANGED")
+
+            parent_fd = root_fd
+            for seg in segments[:-1]:
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise AuthorityError(f"CONFINED_DIR_SEGMENT_DENIED: {seg}") from exc
+                open_fds.append(next_fd)
+                parent_fd = next_fd
+
+            leaf = segments[-1]
+            leaf_flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if create_if_missing:
+                leaf_flags |= os.O_CREAT
+            try:
+                file_fd = os.open(leaf, leaf_flags, 0o644, dir_fd=parent_fd)
+            except OSError as exc:
+                raise AuthorityError(f"CONFINED_FILE_OPEN_DENIED: {leaf}") from exc
+            open_fds.append(file_fd)
+
+            opened_st = os.fstat(file_fd)
+            named_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(opened_st.st_mode)
+                or not stat.S_ISREG(named_st.st_mode)
+                or fenced_file.identity(opened_st) != fenced_file.identity(named_st)
+                or opened_st.st_nlink != 1
+                or named_st.st_nlink != 1
+            ):
+                raise AuthorityError("CONFINED_TARGET_IDENTITY_OR_LINK_VIOLATION")
+
+            # Re-verify worktree root identity right before mutation
+            live_root_st = os.stat(wt, follow_symlinks=False)
+            if fenced_file.identity(live_root_st) != expected_wt_id or fenced_file.identity(os.fstat(root_fd)) != expected_wt_id:
+                raise AuthorityError("WORKTREE_CUSTODY_IDENTITY_CHANGED")
+
+            os.ftruncate(file_fd, 0)
+            os.lseek(file_fd, 0, os.SEEK_SET)
+            view = memoryview(payload_bytes)
+            while view:
+                written = os.write(file_fd, view)
+                if written <= 0:
+                    raise OSError("short confined write")
+                view = view[written:]
+            os.fsync(file_fd)
+            os.fsync(parent_fd)
+
+            # Post-mutation custody & target-identity check (detects concurrent rename/swap)
+            post_root_st = os.stat(wt, follow_symlinks=False)
+            post_named_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            post_opened_st = os.fstat(file_fd)
+            if (
+                fenced_file.identity(post_root_st) != expected_wt_id
+                or fenced_file.identity(post_named_st) != fenced_file.identity(post_opened_st)
+                or post_opened_st.st_nlink != 1
+            ):
+                raise AuthorityError("CONFINED_TARGET_SWAPPED_DURING_WRITE")
+
+            return {
+                "written": True,
+                "confinement": "POSIX_DIR_FD_O_NOFOLLOW",
+                "session_id": session_id,
+                "normalized_path": norm,
+                "bytes": len(payload_bytes),
+                "sha256": hashlib.sha256(payload_bytes).hexdigest(),
+                "file_identity": list(fenced_file.identity(post_opened_st)),
+                "worktree_identity": list(expected_wt_id),
+            }
+        finally:
+            for fd in reversed(open_fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def record_checkpoint(
         self,
@@ -216,7 +368,7 @@ class HostSessionBridge:
         session = self._load_session(session_id)
         if actor_id.strip() != session["actor_id"]:
             raise AuthorityError("CHECKPOINT_ACTOR_MISMATCH")
-        wt = Path(session["worktree_root"])
+        wt, _ = self._verify_worktree_custody(session)
         observed_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD")
         observed_head = _git(wt, "rev-parse", "HEAD")
         dirty = bool(_git(wt, "status", "--porcelain"))
@@ -270,7 +422,7 @@ class HostSessionBridge:
             if secrets:
                 raise AuthorityError(f"CREDENTIAL_DETECTED_IN_ARTIFACT: {','.join(secrets)}")
 
-        wt = Path(session["worktree_root"])
+        wt, _ = self._verify_worktree_custody(session)
         observed_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD")
         observed_head = _git(wt, "rev-parse", "HEAD")
         receipt = {
@@ -302,7 +454,7 @@ class HostSessionBridge:
                 raise AuthorityError("CHECKPOINT_CHAIN_TAMPERED")
             prior_hash = expected_hash
 
-        wt = Path(session["worktree_root"])
+        wt, _ = self._verify_worktree_custody(session)
         observed_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD")
         observed_head = _git(wt, "rev-parse", "HEAD")
         dirty = bool(_git(wt, "status", "--porcelain"))

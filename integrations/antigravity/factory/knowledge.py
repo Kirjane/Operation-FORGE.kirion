@@ -3,39 +3,115 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import hmac
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
+from .ed25519_verify import canonical_json as _canonical_json
+from .ed25519_verify import sign_payload_ed25519, verify_payload_ed25519
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
 
 HEX64_RE_CHARS = frozenset("0123456789abcdef")
+HEX128_RE_CHARS = frozenset("0123456789abcdef")
 
 
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+def sign_ed25519_proposal_grant_fixture(
+    payload: dict[str, Any],
+    *,
+    issuer_key_id: str,
+    issuer_seed32: bytes,
+    reviewer_key_id: str,
+    reviewer_seed32: bytes,
+) -> dict[str, Any]:
+    """External-issuer / test-fixture helper to dual-sign a proposal grant with Ed25519.
+
+    Verifiers MUST NOT receive seeds; only the resulting public-verifiable envelope
+    is passed to Ed25519AuthorityGrantVerifier.
+    """
+    return {
+        "schema_version": 2,
+        "payload": dict(payload),
+        "issuer_key_id": issuer_key_id,
+        "issuer_signature_hex": sign_payload_ed25519(payload, issuer_seed32),
+        "reviewer_key_id": reviewer_key_id,
+        "reviewer_signature_hex": sign_payload_ed25519(payload, reviewer_seed32),
+    }
 
 
-class SignedAuthorityGrantVerifier:
-    """Server-side HMAC-SHA256 verifier for independent review dispositions & skill approvals.
+class Ed25519AuthorityGrantVerifier:
+    """Public-key-only Ed25519 verifier for independent review dispositions & skill approvals.
 
-    Mirrors Forge's signed host-policy pattern (second-brain/tools/harness/lib/fci/host-policy.js):
-    never trusts caller-asserted reviewer identities, grant strings, or approval booleans.
+    Holds ONLY public keys (zero private seeds or shared HMAC secrets). Requires
+    independent Ed25519 signatures from BOTH an authorized AuthorityIssuer AND an
+    authorized Independent Reviewer (non-author), plus monotonic policy_epoch,
+    expiry, revocation, and consumed-nonce replay checks.
     """
 
-    def __init__(self, key: bytes, *, revoked_grants: set[str] | None = None, revoked_actors: set[str] | None = None) -> None:
-        if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
-            raise AuthorityError("AUTHORITY_SIGNING_KEY_MIN_32_BYTES")
-        self._key = bytes(key)
+    def __init__(
+        self,
+        *,
+        issuer_public_keys: dict[str, str],
+        reviewer_public_keys: dict[str, dict[str, str]],
+        policy_epoch: int = 1,
+        revoked_grants: set[str] | None = None,
+        revoked_actors: set[str] | None = None,
+        revoked_key_ids: set[str] | None = None,
+        nonce_ledger_path: Path | None = None,
+        keyring_origin: str = "EXTERNAL_OPERATIONAL_KEYRING",
+    ) -> None:
+        if not issuer_public_keys:
+            raise AuthorityError("ISSUER_PUBLIC_KEYS_REQUIRED")
+        if not reviewer_public_keys:
+            raise AuthorityError("REVIEWER_PUBLIC_KEYS_REQUIRED")
+        if not isinstance(policy_epoch, int) or policy_epoch < 1:
+            raise AuthorityError("INVALID_POLICY_EPOCH")
+        for kid, pub in issuer_public_keys.items():
+            if not isinstance(pub, str) or len(pub) != 64 or not set(pub.lower()) <= HEX64_RE_CHARS:
+                raise AuthorityError(f"INVALID_ISSUER_PUBLIC_KEY: {kid}")
+        for kid, rec in reviewer_public_keys.items():
+            pub = (rec or {}).get("public_key_hex", "")
+            actor = (rec or {}).get("actor_id", "")
+            if not isinstance(actor, str) or not actor.strip():
+                raise AuthorityError(f"INVALID_REVIEWER_ACTOR: {kid}")
+            if not isinstance(pub, str) or len(pub) != 64 or not set(pub.lower()) <= HEX64_RE_CHARS:
+                raise AuthorityError(f"INVALID_REVIEWER_PUBLIC_KEY: {kid}")
+
+        self._issuer_keys = {k: v.lower() for k, v in issuer_public_keys.items()}
+        self._reviewer_keys = {
+            k: {"actor_id": v["actor_id"].strip(), "public_key_hex": v["public_key_hex"].lower()}
+            for k, v in reviewer_public_keys.items()
+        }
+        self._policy_epoch = policy_epoch
         self._revoked_grants = set(revoked_grants or set())
         self._revoked_actors = {a.lower() for a in (revoked_actors or set())}
+        self._revoked_key_ids = set(revoked_key_ids or set())
+        self._nonce_ledger_path = Path(nonce_ledger_path).resolve() if nonce_ledger_path else None
+        self._consumed_nonces: set[str] = self._load_nonces()
+        self._keyring_origin = keyring_origin
 
-    def sign_grant(self, payload: dict[str, Any]) -> dict[str, Any]:
-        mac_hex = hmac.new(self._key, _canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
-        return {"payload": payload, "mac": mac_hex}
+    def _load_nonces(self) -> set[str]:
+        if self._nonce_ledger_path is None or not self._nonce_ledger_path.is_file():
+            return set()
+        data = json.loads(self._nonce_ledger_path.read_text(encoding="utf-8"))
+        return set(data.get("consumed_nonces") or [])
+
+    def _consume_nonce(self, nonce: str) -> None:
+        if nonce in self._consumed_nonces:
+            raise AuthorityError("GRANT_NONCE_REPLAYED")
+        if self._nonce_ledger_path is not None:
+            self._nonce_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            disk_nonces = self._load_nonces()
+            if nonce in disk_nonces:
+                self._consumed_nonces.update(disk_nonces)
+                raise AuthorityError("GRANT_NONCE_REPLAYED")
+            disk_nonces.add(nonce)
+            tmp = self._nonce_ledger_path.with_name(f".{self._nonce_ledger_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"consumed_nonces": sorted(disk_nonces)}, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._nonce_ledger_path)
+        self._consumed_nonces.add(nonce)
 
     def verify_grant(
         self,
@@ -44,26 +120,59 @@ class SignedAuthorityGrantVerifier:
         expected_proposal_id: str,
         expected_proposal_sha256: str,
         immutable_author_id: str,
-        authenticated_actor_id: str,
+        consume_nonce: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), dict):
             raise AuthorityError("SIGNED_GRANT_ENVELOPE_REQUIRED")
-        mac_hex = envelope.get("mac")
-        if not isinstance(mac_hex, str) or len(mac_hex) != 64 or not set(mac_hex) <= HEX64_RE_CHARS:
-            raise AuthorityError("SIGNED_GRANT_MAC_INVALID")
+
+        issuer_key_id = str(envelope.get("issuer_key_id") or "").strip()
+        reviewer_key_id = str(envelope.get("reviewer_key_id") or "").strip()
+        issuer_sig = str(envelope.get("issuer_signature_hex") or "").strip().lower()
+        reviewer_sig = str(envelope.get("reviewer_signature_hex") or "").strip().lower()
+
+        if issuer_key_id in self._revoked_key_ids:
+            raise AuthorityError("ISSUER_KEY_REVOKED")
+        if reviewer_key_id in self._revoked_key_ids:
+            raise AuthorityError("REVIEWER_KEY_REVOKED")
+        if issuer_key_id not in self._issuer_keys:
+            raise AuthorityError("UNAUTHORIZED_ISSUER_KEY")
+        if reviewer_key_id not in self._reviewer_keys:
+            raise AuthorityError("UNAUTHORIZED_REVIEWER_KEY")
+
+        issuer_pub = self._issuer_keys[issuer_key_id]
+        reviewer_entry = self._reviewer_keys[reviewer_key_id]
+        reviewer_pub = reviewer_entry["public_key_hex"]
+        if issuer_key_id == reviewer_key_id or issuer_pub == reviewer_pub:
+            raise AuthorityError("ISSUER_REVIEWER_SEPARATION_VIOLATED")
+
+        if len(issuer_sig) != 128 or not set(issuer_sig) <= HEX128_RE_CHARS:
+            raise AuthorityError("SIGNED_GRANT_ISSUER_SIGNATURE_INVALID")
+        if len(reviewer_sig) != 128 or not set(reviewer_sig) <= HEX128_RE_CHARS:
+            raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
+
         payload = envelope["payload"]
-        expected_mac = hmac.new(self._key, _canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(mac_hex, expected_mac):
-            raise AuthorityError("SIGNED_GRANT_FORGED_OR_TAMPERED")
+        if not verify_payload_ed25519(payload, issuer_sig, issuer_pub):
+            raise AuthorityError("SIGNED_GRANT_ISSUER_SIGNATURE_INVALID")
+        if not verify_payload_ed25519(payload, reviewer_sig, reviewer_pub):
+            raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
+
+        grant_epoch = payload.get("policy_epoch")
+        if not isinstance(grant_epoch, int) or grant_epoch < self._policy_epoch:
+            raise AuthorityError("STALE_POLICY_EPOCH")
 
         now_s = int(time.time())
         issued_at = payload.get("issued_at")
         expires_at = payload.get("expires_at")
         if not isinstance(issued_at, int) or not isinstance(expires_at, int) or issued_at > now_s or expires_at <= now_s:
             raise AuthorityError("SIGNED_GRANT_EXPIRED_OR_UNVALIDATED_TIME")
+
         grant_ref = str(payload.get("grant_ref") or "").strip()
         if not grant_ref or payload.get("revoked") is True or grant_ref in self._revoked_grants:
             raise AuthorityError("SIGNED_GRANT_REVOKED_OR_MISSING_REF")
+
+        nonce = str(payload.get("nonce") or "").strip()
+        if len(nonce) < 16:
+            raise AuthorityError("GRANT_NONCE_REQUIRED")
 
         if payload.get("proposal_id") != expected_proposal_id:
             raise AuthorityError("GRANT_PROPOSAL_ID_MISMATCH")
@@ -75,16 +184,24 @@ class SignedAuthorityGrantVerifier:
             raise AuthorityError("GRANT_AUTHOR_MISMATCH")
 
         reviewer_id = str(payload.get("reviewer_id") or "").strip()
-        auth_actor = str(authenticated_actor_id or "").strip()
-        if not reviewer_id or not auth_actor:
-            raise AuthorityError("AUTHENTICATED_REVIEWER_REQUIRED")
-        if reviewer_id.lower() in self._revoked_actors or auth_actor.lower() in self._revoked_actors:
+        authenticated_reviewer = reviewer_entry["actor_id"]
+        if not reviewer_id or reviewer_id.lower() != authenticated_reviewer.lower():
+            raise AuthorityError("REVIEWER_KEY_IDENTITY_MISMATCH")
+        if authenticated_reviewer.lower() in self._revoked_actors:
             raise AuthorityError("ACTOR_REVOKED")
-        if reviewer_id.lower() == immutable_author_id.strip().lower() or auth_actor.lower() == immutable_author_id.strip().lower():
+        if authenticated_reviewer.lower() == immutable_author_id.strip().lower():
             raise AuthorityError("SELF_APPROVAL_DENIED")
-        if auth_actor.lower() != reviewer_id.lower():
-            raise AuthorityError("REVIEWER_IMPERSONATION_DENIED")
-        return dict(payload)
+
+        if consume_nonce:
+            self._consume_nonce(nonce)
+
+        return {
+            **payload,
+            "reviewer_id": authenticated_reviewer,
+            "issuer_key_id": issuer_key_id,
+            "reviewer_key_id": reviewer_key_id,
+            "keyring_origin": self._keyring_origin,
+        }
 
 CONSTITUTIONAL_TARGETS = (
     "AGENTS.md",
@@ -338,14 +455,13 @@ class KnowledgeManager:
         self,
         proposal_id: str,
         *,
-        authenticated_actor_id: str,
         decision: str,
         rationale: str,
         signed_grant_envelope: dict[str, Any],
-        authority_verifier: SignedAuthorityGrantVerifier,
+        authority_verifier: Ed25519AuthorityGrantVerifier,
     ) -> dict[str, Any]:
-        """Record an authenticated non-author disposition (never trusts caller strings or booleans)."""
-        if not isinstance(authority_verifier, SignedAuthorityGrantVerifier):
+        """Record an Ed25519-authenticated non-author disposition (never trusts caller identities)."""
+        if not isinstance(authority_verifier, Ed25519AuthorityGrantVerifier):
             raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("VERIFIED_FOR_PROMOTION", "REJECTED", "DEFERRED"):
             raise AuthorityError(f"Invalid proposal disposition: {decision!r}")
@@ -363,7 +479,6 @@ class KnowledgeManager:
             expected_proposal_id=proposal_id,
             expected_proposal_sha256=proposal_sha256,
             immutable_author_id=immutable_author,
-            authenticated_actor_id=authenticated_actor_id,
         )
         if verified.get("decision") != decision:
             raise AuthorityError("GRANT_DECISION_MISMATCH")
@@ -373,8 +488,13 @@ class KnowledgeManager:
             "proposal_sha256": proposal_sha256,
             "decision": decision,
             "reviewer_id": verified["reviewer_id"],
+            "reviewer_key_id": verified["reviewer_key_id"],
+            "issuer_key_id": verified["issuer_key_id"],
+            "keyring_origin": verified["keyring_origin"],
             "author_id": immutable_author,
             "grant_ref": verified["grant_ref"],
+            "nonce": verified["nonce"],
+            "policy_epoch": verified["policy_epoch"],
             "rationale": rationale.strip(),
             "canonical_memory_mutated": False,
             "doctrine_mutated": False,

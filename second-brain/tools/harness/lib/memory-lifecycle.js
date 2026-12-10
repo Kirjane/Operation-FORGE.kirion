@@ -1,19 +1,25 @@
 'use strict';
 
-// Governed institutional memory lifecycle:
-// - Authentic authority enforcement via server-held HMAC-signed authority host (FEI-NX-01)
-// - Canonical trust derived exclusively from authenticated Git memory & seals (FEI-NX-02)
-// - Recoverable transactional promotion with exclusive locking & WAL recovery (FEI-NX-04)
-// - Bound repository-to-worktree & segment-by-segment symlink/junction isolation (FEI-NX-05)
+// Governed Institutional Memory Lifecycle (V2 Trust & Persistence Model):
+// - FEI-NX-01: Asymmetric Ed25519 AuthorityIssuer + Independent Reviewer verification (public keys only)
+// - FEI-NX-02: Mandatory public-key verification of complete index membership, append-only lineage & certificates
+// - FEI-NX-04: Single atomic Git tree + commit + `git update-ref --stdin` CAS boundary + authorized recovery
+// - FEI-NX-05: Platform-accurate path & (st_dev, st_ino) custody verification; canonical reads directly from Git objects
 
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const { canonicalJson, sha256 } = require('./io');
-const { runGit } = require('./git');
 const { scanThreats, detectSecrets, detectInvisibleUnicode } = require('./threat-scanner');
-const { assertNoSymlinkPath } = require('./memory-authority');
+const {
+  assertNoSymlinkPath,
+  pathsEqualPlatform,
+  statPathCustody,
+} = require('./memory-authority');
 
+const GENESIS_LINEAGE_SHA256 = '0'.repeat(64);
+const ZERO_OID = '0'.repeat(40);
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
 const SUBJECT_PATTERN = /^[a-z0-9][a-z0-9._:/-]{1,127}$/;
@@ -41,11 +47,6 @@ const CONSTITUTIONAL_PATHS = [
   'integrations/antigravity/factory/native_boundary.py',
 ];
 
-function isWithinRoot(candidatePath, rootPath) {
-  const rel = path.relative(rootPath, candidatePath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
 function isProtectedBranch(branchName) {
   if (typeof branchName !== 'string' || !branchName.trim() || branchName === 'HEAD') return true;
   return PROTECTED_BRANCH_PATTERNS.some(rx => rx.test(branchName.trim()));
@@ -63,6 +64,38 @@ function normalizedLfHash(rawText) {
   return sha256(String(rawText).replace(/\r\n/g, '\n'));
 }
 
+function computeLineageHead(prevLineageHead, recordId, recordSha256) {
+  return sha256(canonicalJson({
+    prev_lineage_head_sha256: prevLineageHead,
+    record_id: recordId,
+    record_sha256: recordSha256,
+  }));
+}
+
+function computeCanonicalRecordId({ repository, subjectKey, source, candidateSha, records }) {
+  return `mem-${sha256(canonicalJson({
+    repository: repository.toLowerCase(),
+    subject_key: subjectKey,
+    source,
+    candidate_sha: candidateSha,
+    records,
+  })).slice(0, 16)}`;
+}
+
+function computeCanonicalRecordBodySha256(recordBody) {
+  return sha256(canonicalJson({
+    id: recordBody.id,
+    repository: recordBody.repository,
+    subject_key: recordBody.subject_key,
+    candidate_sha: recordBody.candidate_sha,
+    candidate_payload_sha256: recordBody.candidate_payload_sha256,
+    supersedes_id: recordBody.supersedes_id,
+    supersedes_record_sha256: recordBody.supersedes_record_sha256,
+    prev_lineage_head_sha256: recordBody.prev_lineage_head_sha256,
+    records: recordBody.records,
+  }));
+}
+
 function assertCanonicalTargetSubdir(targetSubdir) {
   if (typeof targetSubdir !== 'string') throw new Error('CANONICAL_DESTINATION_INVALID');
   const norm = targetSubdir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -73,121 +106,82 @@ function assertCanonicalTargetSubdir(targetSubdir) {
   return norm;
 }
 
-function assertConfinedNoSymlink(baseRoot, relPosixPath, { mustExist = true } = {}) {
-  if (typeof relPosixPath !== 'string' || !relPosixPath || relPosixPath.includes('\\') || relPosixPath.includes('\0')) {
-    throw new Error(`CONFINED_PATH_INVALID: ${relPosixPath}`);
+function gitExec(cwd, args, { input = null, extraEnv = {} } = {}) {
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.toUpperCase().startsWith('GIT_')) cleanEnv[k] = v;
   }
-  const parts = relPosixPath.split('/').filter(Boolean);
-  if (parts.some(p => p === '.' || p === '..' || p.toLowerCase() === '.git')) {
-    throw new Error(`CONFINED_PATH_TRAVERSAL_DENIED: ${relPosixPath}`);
-  }
-  const rootReal = assertNoSymlinkPath(fs.realpathSync(baseRoot));
-  let cur = rootReal;
-  for (const part of parts) {
-    cur = path.join(cur, part);
-    if (!fs.existsSync(cur)) {
-      if (mustExist) throw new Error(`CONFINED_PATH_MISSING: ${relPosixPath}`);
-      break;
-    }
-    const st = fs.lstatSync(cur);
-    if (st.isSymbolicLink()) {
-      throw new Error(`SYMLINK_OR_JUNCTION_DENIED: ${relPosixPath}`);
-    }
-    // Detect Windows NTFS directory junctions or reparse redirects where realpath diverges
-    const curReal = fs.realpathSync(cur);
-    if (!isWithinRoot(curReal, rootReal) || curReal.toLowerCase() !== path.resolve(cur).toLowerCase()) {
-      throw new Error(`SYMLINK_OR_JUNCTION_DENIED: ${relPosixPath}`);
-    }
-  }
-  const finalPath = path.resolve(rootReal, ...parts);
-  if (!isWithinRoot(finalPath, rootReal)) {
-    throw new Error(`CONFINED_PATH_ESCAPE_DENIED: ${relPosixPath}`);
-  }
-  return finalPath;
-}
-
-function assertAllowedRepository(repository, allowedRepositories) {
-  if (typeof repository !== 'string' || !REPO_PATTERN.test(repository) || repository.split('/').some(p => p === '.' || p === '..')) {
-    throw new Error('INVALID_REPOSITORY');
-  }
-  const lower = repository.toLowerCase();
-  if (Array.isArray(allowedRepositories)) {
-    if (!allowedRepositories.some(r => typeof r === 'string' && r.toLowerCase() === lower)) {
-      throw new Error('REPOSITORY_NOT_ALLOWED');
-    }
-  }
-  return lower;
-}
-
-function assertBoundWorktree(repoRoot, { repository, authorityHost, allowedRepoRoots }) {
-  if (typeof repoRoot !== 'string' || !repoRoot.trim()) throw new Error('REPO_ROOT_REQUIRED');
-  const resolved = assertNoSymlinkPath(fs.realpathSync(path.resolve(repoRoot)));
-  const top = runGit(resolved, ['rev-parse', '--show-toplevel']);
-  if (!top.ok) throw new Error('TARGET_NOT_A_GIT_REPOSITORY');
-  const gitTop = assertNoSymlinkPath(fs.realpathSync(path.resolve(top.stdout)));
-
-  if (Array.isArray(allowedRepoRoots) && allowedRepoRoots.length > 0) {
-    const allowed = allowedRepoRoots.map(r => fs.realpathSync(path.resolve(r)));
-    if (!allowed.some(root => isWithinRoot(gitTop, root))) {
-      throw new Error('GIT_TOPLEVEL_OUTSIDE_ALLOWLIST');
-    }
-  } else if (!authorityHost) {
-    throw new Error('ALLOWED_REPO_ROOTS_NOT_CONFIGURED');
-  }
-
-  // FEI-NX-05: Authenticate exact repository identity -> authorized Git worktree binding!
-  if (authorityHost) {
-    const bound = authorityHost.resolveBoundWorktree(repository);
-    if (bound.repo_root.toLowerCase() !== gitTop.toLowerCase()) {
-      throw new Error(`REPO_WORKTREE_BINDING_MISMATCH: repository=${bound.repository} bound=${bound.repo_root} requested=${gitTop}`);
-    }
-    if (bound.expected_origin_url) {
-      const remoteRes = runGit(gitTop, ['config', '--get', 'remote.origin.url']);
-      if (!remoteRes.ok || remoteRes.stdout.trim() !== bound.expected_origin_url) {
-        throw new Error('REPO_ORIGIN_URL_BINDING_MISMATCH');
-      }
-    }
-  }
-  return gitTop;
-}
-
-function atomicWriteRaw(filePath, serialized) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
-  fs.writeFileSync(tmp, serialized, { encoding: 'utf8', flag: 'wx' });
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
-  return { bytes: Buffer.byteLength(serialized, 'utf8'), sha256: normalizedLfHash(serialized) };
-}
-
-function atomicWriteJson(filePath, data) {
-  return atomicWriteRaw(filePath, JSON.stringify(data, null, 2) + '\n');
-}
-
-function proposedMemoryBootstrapContract(repository) {
+  const env = {
+    ...cleanEnv,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_AUTHOR_NAME: 'Forge Governed Executor',
+    GIT_AUTHOR_EMAIL: 'forge-executor@local.invalid',
+    GIT_COMMITTER_NAME: 'Forge Governed Executor',
+    GIT_COMMITTER_EMAIL: 'forge-executor@local.invalid',
+    ...extraEnv,
+  };
+  const res = spawnSync('git', ['--no-replace-objects', ...args], {
+    cwd,
+    env,
+    input: input !== null ? input : undefined,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
   return {
-    status: 'MEMORY_ROOT_UNINITIALIZED',
-    auto_created: false,
-    repository,
-    required_authority: 'MAINTAINER_OR_TECHNICAL_AUTHORITY',
-    proposed_files: ['memory/README.md', 'memory/INDEX.json', 'memory/records/'],
-    message: 'Target repository has no memory/ directory; explicit initialization authorization is required before canonical promotion.',
+    ok: res.status === 0 && !res.error,
+    status: res.status,
+    stdout: (res.stdout || '').trim(),
+    rawStdout: res.stdout || '',
+    stderr: (res.stderr || '').trim(),
   };
 }
 
-// FEI-NX-04: Exclusive cross-process promotion lock + WAL transaction directory
-function acquirePromotionLock(memoryDir) {
-  const lockPath = path.join(memoryDir, '.promotion.lock');
+function assertBoundWorktree(repoRoot, { repository, authorityVerifier }) {
+  if (!authorityVerifier || typeof authorityVerifier.resolveBoundWorktree !== 'function') {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE');
+  }
+  if (typeof repoRoot !== 'string' || !repoRoot.trim()) throw new Error('REPO_ROOT_REQUIRED');
+  const requestedReal = assertNoSymlinkPath(repoRoot);
+  const topRes = gitExec(requestedReal, ['rev-parse', '--show-toplevel']);
+  if (!topRes.ok) throw new Error('TARGET_NOT_A_GIT_REPOSITORY');
+  const gitTop = assertNoSymlinkPath(topRes.stdout);
+
+  // Platform-accurate equality + (st_dev, st_ino) custody verification (FEI-NX-05)
+  const bound = authorityVerifier.resolveBoundWorktree(repository);
+  if (!pathsEqualPlatform(bound.repo_root, gitTop)) {
+    throw new Error(`REPO_WORKTREE_BINDING_MISMATCH: repository=${bound.repository} bound=${bound.repo_root} requested=${gitTop}`);
+  }
+  const liveCustody = statPathCustody(gitTop);
+  if (liveCustody.dev !== bound.custody.dev || liveCustody.ino !== bound.custody.ino) {
+    throw new Error('REPO_CUSTODY_IDENTITY_CHANGED');
+  }
+  const gitDirRes = gitExec(gitTop, ['rev-parse', '--absolute-git-dir']);
+  if (!gitDirRes.ok) throw new Error('GIT_DIR_UNRESOLVED');
+  const gitDir = assertNoSymlinkPath(gitDirRes.stdout);
+  return { gitTop, gitDir, bound };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function acquireGitDirPromotionLock(gitDir) {
+  const lockPath = path.join(gitDir, 'forge-memory-promote.lock');
   let fd;
   try {
     fd = fs.openSync(lockPath, 'wx', 0o600);
   } catch (err) {
     if (err.code === 'EEXIST') {
-      throw new Error('PROMOTION_LOCK_CONTENTION: another memory promotion is in progress');
+      throw new Error('PROMOTION_LOCK_CONTENTION: active or abandoned promotion lock present');
     }
     throw err;
   }
@@ -201,118 +195,235 @@ function acquirePromotionLock(memoryDir) {
   };
 }
 
-function txDirFor(memoryDir) {
-  return path.join(memoryDir, '.promotion-tx');
+function readCommittedGitFile(gitTop, commitSha, posixPath) {
+  const res = gitExec(gitTop, ['cat-file', '-p', `${commitSha}:${posixPath}`]);
+  if (!res.ok) return null;
+  return res.rawStdout;
 }
 
-function listPendingTransactions(memoryDir) {
-  const dir = txDirFor(memoryDir);
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter(f => f.endsWith('.tx.json')).sort().map(f => path.join(dir, f));
+function listCommittedRecordFiles(gitTop, commitSha, normSubdir) {
+  const res = gitExec(gitTop, ['ls-tree', '-r', '--name-only', commitSha, '--', `${normSubdir}/records`]);
+  if (!res.ok || !res.stdout) return [];
+  return res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean).sort();
 }
 
-function recoverInterruptedPromotion(repoRoot, { repository, authorityHost = null, allowedRepoRoots = null, targetSubdir = 'memory' }) {
+function hasCommittedDirectory(gitTop, commitSha, normSubdir) {
+  const res = gitExec(gitTop, ['ls-tree', '-d', '--name-only', commitSha, '--', normSubdir]);
+  return res.ok && res.stdout.trim() === normSubdir;
+}
+
+// FEI-NX-02: Mandatory public-key verification of the COMPLETE canonical memory index,
+// record membership, append-only lineage chain, and Ed25519 Issuer+Reviewer+Attester certificates.
+// Reads strictly from immutable Git objects (`commitSha:memory/...`) so working-tree tampering
+// or symlink swaps can NEVER poison canonical reads!
+function loadApprovedRepositoryMemory(repoRoot, {
+  repository,
+  authorityVerifier,
+  commitRef = 'HEAD',
+  includeSuperseded = false,
+  targetSubdir = 'memory',
+}) {
+  if (!authorityVerifier || typeof authorityVerifier.verifyCanonicalRecordCertificate !== 'function') {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE: canonical memory verification requires public trust bundle');
+  }
   const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
-  const repo = assertAllowedRepository(repository, null);
-  const gitTop = assertBoundWorktree(repoRoot, { repository: repo, authorityHost, allowedRepoRoots });
-  const memoryDir = assertConfinedNoSymlink(gitTop, normSubdir, { mustExist: true });
+  const repo = String(repository || '').toLowerCase();
+  if (!REPO_PATTERN.test(repo)) throw new Error('INVALID_REPOSITORY');
 
-  const lock = acquirePromotionLock(memoryDir);
-  try {
-    const pendingFiles = listPendingTransactions(memoryDir);
-    if (pendingFiles.length === 0) {
-      return { recovered: false, pending_found: 0, actions: [] };
+  const { gitTop, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+  const headRes = gitExec(gitTop, ['rev-parse', '--verify', `${commitRef}^{commit}`]);
+  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) {
+    throw new Error(`GIT_COMMIT_UNRESOLVED: ${commitRef}`);
+  }
+  const observedCommit = headRes.stdout;
+
+  const indexRelPath = `${normSubdir}/INDEX.json`;
+  const indexRaw = readCommittedGitFile(gitTop, observedCommit, indexRelPath);
+  const committedFiles = listCommittedRecordFiles(gitTop, observedCommit, normSubdir).filter(p => p.endsWith('.json'));
+
+  if (indexRaw === null) {
+    if (committedFiles.length > 0) {
+      throw new Error('INDEX_MISSING_WITH_UNINDEXED_RECORDS');
     }
-    const indexPath = path.join(memoryDir, 'INDEX.json');
-    const actions = [];
+    return {
+      status: 'EMPTY',
+      repository: repo,
+      observed_head: observedCommit,
+      lineage_head_sha256: GENESIS_LINEAGE_SHA256,
+      record_count: 0,
+      total_lineage_count: 0,
+      superseded_count: 0,
+      stale_count: 0,
+      integrity_verified: true,
+      signatures_verified: true,
+      trust_mode: bound.trust_mode,
+      operational_authority_established: bound.operational_authority_established,
+      records: [],
+    };
+  }
 
-    for (const txFile of pendingFiles) {
-      const tx = JSON.parse(fs.readFileSync(txFile, 'utf8'));
-      const currentIndexHash = fs.existsSync(indexPath)
-        ? normalizedLfHash(fs.readFileSync(indexPath, 'utf8'))
-        : null;
+  const index = JSON.parse(indexRaw);
+  if (index.schema_version !== 2 || String(index.repository || '').toLowerCase() !== repo || !Array.isArray(index.records)) {
+    throw new Error('MEMORY_INDEX_SCHEMA_OR_REPO_MISMATCH');
+  }
 
-      if (currentIndexHash === tx.target_index_sha256) {
-        // Linearization point (INDEX.json) already committed -> ROLL FORWARD cleanup
-        for (const staged of tx.staged_files || []) {
-          try { fs.unlinkSync(staged); } catch {}
-        }
-        try { fs.unlinkSync(txFile); } catch {}
-        actions.push({ tx_id: tx.tx_id, resolution: 'ROLLED_FORWARD', record_id: tx.record_id });
-      } else {
-        // Crashed BEFORE INDEX.json atomic swap -> ROLL BACK cleanly!
-        if (tx.prior_record_path && tx.prior_record_backup_raw !== null && tx.prior_record_backup_raw !== undefined) {
-          const priorAbs = assertConfinedNoSymlink(gitTop, tx.prior_record_path, { mustExist: false });
-          atomicWriteRaw(priorAbs, tx.prior_record_backup_raw);
-        }
-        if (tx.new_record_path) {
-          const newAbs = assertConfinedNoSymlink(gitTop, tx.new_record_path, { mustExist: false });
-          if (fs.existsSync(newAbs)) {
-            try { fs.unlinkSync(newAbs); } catch {}
-          }
-        }
-        if (tx.prior_index_backup_raw !== null && tx.prior_index_backup_raw !== undefined) {
-          atomicWriteRaw(indexPath, tx.prior_index_backup_raw);
-        }
-        for (const staged of tx.staged_files || []) {
-          try { fs.unlinkSync(staged); } catch {}
-        }
-        try { fs.unlinkSync(txFile); } catch {}
-        actions.push({ tx_id: tx.tx_id, resolution: 'ROLLED_BACK', record_id: tx.record_id });
+  // Complete membership check: committed files in memory/records/*.json MUST match INDEX.json 1-to-1!
+  const indexedPaths = index.records.map(e => e.path).sort();
+  if (indexedPaths.length !== committedFiles.length || indexedPaths.some((p, i) => p !== committedFiles[i])) {
+    throw new Error('INDEX_MEMBERSHIP_OMISSION_OR_EXTRA_FILE');
+  }
+
+  // Walk unbroken append-only cryptographic lineage from GENESIS ("0"*64)
+  let runningLineageHead = GENESIS_LINEAGE_SHA256;
+  const verifiedById = new Map();
+  const supersededByMap = new Map();
+  const orderedVerified = [];
+
+  for (let i = 0; i < index.records.length; i++) {
+    const entry = index.records[i];
+    if (typeof entry.path !== 'string' || !CANONICAL_RECORD_PATH_RE.test(entry.path)) {
+      throw new Error(`CANONICAL_INDEX_PATH_INVALID: ${entry.path}`);
+    }
+    if (entry.seq !== i + 1) {
+      throw new Error(`INDEX_LINEAGE_SEQUENCE_GAP: expected=${i + 1} got=${entry.seq}`);
+    }
+    const raw = readCommittedGitFile(gitTop, observedCommit, entry.path);
+    if (raw === null) {
+      throw new Error(`MEMORY_RECORD_MISSING_IN_COMMIT: ${entry.path}`);
+    }
+    const actualSha = normalizedLfHash(raw);
+    if (actualSha !== entry.sha256) {
+      throw new Error(`MEMORY_RECORD_TAMPERED: ${entry.path}`);
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed.schema_version !== 2 || parsed.id !== entry.id) {
+      throw new Error(`MEMORY_RECORD_ID_OR_SCHEMA_MISMATCH: ${entry.path}`);
+    }
+    if (String(parsed.repository || '').toLowerCase() !== repo) {
+      throw new Error(`CROSS_REPO_MEMORY_LEAK: ${entry.path}`);
+    }
+    if (parsed.prev_lineage_head_sha256 !== runningLineageHead || entry.prev_lineage_head_sha256 !== runningLineageHead) {
+      throw new Error(`INDEX_LINEAGE_GAP_OR_OMISSION_DETECTED: at ${entry.id}`);
+    }
+
+    // Verify historical record & supersession hash BEFORE accepting supersession!
+    if (parsed.supersedes_id !== null) {
+      const prior = verifiedById.get(parsed.supersedes_id);
+      if (!prior) {
+        throw new Error(`SUPERSESSION_TARGET_MISSING_IN_PRIOR_LINEAGE: ${parsed.supersedes_id}`);
       }
+      if (parsed.supersedes_record_sha256 !== prior.record_sha256) {
+        throw new Error(`SUPERSESSION_LINEAGE_TAMPERED: hash mismatch for ${parsed.supersedes_id}`);
+      }
+      if (supersededByMap.has(parsed.supersedes_id)) {
+        throw new Error(`DOUBLE_SUPERSESSION_CONFLICT: ${parsed.supersedes_id}`);
+      }
+      supersededByMap.set(parsed.supersedes_id, parsed.id);
     }
-    // Remove empty .promotion-tx dir so working tree stays clean
-    const dir = txDirFor(memoryDir);
-    if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) {
-      try { fs.rmdirSync(dir); } catch {}
+
+    // Mandatory Ed25519 public-key verification of AuthorityIssuer + Reviewer + Attester signatures!
+    const certInfo = authorityVerifier.verifyCanonicalRecordCertificate(parsed);
+
+    const nextLineageHead = computeLineageHead(runningLineageHead, parsed.id, actualSha);
+    if (entry.lineage_head_sha256 !== nextLineageHead) {
+      throw new Error(`INDEX_LINEAGE_HEAD_TAMPERED: at ${entry.id}`);
     }
-    return { recovered: true, pending_found: pendingFiles.length, actions };
-  } finally {
-    lock.release();
+    runningLineageHead = nextLineageHead;
+
+    const wrapped = {
+      ...parsed,
+      record_sha256: actualSha,
+      lineage_head_sha256: nextLineageHead,
+      verified_certificate: certInfo,
+      _canonical_provenance: 'VERIFIED_GIT_MEMORY',
+    };
+    verifiedById.set(parsed.id, wrapped);
+    orderedVerified.push(wrapped);
   }
+
+  if (index.lineage_head_sha256 !== runningLineageHead) {
+    throw new Error('INDEX_FINAL_LINEAGE_HEAD_MISMATCH');
+  }
+
+  // Derive ACTIVE / SUPERSEDED status purely from the verified append-only lineage
+  const activeOrAll = [];
+  let supersededCount = 0;
+  let staleCount = 0;
+  for (const rec of orderedVerified) {
+    const supBy = supersededByMap.get(rec.id) || null;
+    const derivedStatus = supBy ? 'SUPERSEDED' : 'ACTIVE';
+    if (derivedStatus === 'SUPERSEDED') {
+      supersededCount += 1;
+      if (!includeSuperseded) continue;
+    }
+    const isStale = rec.candidate_sha !== observedCommit;
+    if (isStale) staleCount += 1;
+    activeOrAll.push({
+      ...rec,
+      status: derivedStatus,
+      superseded_by: supBy,
+      reconciliation: {
+        observed_head: observedCommit,
+        stale_relative_to_head: isStale,
+        git_outranks_memory: true,
+      },
+    });
+  }
+
+  return {
+    status: 'VERIFIED',
+    repository: repo,
+    observed_head: observedCommit,
+    lineage_head_sha256: runningLineageHead,
+    record_count: activeOrAll.length,
+    total_lineage_count: orderedVerified.length,
+    superseded_count: supersededCount,
+    stale_count: staleCount,
+    integrity_verified: true,
+    signatures_verified: true,
+    trust_mode: bound.trust_mode,
+    operational_authority_established: bound.operational_authority_established,
+    records: activeOrAll,
+  };
 }
 
-function loadRawIndex(memoryDir, repository) {
-  const indexPath = path.join(memoryDir, 'INDEX.json');
-  if (!fs.existsSync(indexPath)) {
-    return { schema_version: 1, repository, records: [] };
-  }
-  const st = fs.lstatSync(indexPath);
-  if (!st.isFile() || st.isSymbolicLink()) {
-    throw new Error('SYMLINK_OR_JUNCTION_DENIED: INDEX.json');
-  }
-  const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-  if (parsed.schema_version !== 1 || String(parsed.repository || '').toLowerCase() !== repository) {
-    throw new Error('MEMORY_INDEX_REPOSITORY_OR_SCHEMA_MISMATCH');
-  }
-  if (!Array.isArray(parsed.records)) throw new Error('MEMORY_INDEX_MALFORMED');
-  return parsed;
+function proposedMemoryBootstrapContract(repository) {
+  return {
+    status: 'MEMORY_ROOT_UNINITIALIZED',
+    auto_created: false,
+    repository,
+    required_authority: 'MAINTAINER_OR_TECHNICAL_AUTHORITY',
+    proposed_files: ['memory/README.md', 'memory/INDEX.json', 'memory/records/'],
+    message: 'Target repository has no committed memory/ directory; explicit initialization authorization is required before canonical promotion.',
+  };
 }
 
+// FEI-NX-04: Single Governed Git Tree + Atomic `update-ref --stdin` CAS Promotion
 function promoteMemoryCandidate(candidate, options) {
   const {
     repoRoot,
     allowedRepositories,
-    allowedRepoRoots,
     expectedBaseSha,
-    grantRef,
-    authorityHost,
-    activeActorId = null,
+    grantEnvelope,
+    attestationEnvelope,
+    authorityVerifier,
     targetSubdir = 'memory',
-    _faultInjectionPoint = null, // strictly for local fault-injection testing; never exposed via MCP
   } = options || {};
 
-  // FEI-NX-01: Authentic server-held authority host is MANDATORY — no caller-supplied grant objects or booleans!
-  if (!authorityHost || typeof authorityHost.verifyPromotionGrant !== 'function' || typeof authorityHost.verifySourceAttestation !== 'function') {
-    throw new Error('TRUSTED_AUTHORITY_HOST_UNAVAILABLE');
+  if (!authorityVerifier || typeof authorityVerifier.verifySignedGrant !== 'function') {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE');
   }
   if (!candidate || typeof candidate !== 'object' || !candidate.id || !candidate.source) {
     throw new Error('INVALID_CANDIDATE');
   }
   const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
-  const repo = assertAllowedRepository(candidate.source.repository, allowedRepositories);
+  const repo = String(candidate.source.repository || '').toLowerCase();
+  if (!REPO_PATTERN.test(repo)) throw new Error('INVALID_REPOSITORY');
+  if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
+    throw new Error('REPOSITORY_NOT_ALLOWED');
+  }
 
-  // Recompute candidate payload hash to guarantee unmodified reviewed payload
+  // Recompute stored candidate payload hash
   const { payload_sha256, ...candidateBody } = candidate;
   const recomputedHash = crypto.createHash('sha256').update(JSON.stringify(candidateBody)).digest('hex');
   if (recomputedHash !== payload_sha256) {
@@ -321,303 +432,363 @@ function promoteMemoryCandidate(candidate, options) {
   if (candidate.quarantined === true || (Array.isArray(candidate.threat_findings) && candidate.threat_findings.length > 0)) {
     throw new Error('PROMOTION_THREAT_BLOCKED');
   }
-
-  // FEI-NX-05: Bind authenticated repository identity to exact authorized Git worktree
-  const gitTop = assertBoundWorktree(repoRoot, { repository: repo, authorityHost, allowedRepoRoots });
-
-  // Verify candidate_sha exists in the bound Git repository
-  if (typeof candidate.candidate_sha !== 'string' || !SHA_PATTERN.test(candidate.candidate_sha) || /^0+$/.test(candidate.candidate_sha)) {
-    throw new Error('INVALID_CANDIDATE_SHA');
-  }
-  const shaCheck = runGit(gitTop, ['cat-file', '-t', candidate.candidate_sha]);
-  if (!shaCheck.ok || shaCheck.stdout.trim() !== 'commit') {
-    throw new Error(`SOURCE_SHA_NOT_FOUND_IN_REPO: ${candidate.candidate_sha}`);
-  }
-
-  // FEI-NX-01: Independently verify source attestation & signed promotion grant bound to exact payload_sha256
-  const verifiedAttestation = authorityHost.verifySourceAttestation(candidate);
-  const verifiedGrant = authorityHost.verifyPromotionGrant({
-    grantRef,
-    candidate,
-    expectedBaseSha,
-    activeActorId,
-  });
-
-  // Git branch protection & exact observed base SHA check
-  const branchRes = runGit(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  if (!branchRes.ok) throw new Error('GIT_BRANCH_UNRESOLVED');
-  const branch = branchRes.stdout.trim();
-  if (isProtectedBranch(branch)) {
-    throw new Error(`PROTECTED_BRANCH_WRITE_DENIED: ${branch}`);
-  }
-  const headRes = runGit(gitTop, ['rev-parse', 'HEAD']);
-  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout.trim())) {
-    throw new Error('GIT_HEAD_UNRESOLVED');
-  }
-  const observedHead = headRes.stdout.trim();
-  if (expectedBaseSha !== observedHead) {
-    throw new Error(`STALE_BASE_SHA: expected=${expectedBaseSha} observed=${observedHead}`);
-  }
-
-  // Re-verify content safety before writing canonical Git memory
   for (const item of candidate.records || []) {
     if (detectInvisibleUnicode(item.text).length > 0) throw new Error('PROMOTION_THREAT_BLOCKED');
     if (scanThreats(item.text, 'strict').length > 0) throw new Error('PROMOTION_THREAT_BLOCKED');
     if (detectSecrets(item.text).length > 0) throw new Error('PROMOTION_CREDENTIAL_BLOCKED');
   }
 
-  // Check canonical memory/ root exists without symlinks/junctions
-  const memoryDir = assertConfinedNoSymlink(gitTop, normSubdir, { mustExist: false });
-  if (!fs.existsSync(memoryDir) || !fs.statSync(memoryDir).isDirectory()) {
+  const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+
+  // Verify branch protection, clean worktree, exact base SHA, and candidate commit presence
+  const branchRes = gitExec(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!branchRes.ok) throw new Error('GIT_BRANCH_UNRESOLVED');
+  const branch = branchRes.stdout;
+  if (isProtectedBranch(branch)) {
+    throw new Error(`PROTECTED_BRANCH_WRITE_DENIED: ${branch}`);
+  }
+  const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
+  const observedHead = headRes.stdout;
+  if (expectedBaseSha !== observedHead) {
+    throw new Error(`STALE_BASE_SHA: expected=${expectedBaseSha} observed=${observedHead}`);
+  }
+  const dirtyRes = gitExec(gitTop, ['status', '--porcelain']);
+  if (!dirtyRes.ok || dirtyRes.stdout !== '') {
+    throw new Error('DIRTY_WORKTREE_PROMOTION_DENIED');
+  }
+  const candObjRes = gitExec(gitTop, ['cat-file', '-t', candidate.candidate_sha]);
+  if (!candObjRes.ok || candObjRes.stdout !== 'commit') {
+    throw new Error(`SOURCE_SHA_NOT_FOUND_IN_REPO: ${candidate.candidate_sha}`);
+  }
+
+  // Require committed memory/ directory (never silently invent parallel policy)
+  if (!hasCommittedDirectory(gitTop, observedHead, normSubdir)) {
     return {
       promoted: false,
       canonical_memory_mutated: false,
       ...proposedMemoryBootstrapContract(repo),
     };
   }
-  assertConfinedNoSymlink(gitTop, normSubdir, { mustExist: true });
 
-  // FEI-NX-04: Exclusive lock + transactional promotion with WAL journal
-  const lock = acquirePromotionLock(memoryDir);
+  const lock = acquireGitDirPromotionLock(gitDir);
+  const tmpIndexFile = path.join(gitDir, `forge-memory-tmp-index-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
   try {
-    if (listPendingTransactions(memoryDir).length > 0) {
-      throw new Error('UNRECOVERED_PROMOTION_TRANSACTION: run recoverInterruptedPromotion first');
+    // Verify entire existing canonical memory lineage BEFORE promotion or supersession!
+    const preState = loadApprovedRepositoryMemory(gitTop, {
+      repository: repo,
+      authorityVerifier,
+      commitRef: observedHead,
+      includeSuperseded: true,
+      targetSubdir: normSubdir,
+    });
+    const prevLineageHead = preState.lineage_head_sha256;
+
+    // Verify Ed25519 Source Attestation & Ed25519 Issuer+Reviewer Grant
+    const verifiedAtt = authorityVerifier.verifySignedSourceAttestation(attestationEnvelope, candidate);
+    const verifiedGrant = authorityVerifier.verifySignedGrant(grantEnvelope, {
+      effect: 'PROMOTE_MEMORY',
+      repository: repo,
+      candidate,
+      expectedBaseSha: observedHead,
+      targetSubdir: normSubdir,
+      prevLineageHeadSha256: prevLineageHead,
+    });
+    const g = verifiedGrant.payload;
+
+    // Git-level replay guard check BEFORE building tree
+    const receiptRef = `refs/forge/memory-receipts/${g.nonce}`;
+    const existingReceipt = gitExec(gitTop, ['show-ref', '--verify', '--quiet', receiptRef]);
+    if (existingReceipt.ok) {
+      throw new Error(`GRANT_REPLAY_DETECTED: git receipt ref already exists for nonce ${g.nonce}`);
     }
-
-    const recordsRelDir = `${normSubdir}/records`;
-    const recordsDir = assertConfinedNoSymlink(gitTop, recordsRelDir, { mustExist: false });
-    if (!fs.existsSync(recordsDir)) fs.mkdirSync(recordsDir, { recursive: true });
-    assertConfinedNoSymlink(gitTop, recordsRelDir, { mustExist: true });
-
-    const indexPath = path.join(memoryDir, 'INDEX.json');
-    const priorIndexRaw = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, 'utf8') : null;
-    const index = loadRawIndex(memoryDir, repo);
 
     const subjectKey = candidate.subject_key || `${repo.split('/')[1]}:${candidate.source.issue}`;
     if (!SUBJECT_PATTERN.test(subjectKey)) throw new Error('INVALID_SUBJECT_KEY');
-
     const promotedRecords = (candidate.records || []).map(r => ({
       kind: r.kind,
       text: r.text,
       certainty: 'APPROVED_CANONICAL',
     }));
-    const recordBasis = {
+    const recordId = computeCanonicalRecordId({
       repository: repo,
-      subject_key: subjectKey,
+      subjectKey,
       source: candidate.source,
-      candidate_sha: candidate.candidate_sha,
+      candidateSha: candidate.candidate_sha,
       records: promotedRecords,
-    };
-    const recordId = `mem-${sha256(canonicalJson(recordBasis)).slice(0, 16)}`;
+    });
     const relPath = path.posix.join(normSubdir, 'records', `${recordId}.json`);
     if (!CANONICAL_RECORD_PATH_RE.test(relPath)) throw new Error('CANONICAL_RECORD_PATH_INVALID');
-    const absPath = assertConfinedNoSymlink(gitTop, relPath, { mustExist: false });
 
-    // Idempotent replay check
-    const existingEntry = index.records.find(r => r.id === recordId);
-    if (existingEntry && fs.existsSync(absPath)) {
-      const existingRaw = fs.readFileSync(absPath, 'utf8');
-      if (normalizedLfHash(existingRaw) === existingEntry.sha256) {
-        return {
-          promoted: true,
-          created: false,
-          idempotent_replay: true,
-          canonical_memory_mutated: false,
-          record: JSON.parse(existingRaw),
-          path: relPath,
-          branch,
-          base_sha: observedHead,
-        };
-      }
-    }
-
-    // Contradiction & supersession check against active canonical records on same subject_key
-    const activeSameSubject = [];
-    for (const entry of index.records) {
-      if (entry.status !== 'ACTIVE' || entry.subject_key !== subjectKey) continue;
-      const f = assertConfinedNoSymlink(gitTop, entry.path, { mustExist: true });
-      activeSameSubject.push({ entry, file: f, raw: fs.readFileSync(f, 'utf8'), data: JSON.parse(fs.readFileSync(f, 'utf8')) });
-    }
-
-    let supersededRecordId = null;
-    let priorTarget = null;
+    // Check active records on same subject (contradiction & append-only supersession!)
+    const activeSameSubject = preState.records.filter(r => r.status === 'ACTIVE' && r.subject_key === subjectKey);
+    let supersedesId = null;
+    let supersedesRecordSha256 = null;
     if (activeSameSubject.length > 0) {
-      const requestedSupersedes = candidate.supersedes_id || null;
-      if (!requestedSupersedes) {
-        throw new Error(`CONTRADICTORY_ACTIVE_RECORD: active record ${activeSameSubject[0].entry.id} already exists for subject ${subjectKey}; provide supersedes_id`);
+      if (!candidate.supersedes_id) {
+        throw new Error(`CONTRADICTORY_ACTIVE_RECORD: active record ${activeSameSubject[0].id} exists for ${subjectKey}`);
       }
-      priorTarget = activeSameSubject.find(x => x.entry.id === requestedSupersedes);
-      if (!priorTarget) {
-        throw new Error(`SUPERSESSION_TARGET_NOT_ACTIVE: ${requestedSupersedes}`);
+      const prior = activeSameSubject.find(r => r.id === candidate.supersedes_id);
+      if (!prior) {
+        throw new Error(`SUPERSESSION_TARGET_NOT_ACTIVE: ${candidate.supersedes_id}`);
       }
-      supersededRecordId = priorTarget.entry.id;
+      supersedesId = prior.id;
+      supersedesRecordSha256 = prior.record_sha256;
     }
 
-    const promotedAt = verifiedGrant.approved_at;
-    const unsignedRecord = {
-      schema_version: 1,
+    const recordBody = {
       id: recordId,
       repository: repo,
       subject_key: subjectKey,
-      status: 'ACTIVE',
-      trust_tier: 'APPROVED_CANONICAL',
       candidate_sha: candidate.candidate_sha,
       candidate_payload_sha256: payload_sha256,
+      supersedes_id: supersedesId,
+      supersedes_record_sha256: supersedesRecordSha256,
+      prev_lineage_head_sha256: prevLineageHead,
+      records: promotedRecords,
+    };
+    const recordBodySha256 = computeCanonicalRecordBodySha256(recordBody);
+
+    // Ensure the AuthorityIssuer-signed grant commits to this EXACT record_id and record_body_sha256!
+    if (g.record_id !== recordId || g.record_body_sha256 !== recordBodySha256) {
+      throw new Error('GRANT_RECORD_BINDING_MISMATCH');
+    }
+
+    const promotedAt = g.approved_at || new Date(g.issued_at).toISOString();
+    const canonicalRecord = {
+      schema_version: 2,
+      ...recordBody,
+      trust_tier: 'APPROVED_CANONICAL',
       base_sha_at_promotion: observedHead,
       branch_at_promotion: branch,
       source: candidate.source,
       source_attestation: {
-        attestation_ref: verifiedAttestation.attestation_ref,
-        verified_at: verifiedAttestation.verified_at,
-        verifier: verifiedAttestation.verifier,
-        payload_sha256: verifiedAttestation.payload_sha256,
-        git_object_type: 'commit',
+        payload: verifiedAtt.payload,
+        attester_signature: verifiedAtt.attester_signature,
       },
-      supersedes_id: supersededRecordId,
-      superseded_by: null,
-      authority_grant: {
-        grant_ref: verifiedGrant.grant_ref,
-        reviewer_id: verifiedGrant.reviewer_id,
-        author_id: verifiedGrant.author_id,
-        decision: 'APPROVED',
-        approved_at: promotedAt,
+      authority_certificate: {
+        grant_payload: g,
+        issuer_signature: verifiedGrant.issuer_signature,
+        reviewer_signature: verifiedGrant.reviewer_signature,
       },
-      records: promotedRecords,
       promoted_at: promotedAt,
     };
-    const canonicalRecord = {
-      ...unsignedRecord,
-      promotion_seal_mac: authorityHost.sealPromotedRecord(unsignedRecord),
-    };
+    // Self-verify canonical record using public keys BEFORE committing!
+    authorityVerifier.verifyCanonicalRecordCertificate(canonicalRecord);
+
     const newRecordRaw = JSON.stringify(canonicalRecord, null, 2) + '\n';
     const newRecordSha = normalizedLfHash(newRecordRaw);
     const newRecordBytes = Buffer.byteLength(newRecordRaw, 'utf8');
+    const newLineageHead = computeLineageHead(prevLineageHead, recordId, newRecordSha);
 
-    // Prepare updated prior record if superseding (with refreshed promotion seal!)
-    let updatedPriorRaw = null;
-    let updatedPriorSha = null;
-    let updatedPriorBytes = null;
-    if (priorTarget) {
-      const { promotion_seal_mac: _oldSeal, ...priorWithoutSeal } = priorTarget.data;
-      const updatedUnsignedPrior = {
-        ...priorWithoutSeal,
-        status: 'SUPERSEDED',
-        superseded_by: recordId,
-        superseded_at: promotedAt,
-      };
-      const updatedPrior = {
-        ...updatedUnsignedPrior,
-        promotion_seal_mac: authorityHost.sealPromotedRecord(updatedUnsignedPrior),
-      };
-      updatedPriorRaw = JSON.stringify(updatedPrior, null, 2) + '\n';
-      updatedPriorSha = normalizedLfHash(updatedPriorRaw);
-      updatedPriorBytes = Buffer.byteLength(updatedPriorRaw, 'utf8');
-    }
-
-    // Prepare updated INDEX.json in memory
-    const nextIndex = JSON.parse(JSON.stringify(index));
-    if (priorTarget) {
-      const idxEntry = nextIndex.records.find(r => r.id === supersededRecordId);
-      idxEntry.status = 'SUPERSEDED';
-      idxEntry.superseded_by = recordId;
-      idxEntry.sha256 = updatedPriorSha;
-      idxEntry.bytes = updatedPriorBytes;
-    }
-    nextIndex.records.push({
-      id: recordId,
-      subject_key: subjectKey,
-      status: 'ACTIVE',
-      superseded_by: null,
-      supersedes_id: supersededRecordId,
-      candidate_sha: candidate.candidate_sha,
-      path: relPath,
-      sha256: newRecordSha,
-      bytes: newRecordBytes,
-      promoted_at: promotedAt,
-    });
-    nextIndex.records.sort((a, b) => a.id.localeCompare(b.id));
-    nextIndex.updated_at = promotedAt;
+    const priorIndexRaw = readCommittedGitFile(gitTop, observedHead, `${normSubdir}/INDEX.json`);
+    const priorEntries = priorIndexRaw ? JSON.parse(priorIndexRaw).records : [];
+    const nextIndex = {
+      schema_version: 2,
+      repository: repo,
+      lineage_head_sha256: newLineageHead,
+      updated_at: promotedAt,
+      records: [
+        ...priorEntries,
+        {
+          seq: priorEntries.length + 1,
+          id: recordId,
+          subject_key: subjectKey,
+          path: relPath,
+          sha256: newRecordSha,
+          bytes: newRecordBytes,
+          supersedes_id: supersedesId,
+          supersedes_record_sha256: supersedesRecordSha256,
+          prev_lineage_head_sha256: prevLineageHead,
+          lineage_head_sha256: newLineageHead,
+          candidate_sha: candidate.candidate_sha,
+          promoted_at: promotedAt,
+        },
+      ],
+    };
     const nextIndexRaw = JSON.stringify(nextIndex, null, 2) + '\n';
     const nextIndexSha = normalizedLfHash(nextIndexRaw);
 
-    // PHASE 1: PREPARE transactional WAL journal
-    const txDir = txDirFor(memoryDir);
-    fs.mkdirSync(txDir, { recursive: true, mode: 0o700 });
-    const txId = `tx-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const txFile = path.join(txDir, `${txId}.tx.json`);
-    const stagedNew = path.join(txDir, `${txId}.new.json`);
-    const stagedIndex = path.join(txDir, `${txId}.index.json`);
-    const stagedFiles = [stagedNew, stagedIndex];
-    fs.writeFileSync(stagedNew, newRecordRaw, { encoding: 'utf8', flag: 'wx' });
-    fs.writeFileSync(stagedIndex, nextIndexRaw, { encoding: 'utf8', flag: 'wx' });
-    let stagedPrior = null;
-    if (updatedPriorRaw !== null) {
-      stagedPrior = path.join(txDir, `${txId}.prior.json`);
-      fs.writeFileSync(stagedPrior, updatedPriorRaw, { encoding: 'utf8', flag: 'wx' });
-      stagedFiles.push(stagedPrior);
+    // Build immutable Git blobs, tree, and commit in private temp index (ZERO working-tree mutation!)
+    const hashRec = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: newRecordRaw });
+    if (!hashRec.ok || !SHA_PATTERN.test(hashRec.stdout)) throw new Error('GIT_HASH_OBJECT_RECORD_FAILED');
+    const hashIdx = gitExec(gitTop, ['-c', 'core.fsync=all', 'hash-object', '-w', '--stdin'], { input: nextIndexRaw });
+    if (!hashIdx.ok || !SHA_PATTERN.test(hashIdx.stdout)) throw new Error('GIT_HASH_OBJECT_INDEX_FAILED');
+
+    const idxEnv = { GIT_INDEX_FILE: tmpIndexFile };
+    if (!gitExec(gitTop, ['read-tree', observedHead], { extraEnv: idxEnv }).ok) {
+      throw new Error('GIT_READ_TREE_FAILED');
+    }
+    if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashRec.stdout},${relPath}`], { extraEnv: idxEnv }).ok) {
+      throw new Error('GIT_UPDATE_INDEX_RECORD_FAILED');
+    }
+    if (!gitExec(gitTop, ['update-index', '--add', '--cacheinfo', `100644,${hashIdx.stdout},${normSubdir}/INDEX.json`], { extraEnv: idxEnv }).ok) {
+      throw new Error('GIT_UPDATE_INDEX_MANIFEST_FAILED');
+    }
+    const writeTreeRes = gitExec(gitTop, ['write-tree'], { extraEnv: idxEnv });
+    if (!writeTreeRes.ok || !SHA_PATTERN.test(writeTreeRes.stdout)) throw new Error('GIT_WRITE_TREE_FAILED');
+    const newTreeSha = writeTreeRes.stdout;
+
+    const commitRes = gitExec(gitTop, [
+      '-c', 'core.fsync=all',
+      'commit-tree', newTreeSha, '-p', observedHead,
+      '-m', `memory: promote ${recordId} (grant ${g.grant_ref}, nonce ${g.nonce})`,
+    ], {
+      extraEnv: {
+        GIT_AUTHOR_NAME: g.reviewer_id,
+        GIT_AUTHOR_EMAIL: `${g.reviewer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
+        GIT_COMMITTER_NAME: g.issuer_id,
+        GIT_COMMITTER_EMAIL: `${g.issuer_id.replace(/[^a-zA-Z0-9._-]/g, '_')}@forge.local`,
+      },
+    });
+    if (!commitRes.ok || !SHA_PATTERN.test(commitRes.stdout)) throw new Error('GIT_COMMIT_TREE_FAILED');
+    const newCommitSha = commitRes.stdout;
+
+    // External SIGKILL test readiness signal (only active if test harness explicitly sets PSB_SIGKILL_TEST_MARKER_FILE)
+    if (process.env.PSB_SIGKILL_TEST_STAGE === 'BEFORE_REF_CAS' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+      fs.writeFileSync(process.env.PSB_SIGKILL_TEST_MARKER_FILE, JSON.stringify({ pid: process.pid, stage: 'BEFORE_REF_CAS', new_commit: newCommitSha }) + '\n');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
     }
 
-    const txRecord = {
-      tx_id: txId,
-      state: 'PREPARED',
-      record_id: recordId,
-      new_record_path: relPath,
-      prior_record_path: priorTarget ? priorTarget.entry.path : null,
-      prior_record_backup_raw: priorTarget ? priorTarget.raw : null,
-      prior_index_backup_raw: priorIndexRaw,
-      target_index_sha256: nextIndexSha,
-      staged_files: stagedFiles,
-      created_at: new Date().toISOString(),
-    };
-    atomicWriteJson(txFile, txRecord);
-
-    if (_faultInjectionPoint === 'AFTER_PREPARE') {
-      throw new Error('INJECTED_CRASH_AFTER_PREPARE');
+    // SINGLE ATOMIC COMMIT LINEARIZATION POINT: Git `update-ref --stdin` CAS transaction!
+    const refTxScript = [
+      'start',
+      `update refs/heads/${branch} ${newCommitSha} ${observedHead}`,
+      `update ${receiptRef} ${newCommitSha} ${ZERO_OID}`,
+      'prepare',
+      'commit',
+      '',
+    ].join('\n');
+    const casRes = gitExec(gitTop, ['-c', 'core.fsync=all', 'update-ref', '--stdin'], { input: refTxScript });
+    if (!casRes.ok) {
+      throw new Error(`CONCURRENT_REF_CAS_CONFLICT: ${casRes.stderr || 'atomic ref update rejected'}`);
     }
 
-    // PHASE 2: APPLY record files before atomic INDEX.json linearization point
-    if (priorTarget && updatedPriorRaw !== null) {
-      atomicWriteRaw(priorTarget.file, updatedPriorRaw);
-      if (_faultInjectionPoint === 'AFTER_PRIOR_UPDATE') {
-        throw new Error('INJECTED_CRASH_AFTER_PRIOR_UPDATE');
-      }
-    }
-    atomicWriteRaw(absPath, newRecordRaw);
-    if (_faultInjectionPoint === 'AFTER_NEW_RECORD_WRITE') {
-      throw new Error('INJECTED_CRASH_AFTER_NEW_RECORD_WRITE');
+    // Record consumed nonce in local replay ledger as defense-in-depth alongside Git receipt ref
+    authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref);
+
+    if (process.env.PSB_SIGKILL_TEST_STAGE === 'AFTER_REF_CAS_BEFORE_SYNC' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+      fs.writeFileSync(process.env.PSB_SIGKILL_TEST_MARKER_FILE, JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SYNC', new_commit: newCommitSha }) + '\n');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
     }
 
-    // COMMIT LINEARIZATION POINT: atomic rename of INDEX.json
-    atomicWriteRaw(indexPath, nextIndexRaw);
-    if (_faultInjectionPoint === 'AFTER_INDEX_COMMIT') {
-      throw new Error('INJECTED_CRASH_AFTER_INDEX_COMMIT');
-    }
-
-    // PHASE 3: CLEANUP committed WAL journal
-    for (const sf of stagedFiles) {
-      try { fs.unlinkSync(sf); } catch {}
-    }
-    try { fs.unlinkSync(txFile); } catch {}
-    if (fs.existsSync(txDir) && fs.readdirSync(txDir).length === 0) {
-      try { fs.rmdirSync(txDir); } catch {}
+    // Re-verify custody and synchronize clean working tree to exact committed HEAD
+    assertBoundWorktree(gitTop, { repository: repo, authorityVerifier });
+    const syncRes = gitExec(gitTop, ['read-tree', '-u', '--reset', newCommitSha]);
+    if (!syncRes.ok) {
+      throw new Error(`WORKTREE_SYNC_FAILED_AFTER_COMMIT: ${newCommitSha}`);
     }
 
     return {
       promoted: true,
       created: true,
-      idempotent_replay: false,
       canonical_memory_mutated: true,
-      superseded_record_id: supersededRecordId,
+      commit_sha: newCommitSha,
+      tree_sha: newTreeSha,
+      branch,
+      base_sha: observedHead,
+      superseded_record_id: supersedesId,
+      lineage_head_sha256: newLineageHead,
       record: canonicalRecord,
       path: relPath,
       record_sha256: newRecordSha,
       index_sha256: nextIndexSha,
-      branch,
-      base_sha: observedHead,
+      trust_mode: bound.trust_mode,
+      operational_authority_established: bound.operational_authority_established,
+      durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
     };
   } finally {
+    try { fs.unlinkSync(tmpIndexFile); } catch {}
     lock.release();
   }
+}
+
+// FEI-NX-04: Authorized Recovery (NEVER broader than promotion; NEVER unauthorized rollback!)
+function recoverMemoryPromotion(repoRoot, {
+  repository,
+  authorityVerifier,
+  recoveryGrantEnvelope,
+  expectedPreSha,
+  expectedPostSha,
+  targetSubdir = 'memory',
+}) {
+  if (!authorityVerifier || typeof authorityVerifier.verifySignedGrant !== 'function') {
+    throw new Error('TRUST_BUNDLE_UNAVAILABLE');
+  }
+  const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
+  const repo = String(repository || '').toLowerCase();
+  const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+
+  // Independently verify Ed25519-signed recovery grant bound to exact pre/post SHAs & scope!
+  const verifiedGrant = authorityVerifier.verifySignedGrant(recoveryGrantEnvelope, {
+    effect: 'RECOVER_PROMOTION',
+    repository: repo,
+    expectedPreSha,
+    expectedPostSha,
+    targetSubdir: normSubdir,
+  });
+  const g = verifiedGrant.payload;
+
+  const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
+  const observedHead = headRes.stdout;
+  if (observedHead !== expectedPreSha && observedHead !== expectedPostSha) {
+    throw new Error(`RECOVERY_UNEXPECTED_HEAD: observed=${observedHead}`);
+  }
+
+  // Handle abandoned lock safely: refuse to steal a lock held by a live process!
+  const lockPath = path.join(gitDir, 'forge-memory-promote.lock');
+  let abandonedLockCleared = false;
+  if (fs.existsSync(lockPath)) {
+    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (isPidAlive(info.pid) && info.pid !== process.pid) {
+      throw new Error(`ACTIVE_PROMOTION_LOCK_LIVE_PID: ${info.pid}`);
+    }
+    fs.unlinkSync(lockPath);
+    abandonedLockCleared = true;
+  }
+
+  // Clean orphaned temp index files inside .git/
+  let orphanedTempIndexesCleared = 0;
+  for (const name of fs.readdirSync(gitDir)) {
+    if (name.startsWith('forge-memory-tmp-index-')) {
+      try {
+        fs.unlinkSync(path.join(gitDir, name));
+        orphanedTempIndexesCleared += 1;
+      } catch {}
+    }
+  }
+
+  // Verify committed canonical memory at observed HEAD (never mutating/rolling back an authorized commit!)
+  const verifiedState = loadApprovedRepositoryMemory(gitTop, {
+    repository: repo,
+    authorityVerifier,
+    commitRef: observedHead,
+    includeSuperseded: true,
+    targetSubdir: normSubdir,
+  });
+
+  let worktreeSynced = false;
+  if (g.allowed_action === 'CLEANUP_LOCK_AND_SYNC_HEAD') {
+    const syncRes = gitExec(gitTop, ['read-tree', '-u', '--reset', observedHead]);
+    if (!syncRes.ok) throw new Error('RECOVERY_WORKTREE_SYNC_FAILED');
+    worktreeSynced = true;
+  }
+
+  authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref);
+
+  return {
+    recovered: true,
+    resolution: observedHead === expectedPostSha ? 'COMMITTED_HEAD_SYNCED' : 'UNCOMMITTED_PRE_STATE_PRESERVED',
+    observed_head: observedHead,
+    abandoned_lock_cleared: abandonedLockCleared,
+    orphaned_temp_indexes_cleared: orphanedTempIndexesCleared,
+    worktree_synced: worktreeSynced,
+    lineage_head_sha256: verifiedState.lineage_head_sha256,
+    trust_mode: bound.trust_mode,
+    operational_authority_established: bound.operational_authority_established,
+    durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
+  };
 }
 
 function rejectMemoryCandidate(candidate, { stateDirectory, reviewerId, rationale }) {
@@ -627,7 +798,7 @@ function rejectMemoryCandidate(candidate, { stateDirectory, reviewerId, rational
   const dir = path.resolve(stateDirectory, 'rejected-candidates');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const record = {
-    version: 1,
+    version: 2,
     candidate_id: candidate.id,
     repository: candidate.source?.repository || null,
     candidate_sha: candidate.candidate_sha || null,
@@ -639,127 +810,13 @@ function rejectMemoryCandidate(candidate, { stateDirectory, reviewerId, rational
     original_payload_sha256: candidate.payload_sha256 || null,
   };
   const filePath = path.join(dir, `${candidate.id}.rejected.json`);
-  atomicWriteJson(filePath, record);
+  const tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
   return { rejected: true, path: filePath, record };
 }
 
-function loadApprovedRepositoryMemory(repoRoot, {
-  repository,
-  authorityHost = null,
-  allowedRepoRoots = null,
-  includeSuperseded = false,
-  targetSubdir = 'memory',
-  requirePromotionSeal = Boolean(authorityHost),
-}) {
-  const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
-  const repo = assertAllowedRepository(repository, null);
-  const gitTop = assertBoundWorktree(repoRoot, { repository: repo, authorityHost, allowedRepoRoots });
-  const memoryDir = assertConfinedNoSymlink(gitTop, normSubdir, { mustExist: false });
-  if (!fs.existsSync(memoryDir)) {
-    return {
-      status: 'EMPTY',
-      repository: repo,
-      observed_head: null,
-      records: [],
-      record_count: 0,
-      superseded_count: 0,
-      stale_count: 0,
-      integrity_verified: true,
-    };
-  }
-  assertConfinedNoSymlink(gitTop, normSubdir, { mustExist: true });
-
-  // FEI-NX-04: Never treat a partially committed transaction as authoritative memory
-  if (listPendingTransactions(memoryDir).length > 0) {
-    throw new Error('UNRECOVERED_PROMOTION_TRANSACTION: partial promotion detected; recovery required');
-  }
-
-  const indexPath = path.join(memoryDir, 'INDEX.json');
-  if (!fs.existsSync(indexPath)) {
-    return {
-      status: 'EMPTY',
-      repository: repo,
-      observed_head: null,
-      records: [],
-      record_count: 0,
-      superseded_count: 0,
-      stale_count: 0,
-      integrity_verified: true,
-    };
-  }
-
-  const headRes = runGit(gitTop, ['rev-parse', 'HEAD']);
-  const observedHead = headRes.ok ? headRes.stdout.trim() : null;
-  const index = loadRawIndex(memoryDir, repo);
-  const records = [];
-  let supersededCount = 0;
-  let staleCount = 0;
-
-  for (const entry of index.records) {
-    if (typeof entry.path !== 'string' || !CANONICAL_RECORD_PATH_RE.test(entry.path)) {
-      throw new Error(`CANONICAL_INDEX_PATH_INVALID: ${entry.path}`);
-    }
-    const absPath = assertConfinedNoSymlink(gitTop, entry.path, { mustExist: true });
-    const raw = fs.readFileSync(absPath, 'utf8');
-    if (normalizedLfHash(raw) !== entry.sha256) {
-      throw new Error(`MEMORY_RECORD_TAMPERED: ${entry.path}`);
-    }
-    const parsed = JSON.parse(raw);
-    if (String(parsed.repository || '').toLowerCase() !== repo) {
-      throw new Error(`CROSS_REPO_MEMORY_LEAK: ${entry.path}`);
-    }
-    // FEI-NX-02: Verify authenticated promotion evidence on every canonical record
-    const grant = parsed.authority_grant;
-    const att = parsed.source_attestation;
-    if (
-      !grant ||
-      grant.decision !== 'APPROVED' ||
-      !grant.grant_ref ||
-      !grant.reviewer_id ||
-      !grant.author_id ||
-      grant.reviewer_id.toLowerCase() === grant.author_id.toLowerCase() ||
-      !att ||
-      !att.attestation_ref
-    ) {
-      throw new Error(`UNAUTHENTICATED_CANONICAL_RECORD: ${entry.path}`);
-    }
-    if (requirePromotionSeal) {
-      if (!authorityHost || !authorityHost.verifyPromotedRecordSeal(parsed)) {
-        throw new Error(`CANONICAL_PROMOTION_SEAL_INVALID: ${entry.path}`);
-      }
-    }
-    if (parsed.status === 'SUPERSEDED') {
-      supersededCount += 1;
-      if (!includeSuperseded) continue;
-    }
-    if (parsed.status === 'REVOKED') continue;
-    const isStale = Boolean(observedHead && parsed.candidate_sha !== observedHead);
-    if (isStale) staleCount += 1;
-    records.push({
-      ...parsed,
-      _canonical_provenance: 'VERIFIED_GIT_MEMORY',
-      reconciliation: {
-        observed_head: observedHead,
-        stale_relative_to_head: isStale,
-        git_outranks_memory: true,
-      },
-    });
-  }
-
-  return {
-    status: 'VERIFIED',
-    repository: repo,
-    observed_head: observedHead,
-    record_count: records.length,
-    superseded_count: supersededCount,
-    stale_count: staleCount,
-    integrity_verified: true,
-    promotion_seals_verified: Boolean(requirePromotionSeal),
-    records,
-  };
-}
-
-function backfillSelectedIssues(items, { captureFn, stateDirectory, allowedRepositories, authenticatedActorId = null, maxItems = 25 }) {
+function backfillSelectedIssues(items, { captureFn, stateDirectory, allowedRepositories, maxItems = 25 }) {
   if (!Array.isArray(items) || items.length === 0) throw new Error('BACKFILL_ITEMS_REQUIRED');
   if (items.length > maxItems) throw new Error(`BACKFILL_BOUND_EXCEEDED: max ${maxItems} items per controlled run`);
   const results = [];
@@ -768,7 +825,7 @@ function backfillSelectedIssues(items, { captureFn, stateDirectory, allowedRepos
   let failed = 0;
   for (const item of items) {
     try {
-      const res = captureFn(item, { stateDirectory, allowedRepositories, authenticatedActorId });
+      const res = captureFn(item, { stateDirectory, allowedRepositories });
       if (res.created) created += 1;
       else reused += 1;
       results.push({ ok: true, created: res.created, id: res.candidate.id, quarantined: res.candidate.quarantined });
@@ -790,13 +847,17 @@ function backfillSelectedIssues(items, { captureFn, stateDirectory, allowedRepos
 }
 
 module.exports = {
+  GENESIS_LINEAGE_SHA256,
   isProtectedBranch,
   isConstitutionalTarget,
   assertCanonicalTargetSubdir,
-  assertConfinedNoSymlink,
   assertBoundWorktree,
+  computeLineageHead,
+  computeCanonicalRecordId,
+  computeCanonicalRecordBodySha256,
+  gitExec,
   promoteMemoryCandidate,
-  recoverInterruptedPromotion,
+  recoverMemoryPromotion,
   rejectMemoryCandidate,
   loadApprovedRepositoryMemory,
   backfillSelectedIssues,

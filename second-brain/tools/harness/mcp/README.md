@@ -161,16 +161,15 @@ Register over local stdio in any compatible MCP host (Antigravity, Codex, Claude
         "PSB_HARNESS_SESSION_KEY": "<high-entropy-secret>",
         "PSB_MEMORY_ALLOWED_REPOSITORIES": "Kirjane/Operation-FORGE.kirion",
         "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>",
-        "PSB_MEMORY_AUTHORITY_FILE": "<path-to-hmac-signed-authority-envelope.json>",
-        "PSB_MEMORY_AUTHORITY_KEY_FILE": "<path-to-server-held-32byte-key>",
-        "PSB_AUTHENTICATED_ACTOR_ID": "<server-bound-actor-id>"
+        "PSB_TRUST_BUNDLE_FILE": "<path-to-root-signed-public-trust-bundle.json>",
+        "PSB_TRUST_ROOT_PUBKEY_HEX": "<64-hex-ed25519-root-public-key>"
       }
     }
   }
 }
 ```
 
-Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. Promotion into canonical Git memory and fresh-session authoritative reconstruction fail closed unless the server-held HMAC-signed authority envelope (`PSB_MEMORY_AUTHORITY_FILE` + `PSB_MEMORY_AUTHORITY_KEY_FILE`) verifies actor identity, repository-to-worktree binding, source attestation, non-revoked grant bound to exact payload SHA-256, and non-protected branch state.
+Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. The MCP verifier holds **public keys only** (zero private signing keys or launcher-provided actor identity env vars). Promotion (`second_brain_memory_promote`), recovery (`second_brain_memory_recover`), canonical recall (`second_brain_memory_recall` with `rebuild_from_git`), and authoritative fresh-session reconstruction (`second_brain_memory_reconstruct`) fail closed unless the Root-signed public trust bundle (`PSB_TRUST_BUNDLE_FILE` + `PSB_TRUST_ROOT_PUBKEY_HEX`) verifies Ed25519 issuer/reviewer/attester signatures, `(st_dev, st_ino)` repository custody, monotonic `policy_epoch`, consumed-nonce replay protection, append-only canonical Git-blob lineage, and non-protected branch state. Operational activation remains on HOLD until Technical Authority provisions external out-of-band Ed25519 keys.
 
 ## ChatGPT integration boundary
 

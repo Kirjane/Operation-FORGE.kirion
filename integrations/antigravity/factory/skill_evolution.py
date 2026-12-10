@@ -21,7 +21,7 @@ from typing import Any
 
 from .authority import AuthorityError, is_valid_git_sha
 from .episodic_index import scan_invisible_and_threats, two_pass_redact
-from .knowledge import SignedAuthorityGrantVerifier, _canonical_json
+from .knowledge import Ed25519AuthorityGrantVerifier, _canonical_json
 from .skill_registry import SkillRegistry
 
 PROTECTED_POLICY_SNIPPETS = (
@@ -203,15 +203,14 @@ class SkillEvolutionEngine:
         self,
         proposal: dict[str, Any],
         *,
-        authenticated_actor_id: str,
         decision: str,
         rationale: str,
         current_manifest_pin: dict[str, Any],
         signed_grant_envelope: dict[str, Any],
-        authority_verifier: SignedAuthorityGrantVerifier,
+        authority_verifier: Ed25519AuthorityGrantVerifier,
     ) -> dict[str, Any]:
-        """Validate authenticated review disposition, exact proposal hash, pin match, and rollback."""
-        if not isinstance(authority_verifier, SignedAuthorityGrantVerifier):
+        """Validate Ed25519-authenticated review disposition, exact proposal hash, pin match, and rollback."""
+        if not isinstance(authority_verifier, Ed25519AuthorityGrantVerifier):
             raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("APPROVED_FOR_PR", "REJECTED", "ROLLBACK_VERIFIED"):
             raise AuthorityError(f"INVALID_SKILL_DISPOSITION: {decision!r}")
@@ -223,7 +222,6 @@ class SkillEvolutionEngine:
             expected_proposal_id=proposal["proposal_id"],
             expected_proposal_sha256=proposal_sha256,
             immutable_author_id=str(proposal.get("author_id") or ""),
-            authenticated_actor_id=authenticated_actor_id,
         )
         if verified.get("decision") != decision:
             raise AuthorityError("GRANT_DECISION_MISMATCH")
@@ -237,7 +235,10 @@ class SkillEvolutionEngine:
                 "skill_id": proposal["skill_id"],
                 "status": "REJECTED_PRESERVED",
                 "reviewer_id": reviewer_id,
+                "reviewer_key_id": verified["reviewer_key_id"],
+                "issuer_key_id": verified["issuer_key_id"],
                 "grant_ref": verified["grant_ref"],
+                "nonce": verified["nonce"],
                 "rationale": rationale.strip(),
                 "canonical_arsenal_mutated": False,
                 "recorded_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -259,7 +260,10 @@ class SkillEvolutionEngine:
                 "skill_id": proposal["skill_id"],
                 "status": "VERIFIED_READY_FOR_GOVERNED_PR",
                 "reviewer_id": reviewer_id,
+                "reviewer_key_id": verified["reviewer_key_id"],
+                "issuer_key_id": verified["issuer_key_id"],
                 "grant_ref": verified["grant_ref"],
+                "nonce": verified["nonce"],
                 "rollback_pin_verified": True,
                 "candidate_pin": proposal["candidate_pin"],
                 "canonical_arsenal_mutated": False,
@@ -277,6 +281,9 @@ class SkillEvolutionEngine:
             "skill_id": proposal["skill_id"],
             "status": "ROLLBACK_VERIFIED",
             "reviewer_id": reviewer_id,
+            "reviewer_key_id": verified["reviewer_key_id"],
+            "issuer_key_id": verified["issuer_key_id"],
             "grant_ref": verified["grant_ref"],
+            "nonce": verified["nonce"],
             "restored_pin": rollback,
         }

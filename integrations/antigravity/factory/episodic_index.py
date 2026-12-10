@@ -1,25 +1,33 @@
-"""Rebuildable SQLite FTS5 episodic memory index for OperationForge.
+"""Rebuildable SQLite FTS5 episodic memory index (V2 Public-Key Trust Model).
 
 FEI-NX-02 & FEI-NX-05 hardened:
-- Public `ingest_record` NEVER allows caller-supplied `APPROVED_CANONICAL` elevation.
-- `APPROVED_CANONICAL` is assigned exclusively by `rebuild_from_git_memory`, which verifies
-  segment-by-segment symlink/junction refusal, canonical path pattern, unrecovered WAL refusal,
-  authenticated promotion metadata, LF-normalized SHA-256 hashes, and optional HMAC promotion seal.
+- Public `ingest_record` strictly refuses caller-supplied `APPROVED_CANONICAL`.
+- `rebuild_from_git_memory` has ZERO optional verification bypasses:
+  - Always requires an Ed25519-signed public trust bundle + pinned root public key.
+  - Verifies exact (st_dev, st_ino) repository custody (no path case-folding on POSIX).
+  - Reads canonical memory directly from immutable Git commit objects (`git cat-file`),
+    verifies complete record membership against `git ls-tree`, unbroken genesis lineage,
+    historical supersession hashes, and Ed25519 Issuer+Reviewer+Attester signatures using
+    ONLY public keys (zero signing secrets!).
 """
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
 import hashlib
-import hmac
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import time
 import unicodedata
 from pathlib import Path
 from typing import Any
 
+from .ed25519_verify import canonical_json, verify_payload_ed25519
+
+GENESIS_LINEAGE_SHA256 = "0" * 64
 TRUST_TIERS = {
     "APPROVED_CANONICAL": 3.0,
     "VERIFIED_EPISODE": 1.5,
@@ -31,7 +39,6 @@ DEMOTED_SOURCE_KINDS = frozenset({"cron", "automated_noise", "bulk_log"})
 VALID_STATUSES = frozenset({"ACTIVE", "SUPERSEDED", "REVOKED", "ARCHIVED"})
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 CANONICAL_RECORD_PATH_RE = re.compile(r"^memory/(?:institutional/)?records/mem-[a-f0-9]{16}\.json$")
 RELATIVE_BOUND_RE = re.compile(r"^(\d+)\s*(h|d|w)$", re.IGNORECASE)
 RELATIVE_UNIT_SECONDS = {"h": 3600, "d": 86400, "w": 604800}
@@ -60,40 +67,40 @@ _THREAT_PATTERNS = (
 )
 
 
-def canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-
-
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def verify_hmac_seal(record: dict[str, Any], key: bytes) -> bool:
-    if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
-        return False
-    seal = record.get("promotion_seal_mac")
-    if not isinstance(seal, str) or not HEX64_RE.fullmatch(seal):
-        return False
-    body = {k: v for k, v in record.items() if k != "promotion_seal_mac"}
-    expected = hmac.new(bytes(key), canonical_json(body).encode("utf-8"), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(seal, expected)
+def _git_run(repo_root: Path, *args: str) -> tuple[bool, str]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_REPLACE_OBJECTS="1",
+    )
+    proc = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo_root), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    return proc.returncode == 0, proc.stdout
 
 
-def assert_confined_no_symlink(base_root: Path, rel_posix: str) -> Path:
-    if not isinstance(rel_posix, str) or not rel_posix or "\\" in rel_posix or "\0" in rel_posix:
-        raise ValueError(f"CONFINED_PATH_INVALID: {rel_posix!r}")
-    parts = [p for p in rel_posix.split("/") if p]
-    if any(p in {".", ".."} or p.lower() == ".git" for p in parts):
-        raise ValueError(f"CONFINED_PATH_TRAVERSAL_DENIED: {rel_posix!r}")
-    root_real = base_root.resolve(strict=True)
-    cur = root_real
+def _assert_no_symlink_components(target: Path) -> Path:
+    resolved = target.resolve(strict=True)
+    cur = Path(target.anchor) if target.is_absolute() else Path.cwd()
+    parts = target.parts[1:] if target.is_absolute() else target.parts
     for part in parts:
         cur = cur / part
         if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
-            raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {rel_posix}")
-        resolved = cur.resolve(strict=True)
-        resolved.relative_to(root_real)
-    return cur
+            raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {target}")
+    if os.name != "nt" and str(resolved) != str(target.absolute()):
+        raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {target}")
+    return resolved
 
 
 def scan_invisible_and_threats(text: str) -> list[str]:
@@ -110,7 +117,6 @@ def scan_invisible_and_threats(text: str) -> list[str]:
 
 
 def two_pass_redact(text: str) -> tuple[str, list[str]]:
-    """Two-pass learned-token secret redaction before episodic indexing or output."""
     learned: set[str] = set()
     detected: list[str] = []
     out = text
@@ -169,8 +175,77 @@ def _bound_excerpt(text: str, max_chars: int) -> str:
     return f"{text[:half]}\n... [truncated] ...\n{text[-half:]}"
 
 
+def _verify_public_trust_bundle(trust_bundle_path: Path, root_public_key_hex: str) -> dict[str, Any]:
+    safe_path = _assert_no_symlink_components(trust_bundle_path)
+    envelope = json.loads(safe_path.read_text(encoding="utf-8"))
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict) or payload.get("version") != 2:
+        raise ValueError("TRUST_BUNDLE_VERSION_INVALID")
+    if not verify_payload_ed25519(payload, envelope.get("root_signature", ""), root_public_key_hex):
+        raise ValueError("TRUST_BUNDLE_SIGNATURE_INVALID")
+    now_ms = int(time.time() * 1000)
+    if not isinstance(payload.get("issued_at"), int) or not isinstance(payload.get("expires_at"), int):
+        raise ValueError("TRUST_BUNDLE_EXPIRED_OR_INVALID_TIME")
+    if payload["issued_at"] > now_ms or payload["expires_at"] <= now_ms:
+        raise ValueError("TRUST_BUNDLE_EXPIRED_OR_INVALID_TIME")
+    return payload
+
+
+def _resolve_bundle_key(bundle: dict[str, Any], key_id: str, required_role: str) -> dict[str, Any]:
+    if key_id in set(bundle.get("revoked_keys") or []):
+        raise ValueError(f"KEY_REVOKED: {key_id}")
+    entry = next((k for k in bundle.get("keys") or [] if k.get("key_id") == key_id), None)
+    if entry is None or entry.get("revoked") is True:
+        raise ValueError(f"KEY_UNAUTHORIZED_OR_REVOKED: {key_id}")
+    revoked_actors = {str(a).lower() for a in (bundle.get("revoked_actors") or [])}
+    if str(entry.get("actor_id", "")).lower() in revoked_actors:
+        raise ValueError(f"ACTOR_REVOKED: {entry.get('actor_id')}")
+    if required_role not in (entry.get("roles") or []):
+        raise ValueError(f"KEY_ROLE_UNAUTHORIZED: {key_id}")
+    return entry
+
+
+def _verify_record_ed25519(bundle: dict[str, Any], rec: dict[str, Any]) -> None:
+    cert = rec.get("authority_certificate") or {}
+    att = rec.get("source_attestation") or {}
+    g = cert.get("grant_payload") or {}
+    att_p = att.get("payload") or {}
+    if not g or not att_p:
+        raise ValueError(f"CANONICAL_SIGNATURE_MISSING: {rec.get('id')}")
+
+    issuer_key = _resolve_bundle_key(bundle, g.get("issuer_key_id", ""), "AuthorityIssuer")
+    reviewer_key = _resolve_bundle_key(bundle, g.get("reviewer_key_id", ""), "Reviewer")
+    att_key = _resolve_bundle_key(bundle, att_p.get("attester_key_id", ""), "SourceAttester")
+
+    if issuer_key["actor_id"] != g.get("issuer_id") or reviewer_key["actor_id"] != g.get("reviewer_id"):
+        raise ValueError("CANONICAL_KEY_ACTOR_MISMATCH")
+    author_l = str(g.get("author_id", "")).lower()
+    if str(g.get("reviewer_id", "")).lower() == author_l or str(g.get("issuer_id", "")).lower() == author_l:
+        raise ValueError("CANONICAL_SELF_APPROVAL_DETECTED")
+    if not verify_payload_ed25519(g, cert.get("issuer_signature", ""), issuer_key["public_key_hex"]):
+        raise ValueError(f"CANONICAL_ISSUER_SIGNATURE_INVALID: {rec.get('id')}")
+    if not verify_payload_ed25519(g, cert.get("reviewer_signature", ""), reviewer_key["public_key_hex"]):
+        raise ValueError(f"CANONICAL_REVIEWER_SIGNATURE_INVALID: {rec.get('id')}")
+    if not verify_payload_ed25519(att_p, att.get("attester_signature", ""), att_key["public_key_hex"]):
+        raise ValueError(f"CANONICAL_ATTESTATION_SIGNATURE_INVALID: {rec.get('id')}")
+
+    expected_body_sha = sha256_text(canonical_json({
+        "id": rec["id"],
+        "repository": rec["repository"],
+        "subject_key": rec["subject_key"],
+        "candidate_sha": rec["candidate_sha"],
+        "candidate_payload_sha256": rec["candidate_payload_sha256"],
+        "supersedes_id": rec["supersedes_id"],
+        "supersedes_record_sha256": rec["supersedes_record_sha256"],
+        "prev_lineage_head_sha256": rec["prev_lineage_head_sha256"],
+        "records": rec["records"],
+    }))
+    if g.get("record_id") != rec["id"] or g.get("record_body_sha256") != expected_body_sha:
+        raise ValueError(f"CANONICAL_RECORD_PAYLOAD_MISMATCH: {rec.get('id')}")
+
+
 class EpisodicIndex:
-    """Disposable, repo-isolated SQLite FTS5 index rebuildable from approved Git memory."""
+    """Disposable, repo-isolated SQLite FTS5 index rebuildable strictly from verified Git memory."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path).resolve()
@@ -372,77 +447,123 @@ class EpisodicIndex:
         repo_root: Path,
         repository: str,
         *,
-        expected_bound_root: Path | None = None,
-        promotion_seal_key: bytes | None = None,
+        trust_bundle_path: Path,
+        root_public_key_hex: str,
+        commit_ref: str = "HEAD",
     ) -> dict[str, Any]:
-        """Deterministically rebuild FTS5 index strictly from verified Git memory records."""
-        root = Path(repo_root).resolve(strict=True)
-        if expected_bound_root is not None and Path(expected_bound_root).resolve(strict=True) != root:
-            raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
+        """Mandatory Ed25519 public-key verified rebuild directly from committed Git objects."""
+        if not trust_bundle_path or not root_public_key_hex:
+            raise ValueError("TRUST_BUNDLE_UNAVAILABLE")
+        bundle = _verify_public_trust_bundle(Path(trust_bundle_path), root_public_key_hex)
 
-        memory_dir = assert_confined_no_symlink(root, "memory")
-        tx_dir = memory_dir / ".promotion-tx"
-        if tx_dir.exists() and any(tx_dir.glob("*.tx.json")):
-            raise ValueError("UNRECOVERED_PROMOTION_TRANSACTION")
+        root = _assert_no_symlink_components(Path(repo_root))
+        repo_l = repository.lower()
+        bindings = [b for b in (bundle.get("repo_bindings") or []) if b.get("revoked") is not True and str(b.get("repository", "")).lower() == repo_l]
+        if len(bindings) != 1:
+            raise ValueError(f"REPO_WORKTREE_BINDING_MISSING_OR_AMBIGUOUS: {repo_l}")
+        binding = bindings[0]
+        bound_root = _assert_no_symlink_components(Path(binding["repo_root"]))
+        if os.name == "nt":
+            if str(bound_root).lower() != str(root).lower():
+                raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
+        else:
+            if str(bound_root) != str(root):
+                raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
+        st = root.stat()
+        if binding.get("expected_dev") is not None and str(binding["expected_dev"]) != str(st.st_dev):
+            raise ValueError("REPO_CUSTODY_DEVICE_MISMATCH")
+        if binding.get("expected_ino") is not None and str(binding["expected_ino"]) != str(st.st_ino):
+            raise ValueError("REPO_CUSTODY_INODE_MISMATCH")
 
-        index_file = assert_confined_no_symlink(root, "memory/INDEX.json")
-        manifest = json.loads(index_file.read_text(encoding="utf-8"))
-        if manifest.get("repository", "").lower() != repository.lower():
+        ok_h, commit_sha = _git_run(root, "rev-parse", "--verify", f"{commit_ref}^{{commit}}")
+        commit_sha = commit_sha.strip()
+        if not ok_h or not SHA_RE.fullmatch(commit_sha):
+            raise ValueError("GIT_COMMIT_UNRESOLVED")
+
+        ok_idx, idx_raw = _git_run(root, "cat-file", "-p", f"{commit_sha}:memory/INDEX.json")
+        ok_ls, ls_out = _git_run(root, "ls-tree", "-r", "--name-only", commit_sha, "--", "memory/records")
+        committed_files = sorted(p.strip() for p in ls_out.splitlines() if p.strip().endswith(".json")) if ok_ls else []
+        if not ok_idx:
+            if committed_files:
+                raise ValueError("INDEX_MISSING_WITH_UNINDEXED_RECORDS")
+            self.reset()
+            return {"rebuilt": True, "repository": repo_l, "records_indexed": 0, "signatures_verified": True, "authoritative": False}
+
+        manifest = json.loads(idx_raw)
+        if manifest.get("schema_version") != 2 or str(manifest.get("repository", "")).lower() != repo_l:
             raise ValueError("MEMORY_INDEX_REPOSITORY_MISMATCH")
+        indexed_paths = sorted(e["path"] for e in manifest.get("records", []))
+        if indexed_paths != committed_files:
+            raise ValueError("INDEX_MEMBERSHIP_OMISSION_OR_EXTRA_FILE")
 
-        self.reset()
-        loaded = 0
-        for entry in manifest.get("records", []):
+        running_head = GENESIS_LINEAGE_SHA256
+        verified_by_id: dict[str, tuple[dict[str, Any], str]] = {}
+        superseded_by: dict[str, str] = {}
+        ordered_recs: list[dict[str, Any]] = []
+
+        for idx_i, entry in enumerate(manifest.get("records", [])):
             rel_path = entry["path"]
             if not isinstance(rel_path, str) or not CANONICAL_RECORD_PATH_RE.fullmatch(rel_path):
                 raise ValueError(f"CANONICAL_INDEX_PATH_INVALID: {rel_path!r}")
-            record_file = assert_confined_no_symlink(root, rel_path)
-            raw = record_file.read_text(encoding="utf-8")
+            if entry.get("seq") != idx_i + 1:
+                raise ValueError("INDEX_LINEAGE_SEQUENCE_GAP")
+            ok_rec, raw = _git_run(root, "cat-file", "-p", f"{commit_sha}:{rel_path}")
+            if not ok_rec:
+                raise ValueError(f"MEMORY_RECORD_MISSING_IN_COMMIT: {rel_path}")
             actual_sha = sha256_text(raw.replace("\r\n", "\n"))
             if actual_sha != entry["sha256"]:
                 raise ValueError(f"MEMORY_RECORD_TAMPERED: {rel_path}")
             rec = json.loads(raw)
-            if rec.get("repository", "").lower() != repository.lower():
-                raise ValueError(f"CROSS_REPO_RECORD_LEAK: {rel_path}")
-            grant = rec.get("authority_grant") or {}
-            att = rec.get("source_attestation") or {}
-            if (
-                grant.get("decision") != "APPROVED"
-                or not grant.get("grant_ref")
-                or not grant.get("reviewer_id")
-                or not grant.get("author_id")
-                or str(grant["reviewer_id"]).lower() == str(grant["author_id"]).lower()
-                or not att.get("attestation_ref")
-            ):
-                raise ValueError(f"UNAUTHENTICATED_CANONICAL_RECORD: {rel_path}")
-            if promotion_seal_key is not None and not verify_hmac_seal(rec, promotion_seal_key):
-                raise ValueError(f"CANONICAL_PROMOTION_SEAL_INVALID: {rel_path}")
+            if rec.get("prev_lineage_head_sha256") != running_head or entry.get("prev_lineage_head_sha256") != running_head:
+                raise ValueError("INDEX_LINEAGE_GAP_OR_OMISSION_DETECTED")
+            if rec.get("supersedes_id") is not None:
+                prior = verified_by_id.get(rec["supersedes_id"])
+                if prior is None or rec.get("supersedes_record_sha256") != prior[1]:
+                    raise ValueError("SUPERSESSION_LINEAGE_TAMPERED")
+                superseded_by[rec["supersedes_id"]] = rec["id"]
 
-            body_lines = [
-                f"[{item['kind']}] {item['text']}"
-                for item in rec.get("records", [])
-            ]
+            _verify_record_ed25519(bundle, rec)
+            next_head = sha256_text(canonical_json({
+                "prev_lineage_head_sha256": running_head,
+                "record_id": rec["id"],
+                "record_sha256": actual_sha,
+            }))
+            if entry.get("lineage_head_sha256") != next_head:
+                raise ValueError("INDEX_LINEAGE_HEAD_TAMPERED")
+            running_head = next_head
+            verified_by_id[rec["id"]] = (rec, actual_sha)
+            ordered_recs.append(rec)
+
+        if manifest.get("lineage_head_sha256") != running_head:
+            raise ValueError("INDEX_FINAL_LINEAGE_HEAD_MISMATCH")
+
+        self.reset()
+        for rec in ordered_recs:
+            sup_by = superseded_by.get(rec["id"])
+            body_lines = [f"[{item['kind']}] {item['text']}" for item in rec.get("records", [])]
             self._store_record(
                 record_id=rec["id"],
                 repository=rec["repository"],
                 subject_key=rec.get("subject_key") or rec["id"],
                 kind=rec.get("records", [{}])[0].get("kind", "DECISION"),
-                title=rec.get("title") or f"{rec.get('subject_key', rec['id'])} ({rec['id']})",
+                title=f"{rec.get('subject_key', rec['id'])} ({rec['id']})",
                 body="\n".join(body_lines),
                 trust_tier="APPROVED_CANONICAL",
                 source_kind="canonical_git_memory",
-                status=rec.get("status", "ACTIVE"),
+                status="SUPERSEDED" if sup_by else "ACTIVE",
                 candidate_sha=rec["candidate_sha"],
-                origin_ref=rec.get("source", {}).get("url") or rel_path,
-                created_at=rec.get("promoted_at") or rec.get("source", {}).get("updated_at") or "2026-01-01T00:00:00Z",
-                superseded_by=rec.get("superseded_by"),
+                origin_ref=rec.get("source", {}).get("url") or f"memory/records/{rec['id']}.json",
+                created_at=rec.get("promoted_at") or "2026-01-01T00:00:00Z",
+                superseded_by=sup_by,
             )
-            loaded += 1
         return {
             "rebuilt": True,
-            "repository": repository.lower(),
-            "records_indexed": loaded,
-            "promotion_seals_verified": promotion_seal_key is not None,
+            "repository": repo_l,
+            "observed_head": commit_sha,
+            "lineage_head_sha256": running_head,
+            "records_indexed": len(ordered_recs),
+            "signatures_verified": True,
+            "trust_mode": bundle.get("trust_mode"),
             "index_path": str(self.db_path),
             "authoritative": False,
         }

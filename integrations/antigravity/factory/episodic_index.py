@@ -316,7 +316,7 @@ class EpisodicIndex:
             record_file = (root / rel_path).resolve()
             record_file.relative_to((root / "memory").resolve())
             raw = record_file.read_text(encoding="utf-8")
-            actual_sha = sha256_text(raw)
+            actual_sha = sha256_text(raw.replace("\r\n", "\n"))
             if actual_sha != entry["sha256"]:
                 raise ValueError(f"MEMORY_RECORD_TAMPERED: {rel_path}")
             rec = json.loads(raw)

@@ -80,6 +80,10 @@ function assertAllowedRepoRoot(repoRoot, allowedRepoRoots) {
   return gitTop;
 }
 
+function normalizedLfHash(rawText) {
+  return sha256(String(rawText).replace(/\r\n/g, '\n'));
+}
+
 function atomicWriteJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
@@ -91,7 +95,7 @@ function atomicWriteJson(filePath, data) {
     try { fs.unlinkSync(tmp); } catch {}
     throw err;
   }
-  return { bytes: Buffer.byteLength(serialized, 'utf8'), sha256: sha256(serialized) };
+  return { bytes: Buffer.byteLength(serialized, 'utf8'), sha256: normalizedLfHash(serialized) };
 }
 
 function verifyHandbackSource(candidate, { repoRoot, allowedRepositories, allowedRepoRoots, sourceAttester }) {
@@ -279,7 +283,7 @@ function promoteMemoryCandidate(candidate, options) {
   const existingEntry = index.records.find(r => r.id === recordId);
   if (existingEntry && fs.existsSync(absPath)) {
     const existingRaw = fs.readFileSync(absPath, 'utf8');
-    if (sha256(existingRaw) === existingEntry.sha256) {
+    if (normalizedLfHash(existingRaw) === existingEntry.sha256) {
       return {
         promoted: true,
         created: false,
@@ -442,7 +446,7 @@ function loadApprovedRepositoryMemory(repoRoot, { repository, allowedRepoRoots, 
       throw new Error(`MEMORY_RECORD_MISSING_OR_ESCAPED: ${entry.path}`);
     }
     const raw = fs.readFileSync(absPath, 'utf8');
-    if (sha256(raw) !== entry.sha256) {
+    if (normalizedLfHash(raw) !== entry.sha256) {
       throw new Error(`MEMORY_RECORD_TAMPERED: ${entry.path}`);
     }
     const parsed = JSON.parse(raw);

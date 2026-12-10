@@ -138,6 +138,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       git(dir, ['init', '-b', 'main']);
       fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Forge Rules\n- RULE-MCP-1: Never bypass anchored Ed25519 verifier.\n', 'utf8');
       fs.writeFileSync(path.join(dir, 'SYSTEM_BOUNDARY.md'), '# Boundary\n- BOUNDARY-MCP-1: Zero private keys in MCP.\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'EVIDENCE_CROSSWALK.md'), '# Crosswalk\n- CROSSWALK-MCP-1: Fixture trust never equals operational authority.\n', 'utf8');
       fs.writeFileSync(path.join(dir, 'memory', 'records', '.gitkeep'), '', 'utf8');
       git(dir, ['add', '.']);
       git(dir, ['commit', '-m', 'chore: init']);
@@ -180,6 +181,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       constitutional_sources: [
         pinFile('AGENTS.md', ['RULE-MCP-1: Never bypass anchored Ed25519 verifier.']),
         pinFile('SYSTEM_BOUNDARY.md', ['BOUNDARY-MCP-1: Zero private keys in MCP.']),
+        pinFile('EVIDENCE_CROSSWALK.md', ['CROSSWALK-MCP-1: Fixture trust never equals operational authority.']),
       ],
     };
     const missionEnvelope = {

@@ -1,0 +1,183 @@
+name: Experiential Memory Qualification & Package Delivery
+
+on:
+  push:
+    branches:
+      - feat/fei-r1-experiential-intelligence
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact candidate with full ancestry
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pinned Python cryptographic & schema dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check --quiet cryptography==44.0.2 jsonschema==4.23.0
+          python3 -c "import cryptography, jsonschema; print('cryptography=' + cryptography.__version__, 'jsonschema=' + jsonschema.__version__)"
+
+      - name: Record exact commit and tree identity
+        id: meta
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          TREE="$(git rev-parse 'HEAD^{tree}')"
+          PARENT="$(git rev-parse HEAD~1)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "sha12=${SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
+          echo "parent=$PARENT" >> "$GITHUB_OUTPUT"
+          echo "EXACT_HEAD=$SHA"
+          echo "EXACT_TREE=$TREE"
+
+      - name: Gate 1 — Entity validation (pre-npm-install)
+        run: python3 tools/entity_check.py
+
+      - name: Gate 2 — Handback compatibility suite
+        run: node --test second-brain/tools/harness/test/handback-memory.mjs
+
+      - name: Gate 3 — Node adversarial suite (CR-01..CR-09)
+        run: node --test second-brain/tools/harness/test/experiential-intelligence.mjs
+
+      - name: Gate 4 — Python adversarial suite (CR-01..CR-08)
+        run: python3 -m unittest -v integrations.antigravity.tests.test_experiential_intelligence
+
+      - name: Gate 5 — Local Git command regression suite
+        run: python3 -m unittest -v integrations.antigravity.tests.test_local_git_command
+
+      - name: Gate 6 — Harness convergence regression suite
+        run: python3 -m unittest -v integrations.antigravity.tests.test_harness_convergence
+
+      - name: Gate 7 — Live MCP stdio adversarial transport proof
+        run: |
+          (cd second-brain/tools/harness/mcp && npm install --no-package-lock --no-audit --no-fund)
+          node --test second-brain/tools/harness/test/mcp-transport-proof.mjs
+
+      - name: Build and offline-verify exact-tree qualification package
+        run: |
+          PKG="${{ runner.temp }}/qualification-package"
+          mkdir -p "$PKG"
+          SHA="${{ steps.meta.outputs.sha }}"
+          SHA12="${{ steps.meta.outputs.sha12 }}"
+          TREE="${{ steps.meta.outputs.tree }}"
+          PARENT="${{ steps.meta.outputs.parent }}"
+
+          BUNDLE="$PKG/Operation-FORGE-${SHA12}.bundle"
+          ARCHIVE="$PKG/Operation-FORGE-${SHA12}-tree.tar.gz"
+          git bundle create "$BUNDLE" HEAD
+          git bundle verify "$BUNDLE"
+          git archive --format=tar.gz -o "$ARCHIVE" "$SHA"
+
+          (cd second-brain/tools/harness/mcp && npm ls --json > "$PKG/mcp-deps-resolved.json" || true)
+
+          cat > "$PKG/run_qualification.sh" << 'EOS'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
+          BUNDLE="$(ls "$PKG_DIR"/Operation-FORGE-*.bundle | head -n 1)"
+          MANIFEST="$PKG_DIR/MANIFEST.json"
+          EXPECTED_SHA="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['commit_sha'])" "$MANIFEST")"
+          EXPECTED_TREE="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['tree_sha'])" "$MANIFEST")"
+
+          sha256sum "$BUNDLE" "$PKG_DIR"/Operation-FORGE-*-tree.tar.gz "$MANIFEST"
+          git bundle verify "$BUNDLE"
+          WORKDIR="$(mktemp -d /tmp/forge-qual-XXXXXX)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          git clone "$BUNDLE" "$WORKDIR/forge"
+          cd "$WORKDIR/forge"
+          git checkout --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          echo "EXACT_TREE_VERIFIED HEAD=$EXPECTED_SHA TREE=$EXPECTED_TREE"
+
+          python3 tools/entity_check.py
+          node --test second-brain/tools/harness/test/handback-memory.mjs
+          node --test second-brain/tools/harness/test/experiential-intelligence.mjs
+          python3 -m unittest -v integrations.antigravity.tests.test_experiential_intelligence
+          python3 -m unittest -v integrations.antigravity.tests.test_local_git_command
+          python3 -m unittest -v integrations.antigravity.tests.test_harness_convergence
+          EOS
+          chmod +x "$PKG/run_qualification.sh"
+
+          python3 - "$PKG" "$SHA" "$TREE" "$PARENT" "$BUNDLE" "$ARCHIVE" << 'PYEOF'
+          import hashlib, json, subprocess, sys
+          from pathlib import Path
+
+          pkg, sha, tree, parent, bundle_p, archive_p = sys.argv[1:]
+          pkg_dir = Path(pkg)
+
+          def fsha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+          changed = []
+          for line in git("diff", "--name-status", f"{parent}..{sha}").splitlines():
+              st, rel = line.split("\t", 1)
+              blob = git("rev-parse", f"{sha}:{rel}")
+              raw = subprocess.run(["git", "cat-file", "blob", blob], capture_output=True, check=True).stdout
+              changed.append({
+                  "status": st,
+                  "path": rel,
+                  "git_blob_sha1": blob,
+                  "sha256_raw": hashlib.sha256(raw).hexdigest(),
+                  "bytes": len(raw),
+              })
+
+          manifest = {
+              "schema_version": 2,
+              "repository": "Kirjane/Operation-FORGE.kirion",
+              "commit_sha": sha,
+              "tree_sha": tree,
+              "parent_sha": parent,
+              "pinned_dependencies": {
+                  "python": ["cryptography==44.0.2", "jsonschema==4.23.0"],
+                  "node_mcp_package_json": "second-brain/tools/harness/mcp/package.json",
+                  "node_mcp_resolved_manifest": "mcp-deps-resolved.json",
+              },
+              "artifacts": {
+                  "git_bundle": {"filename": Path(bundle_p).name, "sha256": fsha(bundle_p), "bytes": Path(bundle_p).stat().st_size},
+                  "source_archive": {"filename": Path(archive_p).name, "sha256": fsha(archive_p), "bytes": Path(archive_p).stat().st_size},
+                  "runner_script": {"filename": "run_qualification.sh", "sha256": fsha(pkg_dir / "run_qualification.sh"), "bytes": (pkg_dir / "run_qualification.sh").stat().st_size},
+              },
+              "changed_files": changed,
+          }
+          (pkg_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print("MANIFEST_SHA256=" + fsha(pkg_dir / "MANIFEST.json"))
+          print(json.dumps(manifest["artifacts"], indent=2))
+          PYEOF
+
+          # Self-verify exact clone from bundle before upload
+          VERIFY_DIR="${{ runner.temp }}/verify-clone"
+          git clone "$BUNDLE" "$VERIFY_DIR"
+          (cd "$VERIFY_DIR" && git checkout --detach "$SHA" && test "$(git rev-parse HEAD)" = "$SHA" && test "$(git rev-parse 'HEAD^{tree}')" = "$TREE")
+          echo "BUNDLE_CLONE_EXACT_TREE_VERIFIED=true"
+
+      - name: Upload retrievable qualification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-qualification-package-${{ steps.meta.outputs.sha12 }}
+          path: ${{ runner.temp }}/qualification-package
+          retention-days: 30
+          if-no-files-found: error

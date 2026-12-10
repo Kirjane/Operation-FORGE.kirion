@@ -15,6 +15,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -22,8 +23,14 @@ from typing import Any
 
 from . import fenced_file
 from .authority import AuthorityError, is_valid_git_sha
-from .episodic_index import canonical_json, two_pass_redact
+from .canonical_json import canonical_serialize as canonical_json
+from .episodic_index import two_pass_redact
 from .knowledge import _is_constitutional_target
+
+DANGEROUS_GIT_CONFIG_RE = re.compile(
+    r"^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 SUPPORTED_HOSTS = frozenset({"antigravity", "codex", "chatgpt", "stdio_mcp"})
 PROTECTED_BRANCHES = frozenset({"main", "master", "production", "prod", "HEAD"})
@@ -45,9 +52,18 @@ def _git(repo_root: Path, *args: str) -> str:
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GIT_OPTIONAL_LOCKS="0",
+        GIT_NO_REPLACE_OBJECTS="1",
     )
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
+        [
+            "git",
+            "--no-replace-objects",
+            "-c", f"core.hooksPath={os.devnull}",
+            "-c", "core.fsmonitor=false",
+            "-c", "protocol.ext.allow=never",
+            "-C", str(repo_root),
+            *args,
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -57,6 +73,64 @@ def _git(repo_root: Path, *args: str) -> str:
     if proc.returncode != 0:
         raise AuthorityError(f"GIT_PROBE_FAILED: {' '.join(args)}")
     return proc.stdout.strip()
+
+
+def _inspect_git_metadata_custody(git_top: Path) -> dict[str, Any]:
+    """CR-07: Bind & verify worktree + Git metadata custody (.git, config, refs, objects, HEAD)."""
+    if git_top.is_symlink() or (hasattr(git_top, "is_junction") and git_top.is_junction()):
+        raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
+    wt_st = os.stat(git_top, follow_symlinks=False)
+    if not stat.S_ISDIR(wt_st.st_mode):
+        raise AuthorityError("WORKTREE_NOT_DIRECTORY")
+    git_entry = git_top / ".git"
+    if git_entry.is_symlink() or (hasattr(git_entry, "is_junction") and git_entry.is_junction()):
+        raise AuthorityError("GIT_DIR_SYMLINK_DENIED")
+    ge_st = os.stat(git_entry, follow_symlinks=False)
+    git_dir = git_entry
+    if stat.S_ISREG(ge_st.st_mode):
+        if ge_st.st_nlink != 1:
+            raise AuthorityError("GIT_WORKTREE_POINTER_HARDLINK_DENIED")
+        raw = git_entry.read_text(encoding="utf-8").strip()
+        if not raw.startswith("gitdir:"):
+            raise AuthorityError("GIT_WORKTREE_POINTER_INVALID")
+        git_dir = (git_top / raw.split(":", 1)[1].strip()).resolve()
+        if git_dir.is_symlink() or (hasattr(git_dir, "is_junction") and git_dir.is_junction()):
+            raise AuthorityError("GIT_DIR_SYMLINK_DENIED")
+    gd_st = os.stat(git_dir, follow_symlinks=False)
+    if not stat.S_ISDIR(gd_st.st_mode):
+        raise AuthorityError("GIT_DIR_NOT_DIRECTORY")
+
+    cfg_path = git_dir / "config"
+    refs_path = git_dir / "refs"
+    obj_path = git_dir / "objects"
+    head_path = git_dir / "HEAD"
+    for p in (cfg_path, refs_path, obj_path, head_path):
+        if p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction()):
+            raise AuthorityError(f"GIT_METADATA_SYMLINK_DENIED: {p.name}")
+    cfg_st = os.stat(cfg_path, follow_symlinks=False)
+    refs_st = os.stat(refs_path, follow_symlinks=False)
+    obj_st = os.stat(obj_path, follow_symlinks=False)
+    head_st = os.stat(head_path, follow_symlinks=False)
+    if not stat.S_ISREG(cfg_st.st_mode) or cfg_st.st_nlink != 1:
+        raise AuthorityError("GIT_CONFIG_CUSTODY_INVALID")
+    if not stat.S_ISDIR(refs_st.st_mode):
+        raise AuthorityError("GIT_REFS_CUSTODY_INVALID")
+    if not stat.S_ISDIR(obj_st.st_mode):
+        raise AuthorityError("GIT_OBJECTS_CUSTODY_INVALID")
+    if not stat.S_ISREG(head_st.st_mode):
+        raise AuthorityError("GIT_HEAD_CUSTODY_INVALID")
+    cfg_raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    if DANGEROUS_GIT_CONFIG_RE.search(cfg_raw):
+        raise AuthorityError("GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED")
+    return {
+        "worktree_identity": list(fenced_file.identity(wt_st)),
+        "git_dir": str(git_dir),
+        "git_dir_identity": list(fenced_file.identity(gd_st)),
+        "config_identity": list(fenced_file.identity(cfg_st)),
+        "refs_identity": list(fenced_file.identity(refs_st)),
+        "objects_identity": list(fenced_file.identity(obj_st)),
+        "head_identity": list(fenced_file.identity(head_st)),
+    }
 
 
 def _is_protected_branch(branch: str) -> bool:
@@ -134,10 +208,8 @@ class HostSessionBridge:
         if not any(_is_within(git_top, root) for root in self._allowed_roots):
             raise AuthorityError("GIT_TOPLEVEL_OUTSIDE_ALLOWED_ROOTS")
 
-        git_top_st = os.stat(git_top, follow_symlinks=False)
-        if not stat.S_ISDIR(git_top_st.st_mode):
-            raise AuthorityError("WORKTREE_NOT_DIRECTORY")
-        worktree_identity = list(fenced_file.identity(git_top_st))
+        metadata_custody = _inspect_git_metadata_custody(git_top)
+        worktree_identity = metadata_custody["worktree_identity"]
 
         branch = _git(git_top, "rev-parse", "--abbrev-ref", "HEAD")
         if _is_protected_branch(branch):
@@ -158,7 +230,7 @@ class HostSessionBridge:
 
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         envelope = {
-            "schema_version": 2,
+            "schema_version": 3,
             "session_id": session_id,
             "mission_id": mission_id,
             "host_id": host_id,
@@ -166,6 +238,7 @@ class HostSessionBridge:
             "grant_ref": grant_ref.strip(),
             "worktree_root": str(git_top),
             "worktree_identity": worktree_identity,
+            "git_metadata_custody": metadata_custody,
             "branch": branch,
             "base_sha": observed_head,
             "allowed_write_paths": sorted(set(clean_paths)),
@@ -180,19 +253,19 @@ class HostSessionBridge:
 
     def _verify_worktree_custody(self, session: dict[str, Any]) -> tuple[Path, tuple[int, int]]:
         wt = Path(session["worktree_root"])
-        if wt.is_symlink() or (hasattr(wt, "is_junction") and wt.is_junction()):
-            raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
         try:
-            st = os.stat(wt, follow_symlinks=False)
+            live = _inspect_git_metadata_custody(wt)
         except OSError as exc:
             raise AuthorityError("WORKTREE_UNREACHABLE") from exc
-        if not stat.S_ISDIR(st.st_mode):
-            raise AuthorityError("WORKTREE_NOT_DIRECTORY")
-        observed = fenced_file.identity(st)
-        expected = tuple(session.get("worktree_identity") or ())
-        if len(expected) != 2 or observed != expected:
+        expected_wt = list(session.get("worktree_identity") or [])
+        if len(expected_wt) != 2 or live["worktree_identity"] != expected_wt:
             raise AuthorityError("WORKTREE_CUSTODY_IDENTITY_CHANGED")
-        return wt, observed
+        expected_meta = session.get("git_metadata_custody")
+        if isinstance(expected_meta, dict):
+            for field in ("git_dir_identity", "config_identity", "refs_identity", "objects_identity"):
+                if expected_meta.get(field) != live.get(field):
+                    raise AuthorityError(f"GIT_METADATA_CUSTODY_CHANGED: {field}")
+        return wt, (live["worktree_identity"][0], live["worktree_identity"][1])
 
     def _load_session(self, session_id: str) -> dict[str, Any]:
         sf = self._session_file(session_id)

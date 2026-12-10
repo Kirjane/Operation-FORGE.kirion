@@ -161,15 +161,16 @@ Register over local stdio in any compatible MCP host (Antigravity, Codex, Claude
         "PSB_HARNESS_SESSION_KEY": "<high-entropy-secret>",
         "PSB_MEMORY_ALLOWED_REPOSITORIES": "Kirjane/Operation-FORGE.kirion",
         "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>",
+        "PSB_ROOT_TRUST_ANCHOR_FILE": "<path-to-protected-0600-root-trust-anchor.json>",
         "PSB_TRUST_BUNDLE_FILE": "<path-to-root-signed-public-trust-bundle.json>",
-        "PSB_TRUST_ROOT_PUBKEY_HEX": "<64-hex-ed25519-root-public-key>"
+        "PSB_REQUIRE_OPERATIONAL_AUTHORITY": "1"
       }
     }
   }
 }
 ```
 
-Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. The MCP verifier holds **public keys only** (zero private signing keys or launcher-provided actor identity env vars). Promotion (`second_brain_memory_promote`), recovery (`second_brain_memory_recover`), canonical recall (`second_brain_memory_recall` with `rebuild_from_git`), and authoritative fresh-session reconstruction (`second_brain_memory_reconstruct`) fail closed unless the Root-signed public trust bundle (`PSB_TRUST_BUNDLE_FILE` + `PSB_TRUST_ROOT_PUBKEY_HEX`) verifies Ed25519 issuer/reviewer/attester signatures, `(st_dev, st_ino)` repository custody, monotonic `policy_epoch`, consumed-nonce replay protection, append-only canonical Git-blob lineage, and non-protected branch state. Operational activation remains on HOLD until Technical Authority provisions external out-of-band Ed25519 keys.
+Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. The MCP verifier holds **public keys only** (zero private signing keys or launcher-provided actor identity env vars). Promotion (`second_brain_memory_promote`), transaction-scoped recovery (`second_brain_memory_recover`), canonical recall (`second_brain_memory_recall` with `rebuild_from_git`), and authoritative fresh-session reconstruction (`second_brain_memory_reconstruct`) fail closed unless the protected Root Trust Anchor (`PSB_ROOT_TRUST_ANCHOR_FILE`, owner-only mode on POSIX) and Root-signed public trust bundle (`PSB_TRUST_BUNDLE_FILE`) verify anchored Root fingerprints, minimum policy epoch, Ed25519 issuer/reviewer/attester separation, complete Git metadata custody, terminal lineage checkpoints, and non-protected branch state. Operational activation remains on HOLD until Technical Authority provisions external out-of-band Ed25519 keys.
 
 ## ChatGPT integration boundary
 

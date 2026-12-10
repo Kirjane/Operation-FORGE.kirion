@@ -152,6 +152,7 @@ function rebuildFromGitMemory(repoRoot, {
   allowedRepositories,
   authorityVerifier,
   stateDirectory,
+  commitRef = null,
   targetSubdir = 'memory',
 }) {
   if (!authorityVerifier) {
@@ -164,7 +165,9 @@ function rebuildFromGitMemory(repoRoot, {
   const loaded = loadApprovedRepositoryMemory(repoRoot, {
     repository: repo,
     authorityVerifier,
+    commitRef,
     includeSuperseded: true,
+    includeRevoked: true,
     targetSubdir,
   });
   const fresh = {

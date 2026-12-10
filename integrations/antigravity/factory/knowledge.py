@@ -2,60 +2,76 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
-from .ed25519_verify import canonical_json as _canonical_json
-from .ed25519_verify import sign_payload_ed25519, verify_payload_ed25519
+from .canonical_json import DOMAIN_TAGS, parse_strict_json
+from .canonical_json import canonical_serialize as _canonical_json
+from .ed25519_verify import (
+    validate_ed25519_public_key_hex,
+    verify_domain_payload_ed25519,
+)
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
 
-HEX64_RE_CHARS = frozenset("0123456789abcdef")
 HEX128_RE_CHARS = frozenset("0123456789abcdef")
 
 
-def sign_ed25519_proposal_grant_fixture(
-    payload: dict[str, Any],
-    *,
-    issuer_key_id: str,
-    issuer_seed32: bytes,
-    reviewer_key_id: str,
-    reviewer_seed32: bytes,
-) -> dict[str, Any]:
-    """External-issuer / test-fixture helper to dual-sign a proposal grant with Ed25519.
+def _pid_is_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
-    Verifiers MUST NOT receive seeds; only the resulting public-verifiable envelope
-    is passed to Ed25519AuthorityGrantVerifier.
-    """
-    return {
-        "schema_version": 2,
-        "payload": dict(payload),
-        "issuer_key_id": issuer_key_id,
-        "issuer_signature_hex": sign_payload_ed25519(payload, issuer_seed32),
-        "reviewer_key_id": reviewer_key_id,
-        "reviewer_signature_hex": sign_payload_ed25519(payload, reviewer_seed32),
-    }
+
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    if os.name == "nt":
+        return
+    dfd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dfd = os.open(dir_path, flags)
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
 
 class Ed25519AuthorityGrantVerifier:
-    """Public-key-only Ed25519 verifier for independent review dispositions & skill approvals.
+    """Verification-only Ed25519 verifier for independent review dispositions & skill approvals.
 
-    Holds ONLY public keys (zero private seeds or shared HMAC secrets). Requires
-    independent Ed25519 signatures from BOTH an authorized AuthorityIssuer AND an
-    authorized Independent Reviewer (non-author), plus monotonic policy_epoch,
-    expiry, revocation, and consumed-nonce replay checks.
+    CR-01 / CR-02 / CR-04 / CR-08:
+    - Holds ONLY validated Ed25519 public keys (zero private seeds or signing routines).
+    - Uses maintained `cryptography` OpenSSL backend + strict small-order/non-canonical rejection.
+    - Enforces distinct key material and distinct principals between AuthorityIssuer, Reviewer, and Author.
+    - Uses RFC 8785 JCS canonicalization + domain tag `FORGE-V3-PROPOSAL-GRANT`.
+    - Cross-process fenced, dead-PID recoverable replay & monotonic epoch ledger.
     """
 
     def __init__(
         self,
         *,
-        issuer_public_keys: dict[str, str],
+        issuer_public_keys: dict[str, dict[str, str]],
         reviewer_public_keys: dict[str, dict[str, str]],
-        policy_epoch: int = 1,
+        minimum_policy_epoch: int = 1,
         revoked_grants: set[str] | None = None,
         revoked_actors: set[str] | None = None,
         revoked_key_ids: set[str] | None = None,
@@ -66,52 +82,133 @@ class Ed25519AuthorityGrantVerifier:
             raise AuthorityError("ISSUER_PUBLIC_KEYS_REQUIRED")
         if not reviewer_public_keys:
             raise AuthorityError("REVIEWER_PUBLIC_KEYS_REQUIRED")
-        if not isinstance(policy_epoch, int) or policy_epoch < 1:
+        if not isinstance(minimum_policy_epoch, int) or minimum_policy_epoch < 1:
             raise AuthorityError("INVALID_POLICY_EPOCH")
-        for kid, pub in issuer_public_keys.items():
-            if not isinstance(pub, str) or len(pub) != 64 or not set(pub.lower()) <= HEX64_RE_CHARS:
-                raise AuthorityError(f"INVALID_ISSUER_PUBLIC_KEY: {kid}")
-        for kid, rec in reviewer_public_keys.items():
-            pub = (rec or {}).get("public_key_hex", "")
-            actor = (rec or {}).get("actor_id", "")
-            if not isinstance(actor, str) or not actor.strip():
-                raise AuthorityError(f"INVALID_REVIEWER_ACTOR: {kid}")
-            if not isinstance(pub, str) or len(pub) != 64 or not set(pub.lower()) <= HEX64_RE_CHARS:
-                raise AuthorityError(f"INVALID_REVIEWER_PUBLIC_KEY: {kid}")
 
-        self._issuer_keys = {k: v.lower() for k, v in issuer_public_keys.items()}
-        self._reviewer_keys = {
-            k: {"actor_id": v["actor_id"].strip(), "public_key_hex": v["public_key_hex"].lower()}
-            for k, v in reviewer_public_keys.items()
-        }
-        self._policy_epoch = policy_epoch
+        seen_pubs: dict[str, str] = {}
+        self._issuer_keys: dict[str, dict[str, str]] = {}
+        for kid, rec in issuer_public_keys.items():
+            actor = str((rec or {}).get("actor_id") or "").strip()
+            pub = str((rec or {}).get("public_key_hex") or "")
+            if not actor:
+                raise AuthorityError(f"INVALID_ISSUER_ACTOR: {kid}")
+            try:
+                validate_ed25519_public_key_hex(pub)
+            except ValueError as exc:
+                raise AuthorityError(f"INVALID_ISSUER_PUBLIC_KEY: {kid} ({exc})") from exc
+            if pub in seen_pubs:
+                raise AuthorityError(f"DUPLICATE_PUBLIC_KEY_MATERIAL: {kid} aliases {seen_pubs[pub]}")
+            seen_pubs[pub] = kid
+            self._issuer_keys[kid] = {"actor_id": actor, "public_key_hex": pub}
+
+        self._reviewer_keys: dict[str, dict[str, str]] = {}
+        for kid, rec in reviewer_public_keys.items():
+            actor = str((rec or {}).get("actor_id") or "").strip()
+            pub = str((rec or {}).get("public_key_hex") or "")
+            if not actor:
+                raise AuthorityError(f"INVALID_REVIEWER_ACTOR: {kid}")
+            try:
+                validate_ed25519_public_key_hex(pub)
+            except ValueError as exc:
+                raise AuthorityError(f"INVALID_REVIEWER_PUBLIC_KEY: {kid} ({exc})") from exc
+            if kid in self._issuer_keys:
+                raise AuthorityError(f"DUPLICATE_KEY_ID: {kid}")
+            if pub in seen_pubs:
+                raise AuthorityError(f"DUPLICATE_PUBLIC_KEY_MATERIAL: {kid} aliases {seen_pubs[pub]}")
+            seen_pubs[pub] = kid
+            self._reviewer_keys[kid] = {"actor_id": actor, "public_key_hex": pub}
+
+        self._minimum_policy_epoch = minimum_policy_epoch
         self._revoked_grants = set(revoked_grants or set())
         self._revoked_actors = {a.lower() for a in (revoked_actors or set())}
         self._revoked_key_ids = set(revoked_key_ids or set())
         self._nonce_ledger_path = Path(nonce_ledger_path).resolve() if nonce_ledger_path else None
-        self._consumed_nonces: set[str] = self._load_nonces()
+        self._memory_nonces: set[str] = set()
+        self._memory_high_water_epoch = minimum_policy_epoch
         self._keyring_origin = keyring_origin
 
-    def _load_nonces(self) -> set[str]:
-        if self._nonce_ledger_path is None or not self._nonce_ledger_path.is_file():
-            return set()
-        data = json.loads(self._nonce_ledger_path.read_text(encoding="utf-8"))
-        return set(data.get("consumed_nonces") or [])
+    def _with_ledger_lock(self, fn):
+        if self._nonce_ledger_path is None:
+            ledger = {
+                "version": 3,
+                "high_water_epoch": self._memory_high_water_epoch,
+                "consumed_nonces": {n: True for n in self._memory_nonces},
+            }
+            res = fn(ledger)
+            self._memory_high_water_epoch = ledger["high_water_epoch"]
+            self._memory_nonces = set(ledger["consumed_nonces"].keys())
+            return res
 
-    def _consume_nonce(self, nonce: str) -> None:
-        if nonce in self._consumed_nonces:
-            raise AuthorityError("GRANT_NONCE_REPLAYED")
-        if self._nonce_ledger_path is not None:
-            self._nonce_ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            disk_nonces = self._load_nonces()
-            if nonce in disk_nonces:
-                self._consumed_nonces.update(disk_nonces)
-                raise AuthorityError("GRANT_NONCE_REPLAYED")
-            disk_nonces.add(nonce)
-            tmp = self._nonce_ledger_path.with_name(f".{self._nonce_ledger_path.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"consumed_nonces": sorted(disk_nonces)}, indent=2) + "\n", encoding="utf-8")
+        ledger_dir = self._nonce_ledger_path.parent
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = ledger_dir / f".{self._nonce_ledger_path.name}.lock"
+        my_token = str(uuid.uuid4())
+        deadline = time.monotonic() + 5.0
+        acquired = False
+        while not acquired:
+            try:
+                fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    payload = json.dumps({"pid": os.getpid(), "token": my_token, "created_at": int(time.time() * 1000)}) + "\n"
+                    os.write(fd, payload.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                acquired = True
+            except OSError as exc:
+                if exc.errno != errno.EEXIST:
+                    raise AuthorityError(f"AUTHORITY_LEDGER_LOCK_ERROR: {exc}") from exc
+                reclaimed = False
+                try:
+                    raw = lock_path.read_text(encoding="utf-8")
+                    info = json.loads(raw) if raw.strip() else None
+                    if isinstance(info, dict) and isinstance(info.get("pid"), int) and info["pid"] != os.getpid() and not _pid_is_alive(info["pid"]):
+                        if lock_path.read_text(encoding="utf-8") == raw:
+                            lock_path.unlink()
+                            reclaimed = True
+                except OSError:
+                    pass
+                except ValueError:
+                    pass
+                if reclaimed:
+                    continue
+                if time.monotonic() > deadline:
+                    raise AuthorityError("AUTHORITY_LEDGER_LOCK_CONTENTION") from exc
+                time.sleep(0.015)
+
+        try:
+            if self._nonce_ledger_path.exists():
+                try:
+                    ledger = parse_strict_json(self._nonce_ledger_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise AuthorityError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
+                if not isinstance(ledger, dict) or ledger.get("version") != 3 or not isinstance(ledger.get("consumed_nonces"), dict):
+                    raise AuthorityError("REPLAY_LEDGER_CORRUPT: invalid schema")
+            else:
+                ledger = {
+                    "version": 3,
+                    "high_water_epoch": self._minimum_policy_epoch,
+                    "consumed_nonces": {},
+                    "durability_boundary": "PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",
+                }
+            res = fn(ledger)
+            tmp = self._nonce_ledger_path.with_name(f".{self._nonce_ledger_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(tfd, (json.dumps(ledger, indent=2) + "\n").encode("utf-8"))
+                os.fsync(tfd)
+            finally:
+                os.close(tfd)
             os.replace(tmp, self._nonce_ledger_path)
-        self._consumed_nonces.add(nonce)
+            _fsync_dir_best_effort(ledger_dir)
+            return res
+        finally:
+            try:
+                info = json.loads(lock_path.read_text(encoding="utf-8"))
+                if info.get("token") == my_token:
+                    lock_path.unlink()
+            except Exception:
+                pass
 
     def verify_grant(
         self,
@@ -127,8 +224,8 @@ class Ed25519AuthorityGrantVerifier:
 
         issuer_key_id = str(envelope.get("issuer_key_id") or "").strip()
         reviewer_key_id = str(envelope.get("reviewer_key_id") or "").strip()
-        issuer_sig = str(envelope.get("issuer_signature_hex") or "").strip().lower()
-        reviewer_sig = str(envelope.get("reviewer_signature_hex") or "").strip().lower()
+        issuer_sig = str(envelope.get("issuer_signature_hex") or "").strip()
+        reviewer_sig = str(envelope.get("reviewer_signature_hex") or "").strip()
 
         if issuer_key_id in self._revoked_key_ids:
             raise AuthorityError("ISSUER_KEY_REVOKED")
@@ -139,10 +236,15 @@ class Ed25519AuthorityGrantVerifier:
         if reviewer_key_id not in self._reviewer_keys:
             raise AuthorityError("UNAUTHORIZED_REVIEWER_KEY")
 
-        issuer_pub = self._issuer_keys[issuer_key_id]
+        issuer_entry = self._issuer_keys[issuer_key_id]
         reviewer_entry = self._reviewer_keys[reviewer_key_id]
+        issuer_pub = issuer_entry["public_key_hex"]
         reviewer_pub = reviewer_entry["public_key_hex"]
-        if issuer_key_id == reviewer_key_id or issuer_pub == reviewer_pub:
+        if (
+            issuer_key_id == reviewer_key_id
+            or issuer_pub == reviewer_pub
+            or issuer_entry["actor_id"].lower() == reviewer_entry["actor_id"].lower()
+        ):
             raise AuthorityError("ISSUER_REVIEWER_SEPARATION_VIOLATED")
 
         if len(issuer_sig) != 128 or not set(issuer_sig) <= HEX128_RE_CHARS:
@@ -151,19 +253,21 @@ class Ed25519AuthorityGrantVerifier:
             raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
 
         payload = envelope["payload"]
-        if not verify_payload_ed25519(payload, issuer_sig, issuer_pub):
+        if payload.get("version") != 3:
+            raise AuthorityError("GRANT_VERSION_INVALID")
+        if not verify_domain_payload_ed25519(DOMAIN_TAGS["PROPOSAL_GRANT"], payload, issuer_sig, issuer_pub):
             raise AuthorityError("SIGNED_GRANT_ISSUER_SIGNATURE_INVALID")
-        if not verify_payload_ed25519(payload, reviewer_sig, reviewer_pub):
+        if not verify_domain_payload_ed25519(DOMAIN_TAGS["PROPOSAL_GRANT"], payload, reviewer_sig, reviewer_pub):
             raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
 
         grant_epoch = payload.get("policy_epoch")
-        if not isinstance(grant_epoch, int) or grant_epoch < self._policy_epoch:
+        if type(grant_epoch) is not int or grant_epoch < self._minimum_policy_epoch:
             raise AuthorityError("STALE_POLICY_EPOCH")
 
         now_s = int(time.time())
         issued_at = payload.get("issued_at")
         expires_at = payload.get("expires_at")
-        if not isinstance(issued_at, int) or not isinstance(expires_at, int) or issued_at > now_s or expires_at <= now_s:
+        if type(issued_at) is not int or type(expires_at) is not int or issued_at > now_s or expires_at <= now_s:
             raise AuthorityError("SIGNED_GRANT_EXPIRED_OR_UNVALIDATED_TIME")
 
         grant_ref = str(payload.get("grant_ref") or "").strip()
@@ -183,20 +287,39 @@ class Ed25519AuthorityGrantVerifier:
         if not immutable_author_id or grant_author.lower() != immutable_author_id.strip().lower():
             raise AuthorityError("GRANT_AUTHOR_MISMATCH")
 
+        if str(payload.get("issuer_id") or "").strip().lower() != issuer_entry["actor_id"].lower():
+            raise AuthorityError("ISSUER_KEY_IDENTITY_MISMATCH")
         reviewer_id = str(payload.get("reviewer_id") or "").strip()
         authenticated_reviewer = reviewer_entry["actor_id"]
         if not reviewer_id or reviewer_id.lower() != authenticated_reviewer.lower():
             raise AuthorityError("REVIEWER_KEY_IDENTITY_MISMATCH")
-        if authenticated_reviewer.lower() in self._revoked_actors:
+        if authenticated_reviewer.lower() in self._revoked_actors or issuer_entry["actor_id"].lower() in self._revoked_actors:
             raise AuthorityError("ACTOR_REVOKED")
-        if authenticated_reviewer.lower() == immutable_author_id.strip().lower():
+        if (
+            authenticated_reviewer.lower() == immutable_author_id.strip().lower()
+            or issuer_entry["actor_id"].lower() == immutable_author_id.strip().lower()
+        ):
             raise AuthorityError("SELF_APPROVAL_DENIED")
 
-        if consume_nonce:
-            self._consume_nonce(nonce)
+        def _check_and_consume(ledger: dict[str, Any]) -> None:
+            floor = max(int(ledger.get("high_water_epoch", 0)), self._minimum_policy_epoch)
+            if grant_epoch < floor:
+                raise AuthorityError("STALE_POLICY_EPOCH")
+            if nonce in ledger["consumed_nonces"]:
+                raise AuthorityError("GRANT_NONCE_REPLAYED")
+            if grant_epoch > ledger["high_water_epoch"]:
+                ledger["high_water_epoch"] = grant_epoch
+            if consume_nonce:
+                ledger["consumed_nonces"][nonce] = {
+                    "grant_ref": grant_ref,
+                    "consumed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                }
+
+        self._with_ledger_lock(_check_and_consume)
 
         return {
             **payload,
+            "issuer_id": issuer_entry["actor_id"],
             "reviewer_id": authenticated_reviewer,
             "issuer_key_id": issuer_key_id,
             "reviewer_key_id": reviewer_key_id,

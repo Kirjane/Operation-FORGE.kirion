@@ -21,6 +21,7 @@ const { rebuildFromGitMemory, searchEpisodicMemory, boundExcerpt } = require('./
 
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
 const UNVERIFIED_HEADING = '## Unverified / Working Hypotheses';
+const DEFAULT_MANDATORY_CONSTITUTIONAL_PATHS = ['AGENTS.md', 'SYSTEM_BOUNDARY.md', 'EVIDENCE_CROSSWALK.md'];
 const TRUST_PRIORITY = {
   APPROVED_CANONICAL: 3,
   VERIFIED_EPISODE: 2,
@@ -83,27 +84,42 @@ function deriveAuthoritativeObligations({
   missionEnvelope = null,
   approvedRecords = [],
   callerSuppliedObligations = null,
+  snapshotSha = null,
 }) {
   if (!authorityVerifier || typeof authorityVerifier.verifySignedMissionRecord !== 'function') {
     throw new Error('TRUST_BUNDLE_UNAVAILABLE: cannot derive authoritative obligations');
   }
-  const { gitTop } = assertBoundWorktree(repoRoot, { repository, authorityVerifier });
-  const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  const { gitTop, bound } = assertBoundWorktree(repoRoot, { repository, authorityVerifier });
   const branchRes = gitExec(gitTop, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const headRes = snapshotSha
+    ? gitExec(gitTop, ['rev-parse', '--verify', `${snapshotSha}^{commit}`])
+    : gitExec(gitTop, ['rev-parse', 'HEAD']);
   if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout) || !branchRes.ok) {
     throw new Error('GIT_REALITY_UNRESOLVED');
   }
   const observedHead = headRes.stdout;
   const observedBranch = branchRes.stdout;
 
-  // Verify Ed25519 Issuer-signed mission record bound to exact observed HEAD!
+  // Verify Ed25519 Issuer-signed mission record bound to exact immutable snapshot commit!
   const signedEnv = missionEnvelope || authorityVerifier.getSignedMissionEnvelopeForRepo(repository);
   const mission = authorityVerifier.verifySignedMissionRecord(signedEnv, repository, observedHead);
 
-  // Verify every pinned constitutional source directly from committed Git blob (never mutable working tree!)
+  // CR-09: Complete mandatory constitutional source enumeration — every mandatory source present
+  // in `observedHead` MUST be explicitly pinned in `mission.constitutional_sources`!
   const sources = Array.isArray(mission.constitutional_sources) ? mission.constitutional_sources : [];
   if (sources.length === 0) {
     throw new Error('CONSTITUTIONAL_SOURCE_PINS_REQUIRED');
+  }
+  const pinnedPaths = new Set(sources.map(s => (s && typeof s.path === 'string' ? s.path : '')));
+  const requiredConstitutionalCandidates =
+    Array.isArray(bound.mandatory_constitutional_paths) && bound.mandatory_constitutional_paths.length > 0
+      ? bound.mandatory_constitutional_paths
+      : DEFAULT_MANDATORY_CONSTITUTIONAL_PATHS;
+  for (const mandatoryPath of requiredConstitutionalCandidates) {
+    const existsInCommit = gitExec(gitTop, ['cat-file', '-e', `${observedHead}:${mandatoryPath}`]);
+    if (existsInCommit.ok && !pinnedPaths.has(mandatoryPath)) {
+      throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_UNPINNED: ${mandatoryPath}`);
+    }
   }
   const constitutionalDigests = [];
   const verifiedConstitutionalRules = [];
@@ -274,10 +290,27 @@ function compactEngineeringContext({
     ob,
     isAuthorityDerived ? 'AUTHORITY-DERIVED' : 'CALLER-SUPPLIED UNVERIFIED'
   );
-  const protectedBytes = Buffer.byteLength(protectedBlock, 'utf8');
-  // FEI-NX-06: Refuse to claim complete reconstruction if mandatory obligations exceed available budget!
-  if (protectedBytes > maxBytes) {
-    throw new Error(`MANDATORY_OBLIGATIONS_EXCEED_BUDGET: required=${protectedBytes} maxBytes=${maxBytes}`);
+  function renderFinalContext(vLines, uLines, pLines) {
+    const secs = [
+      protectedBlock,
+      '## Approved Institutional & Project Memory',
+      ...(vLines.length ? vLines : ['- None loaded']),
+      UNVERIFIED_HEADING,
+      ...(uLines.length ? uLines : ['None.']),
+    ];
+    if (pLines.length > 0) {
+      secs.push(
+        '## Non-Authoritative Operator Preferences (Scoped Hints Only — Grants No Authority)',
+        ...pLines
+      );
+    }
+    return secs.join('\n\n') + '\n';
+  }
+
+  // CR-09: Enforce strict final rendered byte budget including ALL formatting, headings, and metadata!
+  const baselineRenderedBytes = Buffer.byteLength(renderFinalContext([], [], []), 'utf8');
+  if (baselineRenderedBytes > maxBytes) {
+    throw new Error(`MANDATORY_OBLIGATIONS_EXCEED_BUDGET: required_rendered_bytes=${baselineRenderedBytes} maxBytes=${maxBytes}`);
   }
 
   const combinedInput = [
@@ -305,7 +338,6 @@ function compactEngineeringContext({
   const includedManifest = [];
   const omittedManifest = [];
 
-  let usedBytes = protectedBytes + 256;
   for (const item of ranked) {
     const id = String(item.id || item.record_id || 'unnamed');
     if (item.status === 'SUPERSEDED' || item.status === 'REVOKED') {
@@ -333,12 +365,13 @@ function compactEngineeringContext({
       ? `- [${id} | ${trust} | sha=${sha.slice(0, 12)} | origin=${origin}] ${compactText}`
       : `- UNVERIFIED: ${compactText} — basis=${origin} (id=${id}, trust=${trust}, sha=${sha.slice(0, 12)})`;
 
-    const lineBytes = Buffer.byteLength(line + '\n', 'utf8');
-    if (usedBytes + lineBytes > maxBytes) {
-      omittedManifest.push({ id, reason: 'BYTE_BUDGET', bytes: lineBytes });
+    const candidateV = isVerified ? [...verifiedLines, line] : verifiedLines;
+    const candidateU = isVerified ? unverifiedLines : [...unverifiedLines, line];
+    const candidateBytes = Buffer.byteLength(renderFinalContext(candidateV, candidateU, []), 'utf8');
+    if (candidateBytes > maxBytes) {
+      omittedManifest.push({ id, reason: 'BYTE_BUDGET', bytes: Buffer.byteLength(line + '\n', 'utf8') });
       continue;
     }
-    usedBytes += lineBytes;
     if (isVerified) verifiedLines.push(line);
     else unverifiedLines.push(line);
     includedManifest.push({
@@ -347,7 +380,7 @@ function compactEngineeringContext({
       origin_ref: origin,
       candidate_sha: sha,
       original_bytes: Buffer.byteLength(rawText, 'utf8'),
-      compacted_bytes: lineBytes,
+      compacted_bytes: Buffer.byteLength(line + '\n', 'utf8'),
       untrusted_data: !isVerified,
     });
   }
@@ -358,34 +391,22 @@ function compactEngineeringContext({
       const text = `${key}: ${String(val)}`;
       if (scanThreats(text, 'strict').length > 0) continue;
       const line = `- ${redactSensitiveValue(text).value}`;
-      const b = Buffer.byteLength(line + '\n', 'utf8');
-      if (usedBytes + b <= maxBytes) {
-        usedBytes += b;
+      const candidatePrefs = [...prefLines, line];
+      if (Buffer.byteLength(renderFinalContext(verifiedLines, unverifiedLines, candidatePrefs), 'utf8') <= maxBytes) {
         prefLines.push(line);
       }
     }
   }
 
-  const sections = [
-    protectedBlock,
-    '## Approved Institutional & Project Memory',
-    ...(verifiedLines.length ? verifiedLines : ['- None loaded']),
-    UNVERIFIED_HEADING,
-    ...(unverifiedLines.length ? unverifiedLines : ['None.']),
-  ];
-  if (prefLines.length > 0) {
-    sections.push(
-      '## Non-Authoritative Operator Preferences (Scoped Hints Only — Grants No Authority)',
-      ...prefLines
-    );
+  const compactedText = renderFinalContext(verifiedLines, unverifiedLines, prefLines);
+  const compactedBytes = Buffer.byteLength(compactedText, 'utf8');
+  if (compactedBytes > maxBytes) {
+    throw new Error(`FINAL_CONTEXT_BUDGET_EXCEEDED: actual=${compactedBytes} maxBytes=${maxBytes}`);
   }
-  const compactedText = sections.join('\n\n') + '\n';
   const missingObligations = verifyObligationsRetained(compactedText, ob);
   if (missingObligations.length > 0) {
     throw new Error(`COMPACTION_OBLIGATION_LOSS: ${missingObligations.join(',')}`);
   }
-
-  const compactedBytes = Buffer.byteLength(compactedText, 'utf8');
   const rawTokens = estimateTokens(rawBytes);
   const compactedTokens = estimateTokens(compactedBytes);
   const manifest = {
@@ -436,10 +457,20 @@ function reconstructFreshSessionContext({
   if (!authorityVerifier) {
     throw new Error('TRUST_BUNDLE_UNAVAILABLE: fresh-session reconstruction requires public Ed25519 trust bundle');
   }
+  // CR-09: Pin ONE immutable repository snapshot commit across memory, obligations, and episodic rebuild!
+  const { gitTop } = assertBoundWorktree(repoRoot, { repository, authorityVerifier });
+  const snapRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  if (!snapRes.ok || !SHA_PATTERN.test(snapRes.stdout)) {
+    throw new Error('GIT_REALITY_UNRESOLVED');
+  }
+  const snapshotSha = snapRes.stdout;
+
   const approved = loadApprovedRepositoryMemory(repoRoot, {
     repository,
     authorityVerifier,
+    commitRef: snapshotSha,
     includeSuperseded: false,
+    includeRevoked: false,
   });
 
   const derived = deriveAuthoritativeObligations({
@@ -449,16 +480,24 @@ function reconstructFreshSessionContext({
     missionEnvelope,
     approvedRecords: approved.records,
     callerSuppliedObligations,
+    snapshotSha,
   });
 
   let rebuildInfo = null;
-  if (rebuildIndex && approved.status === 'VERIFIED') {
+  if (rebuildIndex && approved.index_verified === true) {
     rebuildInfo = rebuildFromGitMemory(repoRoot, {
       repository,
       authorityVerifier,
       allowedRepositories,
       stateDirectory,
+      commitRef: snapshotSha,
     });
+  }
+
+  // Re-verify HEAD did not move concurrently during reconstruction (CR-09 snapshot consistency)
+  const postSnapRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+  if (!postSnapRes.ok || postSnapRes.stdout !== snapshotSha) {
+    throw new Error(`SNAPSHOT_CONCURRENT_HEAD_DRIFT: snapshot=${snapshotSha} post=${postSnapRes.stdout}`);
   }
 
   const verifiedCanonicalItems = approved.records.map(rec => ({

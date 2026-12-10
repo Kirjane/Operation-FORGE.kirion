@@ -44,15 +44,20 @@ export function buildHandbackCandidate(input,allowedRepositories,{verifiedAuthor
   if(subject_key!==undefined&&(typeof subject_key!=='string'||!subjectPattern.test(subject_key))) throw new Error('invalid subject_key');
   if(supersedes_id!==undefined&&(typeof supersedes_id!=='string'||!recordIdPattern.test(supersedes_id))) throw new Error('invalid supersedes_id');
 
-  let boundAuthor=author_id;
+  let boundAuthor=null;
   let authorKeyId=null;
+  let authorAuthenticated=false;
   if(verifiedAuthor){
+    if(verifiedAuthor.author_authenticated!==true||!verifiedAuthor.author_id||!verifiedAuthor.author_key_id){
+      throw new Error('INVALID_VERIFIED_AUTHOR_ENVELOPE');
+    }
     if(author_id!==undefined&&author_id.trim().toLowerCase()!==verifiedAuthor.author_id.toLowerCase()){
       throw new Error('AUTHOR_SUBSTITUTION_DENIED: caller author_id does not match signed agent key');
     }
     boundAuthor=verifiedAuthor.author_id;
     authorKeyId=verifiedAuthor.author_key_id;
-  }else if(boundAuthor!==undefined&&(typeof boundAuthor!=='string'||!actorPattern.test(boundAuthor))){
+    authorAuthenticated=true;
+  }else if(author_id!==undefined&&(typeof author_id!=='string'||!actorPattern.test(author_id))){
     throw new Error('invalid author_id');
   }
 
@@ -79,8 +84,9 @@ export function buildHandbackCandidate(input,allowedRepositories,{verifiedAuthor
     candidate_sha,
     ...(subject_key?{subject_key}:{}),
     ...(supersedes_id?{supersedes_id}:{}),
-    ...(boundAuthor?{author_id:boundAuthor}:{}),
-    ...(authorKeyId?{author_key_id:authorKeyId,author_cryptographically_verified:true}:{}),
+    ...(authorAuthenticated
+      ? {author_id:boundAuthor,author_key_id:authorKeyId,author_authenticated:true,capture_trust:'CRYPTOGRAPHICALLY_BOUND_PENDING_REVIEW'}
+      : {author_authenticated:false,capture_trust:'UNAUTHENTICATED_NON_AUTHORITATIVE',...(author_id?{caller_reported_author_id:author_id}:{})}),
     records:normalized,
     review_status:'PENDING_HUMAN_REVIEW',
     ...(allThreats.length?{quarantined:true,threat_findings:allThreats}:{quarantined:false,threat_findings:[]}),

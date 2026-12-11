@@ -40,6 +40,6 @@
     "deployment": ["installer","signing","code signing","package upgrade","target host"]
   },
   "unknown_applicability_signals": [
-    "financial","auth","security","privacy","data","migration","deployment","offline","recovery","external_dependency","production","commercial"
+    "ui","data","auth","security","privacy","supply_chain","distributed","performance","deployment","network","ai","incident","commercial","compliance","recovery","migration","external_dependency","offline","production","financial"
   ]
 }

@@ -1,4 +1,4 @@
-const {validateRiskOverrides} = require('./io');
+const {validateRiskOverrides,VALID_UNKNOWN_SIGNALS} = require('./io');
 
 const MODE_ORDER = ['LOW','MEDIUM','HIGH','CRITICAL'];
 
@@ -65,17 +65,31 @@ function reconcileShadowSignals(task, baseSignals, cfg) {
     }
   }
 
-  const tracked = new Set(cfg.unknown_applicability_signals || []);
+  const hasConfiguredTracked = Array.isArray(cfg.unknown_applicability_signals) && cfg.unknown_applicability_signals.length > 0;
+  const supportedUnknowns = new Set(hasConfiguredTracked ? cfg.unknown_applicability_signals : [...VALID_UNKNOWN_SIGNALS]);
+  const assertSupportedUnknown = (signal) => {
+    if (typeof signal !== 'string' || !VALID_UNKNOWN_SIGNALS.has(signal) || !supportedUnknowns.has(signal)) {
+      throw new Error(`Unsupported unknown_signals entry: ${String(signal)}`);
+    }
+  };
   const declaredUnknowns = new Set();
   for (const [k, v] of Object.entries(baseSignals || {})) {
-    if (v === 'UNKNOWN' && (!tracked.size || tracked.has(k))) declaredUnknowns.add(k);
+    if (v === 'UNKNOWN') {
+      assertSupportedUnknown(k);
+      declaredUnknowns.add(k);
+    }
   }
   const rawUnknowns = task && task.unknown_signals;
   if (Array.isArray(rawUnknowns)) {
-    for (const s of rawUnknowns) if (typeof s === 'string' && (!tracked.size || tracked.has(s))) declaredUnknowns.add(s);
+    for (const s of rawUnknowns) {
+      assertSupportedUnknown(s);
+      declaredUnknowns.add(s);
+    }
   } else if (rawUnknowns && typeof rawUnknowns === 'object') {
     for (const [k, v] of Object.entries(rawUnknowns)) {
-      if ((v === true || v === 'UNKNOWN') && (!tracked.size || tracked.has(k))) declaredUnknowns.add(k);
+      if (v !== true && v !== 'UNKNOWN') throw new Error(`Invalid unknown_signals.${k}`);
+      assertSupportedUnknown(k);
+      declaredUnknowns.add(k);
     }
   }
 

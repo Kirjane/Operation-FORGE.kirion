@@ -474,10 +474,11 @@ test('W3B missing newly activated delivery seed blocks transition without losing
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
-const { evaluateQualificationDecision } = require('../lib/risk');
+const { evaluateQualificationDecision, reconcileShadowSignals } = require('../lib/risk');
 const { SHADOW_DOCTRINE_ROOT } = require('../lib/route');
-const { validateUnknownSignals } = require('../lib/io');
-const { evaluateTask } = require('../lib/runtime');
+const { validateUnknownSignals, VALID_UNKNOWN_SIGNALS } = require('../lib/io');
+const { evaluateTask, doctor } = require('../lib/runtime');
+const { SIGNAL_KEYWORDS } = require('../lib/classify');
 
 test('PIO-NX-01 ordinary sessions preserve exact e16f5f02 baseline behavior and doctrine isolation',()=>{
   const wagesTask = {version:1,id:'nx01-wages',type:'BUG_FIX',intent:'Correct rounding discrepancy in daily wages export'};
@@ -588,6 +589,51 @@ test('PIO-NX-03 & PIO-NX-04 end-to-end shadow applicability: synonyms, negations
   // Gate consistency: auth='UNKNOWN' conservatively activates GATE-DESIGN-AUTHORITY at PRE_IMPLEMENTATION
   const evalRes = evaluateTask(conflictTask, {version:1,claims:{}}, {inception_shadow:true, throughStage:'PRE_IMPLEMENTATION'});
   assert(evalRes.results.some(g => g.id === 'GATE-DESIGN-AUTHORITY' && g.status === 'FAIL'));
+});
+
+test('PIO-NX-04A complete 20-signal unknown_applicability vocabulary parity and fail-closed rejection',()=>{
+  const allAccepted = [...VALID_UNKNOWN_SIGNALS].sort();
+  const allKeywords = Object.keys(SIGNAL_KEYWORDS).sort();
+  const allConfigured = [...new Set(cfg.risk.unknown_applicability_signals || [])].sort();
+  assert.equal(allAccepted.length, 20, 'Expected complete 20-signal Forge vocabulary');
+  assert.deepStrictEqual(allAccepted, allKeywords, 'VALID_UNKNOWN_SIGNALS must match SIGNAL_KEYWORDS');
+  assert.deepStrictEqual(allAccepted, allConfigured, 'risk-model unknown_applicability_signals must match VALID_UNKNOWN_SIGNALS');
+
+  // Every single supported signal in VALID_UNKNOWN_SIGNALS must propagate through intake, risk, route, and context narrowing guard
+  for (const sig of allAccepted) {
+    const arrayTask = {version:1, id:`nx04a-arr-${sig}`, type:'BUG_FIX', intent:'Fix minor label typo in help text', unknown_signals:[sig]};
+    const objTask = {version:1, id:`nx04a-obj-${sig}`, type:'BUG_FIX', intent:'Fix minor label typo in help text', unknown_signals:{[sig]:'UNKNOWN'}};
+    const arrRun = buildTask(arrayTask, {inception_shadow:true, stage:'PRE_DESIGN', semanticProvider:'GIT'});
+    const objRun = intake(objTask, {inception_shadow:true, stage:'PRE_DESIGN', semanticProvider:'GIT'});
+
+    for (const run of [arrRun, objRun]) {
+      assert.equal(run.signals[sig], 'UNKNOWN', `Signal '${sig}' must be preserved as UNKNOWN`);
+      assert(run.risk.unknown_obligations.some(u => u.signal === sig && u.status === 'UNKNOWN'), `unknown_obligations missing '${sig}'`);
+      assert(run.route.unknown_signals.includes(sig), `route.unknown_signals missing '${sig}'`);
+      assert.equal(run.route.proportional_narrowed, false, `LOW narrowing must not fire when '${sig}' is UNKNOWN`);
+      const routedIds = new Set([...run.route.lanes.map(l => l.id), ...run.route.deferred_lanes.map(l => l.id)]);
+      for (const expectedLane of (cfg.routing.by_signal[sig] || [])) {
+        assert(routedIds.has(expectedLane), `Expected lane '${expectedLane}' routed for UNKNOWN signal '${sig}'`);
+      }
+    }
+
+    // Standard (non-shadow) sessions must explicitly reject non-empty unknown_signals rather than silently dropping them
+    assert.throws(
+      () => buildTask(arrayTask, {semanticProvider:'GIT'}),
+      /Unsupported unknown_signals in standard mode/,
+      `Standard mode must reject unknown_signals:['${sig}'] rather than silently ignoring it`
+    );
+  }
+
+  // Restricted custom risk config must explicitly reject unsupported unknown_signals rather than silently dropping them
+  const restrictedCfg = {...cfg.risk, unknown_applicability_signals:['financial']};
+  assert.throws(
+    () => reconcileShadowSignals({version:1, id:'nx04a-restricted', intent:'Fix typo', unknown_signals:['network']}, {}, restrictedCfg),
+    /Unsupported unknown_signals entry: network/
+  );
+
+  // Doctor verifies complete unknown_applicability vocabulary coherence
+  assert.equal(doctor().verdict, 'PASS');
 });
 
 test('PIO-R1 R3 Section 6.2 decision table exhaustive 32-row totality and precedence',()=>{

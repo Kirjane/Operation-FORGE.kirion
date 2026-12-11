@@ -44,7 +44,7 @@ def _assert_not_symlink_or_hardlink(file_path: Path) -> None:
         return
     if stat.S_ISLNK(st.st_mode) or (hasattr(file_path, "is_junction") and file_path.is_junction()):
         raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
         raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
 
 

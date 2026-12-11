@@ -64,7 +64,7 @@ function assertNotSymlinkOrHardlink(filePath) {
     if (err && err.code === 'ENOENT') return;
     throw err;
   }
-  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) {
     throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: ${filePath}`);
   }
 }

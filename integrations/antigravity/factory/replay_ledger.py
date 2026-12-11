@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 LEDGER_FILENAME = "authority-replay-ledger.sqlite"
+INIT_LOCK_FILENAME = "op-lock-ledger-init.sqlite"
 REQUIRED_TABLES = ("ledger_meta", "policy_revisions", "consumed_nonces", "lineage_floors", "op_leases")
 SCHEMA_VERSION = "4"
 GENESIS_HEAD = "0" * 64
@@ -37,11 +38,12 @@ def _assert_no_symlink_state_dir(dir_path: Path) -> Path:
 
 
 def _assert_not_symlink_or_hardlink(file_path: Path) -> None:
-    if not file_path.exists() and not file_path.is_symlink():
+    try:
+        st = os.stat(file_path, follow_symlinks=False)
+    except FileNotFoundError:
         return
-    if file_path.is_symlink() or (hasattr(file_path, "is_junction") and file_path.is_junction()):
+    if stat.S_ISLNK(st.st_mode) or (hasattr(file_path, "is_junction") and file_path.is_junction()):
         raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
-    st = os.stat(file_path, follow_symlinks=False)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
 
@@ -128,6 +130,65 @@ def verify_operational_state_custody(state_dir: Path, *, require_isolated_state:
     return {"status": "EXCLUSIVE_UID_PROTECTED_STATE_DIR", "isolated": True, "detail": None}
 
 
+def _acquire_init_lock(state_dir: Path) -> sqlite3.Connection:
+    init_lock_path = state_dir / INIT_LOCK_FILENAME
+    _assert_sqlite_sidecars_safe(init_lock_path)
+    # Pre-create with 0600 so exclusive-UID state custody holds even before SQLite opens the lock DB.
+    pre_fd = os.open(str(init_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(pre_fd)
+    if os.name != "nt":
+        try:
+            os.chmod(init_lock_path, 0o600)
+        except OSError:
+            pass
+
+    lock_conn: sqlite3.Connection | None = None
+    locked = False
+    try:
+        lock_conn = sqlite3.connect(str(init_lock_path), timeout=5.0, isolation_level=None)
+        lock_conn.execute("PRAGMA busy_timeout = 5000;")
+        deadline = time.monotonic() + 10.0
+        while not locked:
+            try:
+                lock_conn.execute("BEGIN EXCLUSIVE;")
+                locked = True
+            except sqlite3.OperationalError as exc:
+                if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.015)
+        if os.name != "nt":
+            try:
+                os.chmod(init_lock_path, 0o600)
+            except OSError:
+                pass
+        return lock_conn
+    except Exception as exc:
+        if locked and lock_conn is not None:
+            try:
+                lock_conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+        if lock_conn is not None:
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
+        raise ValueError(f"REPLAY_LEDGER_INIT_LOCK_ERROR: {exc}") from exc
+
+
+def _release_init_lock(lock_conn: sqlite3.Connection | None) -> None:
+    if lock_conn is None:
+        return
+    try:
+        lock_conn.execute("ROLLBACK;")
+    except Exception:
+        pass
+    try:
+        lock_conn.close()
+    except Exception:
+        pass
+
+
 class ReplayLedger:
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = _assert_no_symlink_state_dir(Path(state_dir))
@@ -139,42 +200,39 @@ class ReplayLedger:
 
     def _open_db(self) -> sqlite3.Connection:
         _assert_no_symlink_state_dir(self.state_dir)
-        _assert_sqlite_sidecars_safe(self.db_path)
-        existed = self.db_path.exists()
-        if existed and self.db_path.stat().st_size == 0:
-            raise ValueError("REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file")
-
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # F-01: Serialize cold-start 0-byte check, WAL switch, and DDL across Python & Node via kernel lock.
+        init_lock = _acquire_init_lock(self.state_dir)
         conn: sqlite3.Connection | None = None
-        try:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000;")
-            qc = conn.execute("PRAGMA quick_check;").fetchone()
-            if qc is None or qc[0] != "ok":
-                raise ValueError(f"quick_check={qc[0] if qc else 'null'}")
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = FULL;")
-            conn.execute("PRAGMA foreign_keys = ON;")
-        except Exception as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
-
         init_tx = False
         try:
-            init_deadline = time.monotonic() + 5.0
-            while not init_tx:
-                try:
-                    conn.execute("BEGIN IMMEDIATE;")
-                    init_tx = True
-                except sqlite3.OperationalError as exc:
-                    if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or time.monotonic() > init_deadline:
-                        raise
-                    time.sleep(0.015)
+            _assert_sqlite_sidecars_safe(self.db_path)
+            existed = self.db_path.exists()
+            if existed and self.db_path.stat().st_size == 0:
+                raise ValueError("REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file")
 
+            try:
+                conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                qc = conn.execute("PRAGMA quick_check;").fetchone()
+                if qc is None or qc[0] != "ok":
+                    raise ValueError(f"quick_check={qc[0] if qc else 'null'}")
+                jm = conn.execute("PRAGMA journal_mode;").fetchone()
+                if jm is None or str(jm[0]).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = FULL;")
+                conn.execute("PRAGMA foreign_keys = ON;")
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
+
+            needs_schema_init = not existed
             if existed:
                 existing_tables = {
                     r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -186,22 +244,36 @@ class ReplayLedger:
                     ver = conn.execute("SELECT value FROM ledger_meta WHERE key='schema_version'").fetchone()
                     if ver is None or ver[0] != SCHEMA_VERSION:
                         raise ValueError(f"unexpected schema_version={ver[0] if ver else 'missing'}")
+                else:
+                    needs_schema_init = True
 
-            for ddl in (
-                "CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS policy_revisions (epoch INTEGER PRIMARY KEY, policy_digest_sha256 TEXT NOT NULL UNIQUE, recorded_at TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS consumed_nonces (nonce TEXT PRIMARY KEY, grant_ref TEXT NOT NULL, effect TEXT NOT NULL, consumed_at TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS lineage_floors (repository TEXT NOT NULL, target_subdir TEXT NOT NULL, seq INTEGER NOT NULL, head_sha256 TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (repository, target_subdir))",
-                "CREATE TABLE IF NOT EXISTS op_leases (repo_key TEXT PRIMARY KEY, tx_id TEXT NOT NULL, op TEXT NOT NULL, owner_token TEXT NOT NULL, holder_pid INTEGER NOT NULL, started_at TEXT NOT NULL)",
-            ):
-                conn.execute(ddl)
-            conn.execute("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
-            conn.execute(
-                "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)",
-                ("PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",),
-            )
-            conn.execute("COMMIT;")
-            init_tx = False
+            if needs_schema_init:
+                init_deadline = time.monotonic() + 5.0
+                while not init_tx:
+                    try:
+                        conn.execute("BEGIN IMMEDIATE;")
+                        init_tx = True
+                    except sqlite3.OperationalError as exc:
+                        if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or time.monotonic() > init_deadline:
+                            raise
+                        time.sleep(0.015)
+
+                for ddl in (
+                    "CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS policy_revisions (epoch INTEGER PRIMARY KEY, policy_digest_sha256 TEXT NOT NULL UNIQUE, recorded_at TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS consumed_nonces (nonce TEXT PRIMARY KEY, grant_ref TEXT NOT NULL, effect TEXT NOT NULL, consumed_at TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS lineage_floors (repository TEXT NOT NULL, target_subdir TEXT NOT NULL, seq INTEGER NOT NULL, head_sha256 TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (repository, target_subdir))",
+                    "CREATE TABLE IF NOT EXISTS op_leases (repo_key TEXT PRIMARY KEY, tx_id TEXT NOT NULL, op TEXT NOT NULL, owner_token TEXT NOT NULL, holder_pid INTEGER NOT NULL, started_at TEXT NOT NULL)",
+                ):
+                    conn.execute(ddl)
+                conn.execute("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+                conn.execute(
+                    "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)",
+                    ("PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",),
+                )
+                conn.execute("COMMIT;")
+                init_tx = False
+
             if os.name != "nt":
                 for suffix in ("", "-wal", "-shm"):
                     fp = Path(f"{self.db_path}{suffix}")
@@ -212,16 +284,22 @@ class ReplayLedger:
                         pass
             return conn
         except Exception as exc:
-            if init_tx:
+            if init_tx and conn is not None:
                 try:
                     conn.execute("ROLLBACK;")
                 except Exception:
                     pass
-            try:
-                conn.close()
-            except Exception:
-                pass
-            raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            msg = str(exc)
+            if msg.startswith("REPLAY_LEDGER_CORRUPT:") or msg.startswith("REPLAY_LEDGER_CUSTODY_INVALID:"):
+                raise
+            raise ValueError(f"REPLAY_LEDGER_CORRUPT: {msg}") from exc
+        finally:
+            _release_init_lock(init_lock)
 
     def _with_immediate(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         conn = self._open_db()

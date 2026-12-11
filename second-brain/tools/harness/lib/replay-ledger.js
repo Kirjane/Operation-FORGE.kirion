@@ -17,6 +17,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const LEDGER_FILENAME = 'authority-replay-ledger.sqlite';
+const INIT_LOCK_FILENAME = 'op-lock-ledger-init.sqlite';
 const REQUIRED_TABLES = ['ledger_meta', 'policy_revisions', 'consumed_nonces', 'lineage_floors', 'op_leases'];
 const SCHEMA_VERSION = '4';
 const GENESIS_HEAD = '0'.repeat(64);
@@ -175,48 +176,91 @@ function verifyOperationalStateCustody(stateDirectory, { requireIsolatedState = 
   return { status: 'EXCLUSIVE_UID_PROTECTED_STATE_DIR', isolated: true, detail: null };
 }
 
+function acquireInitLock(dir) {
+  const initLockPath = path.join(dir, INIT_LOCK_FILENAME);
+  assertSqliteSidecarsSafe(initLockPath);
+  // Pre-create with 0600 so exclusive-UID state custody holds even before SQLite opens the lock DB.
+  const preFd = fs.openSync(initLockPath, 'a', 0o600);
+  fs.closeSync(preFd);
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(initLockPath, 0o600); } catch {}
+  }
+
+  let lockDb;
+  let locked = false;
+  try {
+    lockDb = new DatabaseSync(initLockPath, { timeout: 5000 });
+    lockDb.exec('PRAGMA busy_timeout = 5000;');
+    const deadline = Date.now() + 10000;
+    while (!locked) {
+      try {
+        lockDb.exec('BEGIN EXCLUSIVE;');
+        locked = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/locked|busy/i.test(msg) || Date.now() > deadline) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(initLockPath, 0o600); } catch {}
+    }
+  } catch (err) {
+    if (locked) { try { lockDb.exec('ROLLBACK;'); } catch {} }
+    try { if (lockDb) lockDb.close(); } catch {}
+    throw new Error(`REPLAY_LEDGER_INIT_LOCK_ERROR: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      try { lockDb.exec('ROLLBACK;'); } catch {}
+      try { lockDb.close(); } catch {}
+    },
+  };
+}
+
 function openReplayLedgerDb(stateDirectory) {
   const dir = assertNoSymlinkStateDir(stateDirectory);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dbPath = path.join(dir, LEDGER_FILENAME);
-  assertSqliteSidecarsSafe(dbPath);
-  const existed = fs.existsSync(dbPath);
-  const existingSize = existed ? fs.statSync(dbPath).size : 0;
 
-  // Fail closed on truncated/corrupt pre-existing file (never silently wipe & reset high-water epoch!)
-  if (existed && existingSize === 0) {
-    throw new Error('REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file');
-  }
-
+  // F-01: Serialize cold-start 0-byte check, WAL switch, and DDL across Node & Python via kernel lock.
+  const initLock = acquireInitLock(dir);
   let db;
-  try {
-    db = new DatabaseSync(dbPath, { timeout: 5000 });
-    db.exec('PRAGMA busy_timeout = 5000;');
-    const qc = db.prepare('PRAGMA quick_check;').get();
-    if (!qc || qc.quick_check !== 'ok') {
-      throw new Error(`quick_check=${qc ? qc.quick_check : 'null'}`);
-    }
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = FULL;');
-    db.exec('PRAGMA foreign_keys = ON;');
-  } catch (err) {
-    try { if (db) db.close(); } catch {}
-    throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
   let initTx = false;
   try {
-    const initDeadline = Date.now() + 5000;
-    while (!initTx) {
-      try {
-        db.exec('BEGIN IMMEDIATE;');
-        initTx = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!/locked|busy/i.test(msg) || Date.now() > initDeadline) throw err;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-      }
+    assertSqliteSidecarsSafe(dbPath);
+    const existed = fs.existsSync(dbPath);
+    const existingSize = existed ? fs.statSync(dbPath).size : 0;
+
+    // Fail closed on truncated/corrupt pre-existing file (never silently wipe & reset high-water epoch!)
+    if (existed && existingSize === 0) {
+      throw new Error('REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file');
     }
+
+    try {
+      db = new DatabaseSync(dbPath, { timeout: 5000 });
+      db.exec('PRAGMA busy_timeout = 5000;');
+      const qc = db.prepare('PRAGMA quick_check;').get();
+      if (!qc || qc.quick_check !== 'ok') {
+        throw new Error(`quick_check=${qc ? qc.quick_check : 'null'}`);
+      }
+      const jm = db.prepare('PRAGMA journal_mode;').get();
+      if (!jm || String(jm.journal_mode || '').toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL;');
+      }
+      db.exec('PRAGMA synchronous = FULL;');
+      db.exec('PRAGMA foreign_keys = ON;');
+    } catch (err) {
+      try { if (db) db.close(); } catch {}
+      db = null;
+      throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    let needsSchemaInit = !existed;
     if (existed) {
       const existingTables = new Set(
         db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name)
@@ -231,46 +275,62 @@ function openReplayLedgerDb(stateDirectory) {
         if (!ver || ver.value !== SCHEMA_VERSION) {
           throw new Error(`unexpected schema_version=${ver ? ver.value : 'missing'}`);
         }
+      } else {
+        needsSchemaInit = true;
       }
     }
 
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS ledger_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS policy_revisions (
-        epoch INTEGER PRIMARY KEY,
-        policy_digest_sha256 TEXT NOT NULL UNIQUE,
-        recorded_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS consumed_nonces (
-        nonce TEXT PRIMARY KEY,
-        grant_ref TEXT NOT NULL,
-        effect TEXT NOT NULL,
-        consumed_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS lineage_floors (
-        repository TEXT NOT NULL,
-        target_subdir TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        head_sha256 TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (repository, target_subdir)
-      );
-      CREATE TABLE IF NOT EXISTS op_leases (
-        repo_key TEXT PRIMARY KEY,
-        tx_id TEXT NOT NULL,
-        op TEXT NOT NULL,
-        owner_token TEXT NOT NULL,
-        holder_pid INTEGER NOT NULL,
-        started_at TEXT NOT NULL
-      );
-    `);
-    db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
-    db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)").run('PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED');
-    db.exec('COMMIT;');
-    initTx = false;
+    if (needsSchemaInit) {
+      const initDeadline = Date.now() + 5000;
+      while (!initTx) {
+        try {
+          db.exec('BEGIN IMMEDIATE;');
+          initTx = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/locked|busy/i.test(msg) || Date.now() > initDeadline) throw err;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+        }
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ledger_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS policy_revisions (
+          epoch INTEGER PRIMARY KEY,
+          policy_digest_sha256 TEXT NOT NULL UNIQUE,
+          recorded_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS consumed_nonces (
+          nonce TEXT PRIMARY KEY,
+          grant_ref TEXT NOT NULL,
+          effect TEXT NOT NULL,
+          consumed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS lineage_floors (
+          repository TEXT NOT NULL,
+          target_subdir TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          head_sha256 TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (repository, target_subdir)
+        );
+        CREATE TABLE IF NOT EXISTS op_leases (
+          repo_key TEXT PRIMARY KEY,
+          tx_id TEXT NOT NULL,
+          op TEXT NOT NULL,
+          owner_token TEXT NOT NULL,
+          holder_pid INTEGER NOT NULL,
+          started_at TEXT NOT NULL
+        );
+      `);
+      db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
+      db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)").run('PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED');
+      db.exec('COMMIT;');
+      initTx = false;
+    }
+
     if (process.platform !== 'win32') {
       for (const fp of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
         try { if (fs.existsSync(fp)) fs.chmodSync(fp, 0o600); } catch {}
@@ -278,9 +338,15 @@ function openReplayLedgerDb(stateDirectory) {
     }
     return { db, dbPath };
   } catch (err) {
-    if (initTx) { try { db.exec('ROLLBACK;'); } catch {} }
-    try { db.close(); } catch {}
-    throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
+    if (initTx && db) { try { db.exec('ROLLBACK;'); } catch {} }
+    try { if (db) db.close(); } catch {}
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('REPLAY_LEDGER_CORRUPT:') || msg.startsWith('REPLAY_LEDGER_CUSTODY_INVALID:')) {
+      throw err;
+    }
+    throw new Error(`REPLAY_LEDGER_CORRUPT: ${msg}`);
+  } finally {
+    initLock.release();
   }
 }
 

@@ -2867,3 +2867,72 @@ test('R-02 & R-03 final closeout regressions: consistent repository allowlist ac
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('F-01: repeated concurrent Node+Python cold-start SQLite initialization race and preserved fail-closed corruption refusal', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-f01-sql-init-'));
+  try {
+    const nodeWorker = path.join(tmp, 'f01-node-worker.cjs');
+    fs.writeFileSync(
+      nodeWorker,
+      `const { createReplayLedger } = require(${JSON.stringify(path.join(LIB_DIR, 'replay-ledger.js'))});
+try { createReplayLedger(process.argv[2]).consumeNonce(process.argv[3], 'GRANT-F01'); console.log('WIN_NODE'); }
+catch (e) { console.log('ERR_NODE:' + e.message); process.exit(1); }\n`,
+      'utf8'
+    );
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const forgeRoot = path.resolve(LIB_DIR, '..', '..', '..', '..');
+    const pyCode = `import sys; sys.path.insert(0, ${JSON.stringify(forgeRoot)}); from integrations.antigravity.factory.replay_ledger import ReplayLedger
+try:
+    ReplayLedger(sys.argv[1]).consume_nonce(sys.argv[2], "GRANT-F01")
+    print("WIN_PY")
+except Exception as e:
+    print("ERR_PY:" + str(e))
+    sys.exit(1)`;
+
+    const runSub = (cmd, args) => new Promise(resolve => {
+      const p = spawn(cmd, args, { stdio: 'pipe' });
+      let out = '';
+      p.stdout.on('data', d => { out += d.toString('utf8'); });
+      p.stderr.on('data', d => { out += d.toString('utf8'); });
+      p.once('exit', code => resolve({ code, out: out.trim() }));
+    });
+
+    // 12 repeated fresh-directory cold-start trials, 4 concurrent racers (2 Node + 2 Python) per trial
+    const trials = 12;
+    for (let i = 0; i < trials; i += 1) {
+      const stateDir = path.join(tmp, `cold-start-${i}`);
+      const nonce = `f01-cold-start-nonce-${String(i).padStart(2, '0')}-abcdef12`;
+      const results = await Promise.all([
+        runSub(process.execPath, [nodeWorker, stateDir, nonce]),
+        runSub(pyBin, ['-c', pyCode, stateDir, nonce]),
+        runSub(process.execPath, [nodeWorker, stateDir, nonce]),
+        runSub(pyBin, ['-c', pyCode, stateDir, nonce]),
+      ]);
+      const winners = results.filter(r => r.code === 0);
+      const replays = results.filter(r => r.code !== 0 && /GRANT_REPLAY_DETECTED/.test(r.out));
+      const corrupt = results.filter(r => /REPLAY_LEDGER_CORRUPT/.test(r.out));
+      assert.equal(corrupt.length, 0, `Trial ${i}: unexpected REPLAY_LEDGER_CORRUPT during cold-start race: ${JSON.stringify(results)}`);
+      assert.equal(winners.length, 1, `Trial ${i}: expected exactly 1 winner: ${JSON.stringify(results)}`);
+      assert.equal(replays.length, 3, `Trial ${i}: expected exactly 3 GRANT_REPLAY_DETECTED rejections: ${JSON.stringify(results)}`);
+      if (process.platform !== 'win32') {
+        const initLockStat = fs.lstatSync(path.join(stateDir, 'op-lock-ledger-init.sqlite'));
+        assert.equal(initLockStat.mode & 0o077, 0, `Trial ${i}: op-lock-ledger-init.sqlite must have 0600 mode`);
+      }
+    }
+
+    // Preserved fail-closed 0-byte corruption refusal across BOTH Node and Python
+    const corruptDir = path.join(tmp, 'corrupt-empty-ledger');
+    fs.mkdirSync(corruptDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(corruptDir, 'authority-replay-ledger.sqlite'), '', 'utf8');
+
+    const rCorruptNode = await runSub(process.execPath, [nodeWorker, corruptDir, 'f01-corrupt-nonce-12345678']);
+    assert.notEqual(rCorruptNode.code, 0);
+    assert.match(rCorruptNode.out, /REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file/);
+
+    const rCorruptPy = await runSub(pyBin, ['-c', pyCode, corruptDir, 'f01-corrupt-nonce-12345678']);
+    assert.notEqual(rCorruptPy.code, 0);
+    assert.match(rCorruptPy.out, /REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

@@ -7,12 +7,12 @@ set -euo pipefail
 # plus negative fail-closed perturbations for anchor, workspace, state dir, and freshness.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PROOF_SCRIPT="$ROOT_DIR/second-brain/tools/harness/test/operational-deployment-proof.mjs"
 BASE_DIR="/var/lib/forge-op-proof-$$"
-PYPATH_ARG="${PYTHONPATH:-$ROOT_DIR}"
 CUR_PATH="$PATH"
+CUR_LD_LIB="${LD_LIBRARY_PATH:-}"
 NODE_BIN="$(command -v node)"
 PY_BIN="$(command -v python3)"
+PY_SITE="$("$PY_BIN" -c "import sys; print(':'.join(p for p in sys.path if p and p != ''))")"
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -39,8 +39,18 @@ ensure_user() {
 ensure_user forge-trust
 ensure_user forge-exec
 
-# Ensure repo & python paths are readable/traversable by forge-exec (strictly read-only to forge-exec)
-$SUDO mkdir -p "$BASE_DIR/trust" "$BASE_DIR/exec/state" "$BASE_DIR/exec/repo"
+# Stage a read-only copy of harness & factory source under $BASE_DIR/src (root:root 0755)
+# so forge-exec never depends on traversing /home/* or any caller's private directory!
+$SUDO mkdir -p "$BASE_DIR/src/second-brain/tools" "$BASE_DIR/src/integrations/antigravity" "$BASE_DIR/trust" "$BASE_DIR/exec/state" "$BASE_DIR/exec/repo"
+$SUDO cp -a "$ROOT_DIR/second-brain/tools/harness" "$BASE_DIR/src/second-brain/tools/harness"
+$SUDO cp -a "$ROOT_DIR/integrations/antigravity/factory" "$BASE_DIR/src/integrations/antigravity/factory"
+$SUDO touch "$BASE_DIR/src/integrations/__init__.py" "$BASE_DIR/src/integrations/antigravity/__init__.py"
+$SUDO chown -R root:root "$BASE_DIR/src"
+$SUDO chmod -R a+rX "$BASE_DIR/src"
+
+PROOF_SCRIPT="$BASE_DIR/src/second-brain/tools/harness/test/operational-deployment-proof.mjs"
+PYPATH_ARG="$BASE_DIR/src:${PYTHONPATH:-}:$PY_SITE"
+
 $SUDO chown root:root "$BASE_DIR"
 $SUDO chmod 0755 "$BASE_DIR"
 $SUDO chown forge-trust:forge-trust "$BASE_DIR/trust"
@@ -51,6 +61,9 @@ $SUDO chmod 0700 "$BASE_DIR/exec" "$BASE_DIR/exec/state" "$BASE_DIR/exec/repo"
 # Initialize clean Git repository exclusively owned (0700/0600) by forge-exec
 $SUDO su -s /bin/sh forge-exec -c "
   umask 077
+  export HOME='$BASE_DIR/exec'
+  export GIT_CONFIG_NOSYSTEM=1
+  export GIT_CONFIG_GLOBAL=/dev/null
   cd '$BASE_DIR/exec/repo'
   git init -q
   git config user.name 'Forge Operational Check'
@@ -67,7 +80,7 @@ $SUDO su -s /bin/sh forge-exec -c "
 "
 
 # Prepare signed operational trust files & envelopes (transient in-memory setup; zero private keys written!)
-$SUDO env PATH="$CUR_PATH" PYTHONPATH="$PYPATH_ARG" FORGE_PYTHON_BIN="$PY_BIN" "$NODE_BIN" "$PROOF_SCRIPT" prepare "$BASE_DIR"
+$SUDO env PATH="$CUR_PATH" LD_LIBRARY_PATH="$CUR_LD_LIB" PYTHONPATH="$PYPATH_ARG" FORGE_PYTHON_BIN="$PY_BIN" "$NODE_BIN" "$PROOF_SCRIPT" prepare "$BASE_DIR"
 $SUDO chown forge-trust:forge-trust "$BASE_DIR/trust/"*.json
 $SUDO chmod 0644 "$BASE_DIR/trust/"*.json
 $SUDO chown forge-exec:forge-exec "$BASE_DIR/exec/op-job.json"
@@ -75,7 +88,7 @@ $SUDO chmod 0600 "$BASE_DIR/exec/op-job.json"
 
 run_as_exec() {
   local phase="$1"
-  $SUDO su -s /bin/sh forge-exec -c "umask 077; PATH='$CUR_PATH' PYTHONPATH='$PYPATH_ARG' FORGE_PYTHON_BIN='$PY_BIN' '$NODE_BIN' '$PROOF_SCRIPT' '$phase' '$BASE_DIR'"
+  $SUDO su -s /bin/sh forge-exec -c "umask 077; HOME='$BASE_DIR/exec' PATH='$CUR_PATH' LD_LIBRARY_PATH='$CUR_LD_LIB' PYTHONPATH='$PYPATH_ARG' FORGE_PYTHON_BIN='$PY_BIN' '$NODE_BIN' '$PROOF_SCRIPT' '$phase' '$BASE_DIR'"
 }
 
 echo "=== Operational Condition 1: Genuine multi-UID positive proof (Node + Python) ==="

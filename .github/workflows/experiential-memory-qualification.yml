@@ -101,9 +101,7 @@ jobs:
           grep -Eq '^# fail 0$' "$OUT"
 
       - name: Operational Condition Proof — Multi-UID Linux OS isolation (Node + Python)
-        run: |
-          chmod a+rx "$PWD" "$(dirname "$PWD")" "$(dirname "$(dirname "$PWD")")" || true
-          bash tools/verify-operational-deployment.sh
+        run: bash tools/verify-operational-deployment.sh
 
       - name: Build complete offline exact-tree qualification package (IV-NX-08)
         run: |

@@ -17,44 +17,149 @@ function triggerMatches(trigger, type, signals, dimensions) {
 
 function extractTaskText(task) {
   if (!task || typeof task !== 'object') return '';
-  return ` ${[task.intent || '', ...(task.constraints || []), ...(task.acceptance || [])].join(' ').toLowerCase()} `;
+  return [task.intent || '', ...(task.constraints || []), ...(task.acceptance || [])].join('. ').toLowerCase();
 }
 
-function collectUnknownSignals(task, signals, cfg) {
-  const tracked = new Set(cfg.unknown_applicability_signals || []);
-  const unknowns = new Set();
-  for (const [k, v] of Object.entries(signals || {})) {
-    if (v === 'UNKNOWN' && (!tracked.size || tracked.has(k))) unknowns.add(k);
-  }
-  const raw = task && task.unknown_signals;
-  if (Array.isArray(raw)) {
-    for (const s of raw) if (typeof s === 'string' && (!tracked.size || tracked.has(s))) unknowns.add(s);
-  } else if (raw && typeof raw === 'object') {
-    for (const [k, v] of Object.entries(raw)) {
-      if ((v === true || v === 'UNKNOWN') && (!tracked.size || tracked.has(k))) unknowns.add(k);
-    }
-  }
-  return [...unknowns].sort().map(signal => ({
-    signal,
-    status: 'UNKNOWN',
-    blocks_architecture: true,
-    reason: `Material applicability of '${signal}' is UNKNOWN; resolve before locking dependent architecture.`
-  }));
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function scoreRisk(task, type, signals, cfg) {
-  if (!type || !cfg.base[type]) throw new Error(`No risk baseline for task type ${type}`);
-  const effectiveSignals = { ...(signals || {}) };
+// Bounded lexical synonym + local-clause negation helper (shadow mode only).
+// Not a claim of complete semantic understanding; conservative backstop only.
+function matchSynonymWithNegation(text, keyword) {
+  const kw = keyword.toLowerCase();
+  const kwRe = new RegExp(`(?<![a-z0-9])${escapeRegex(kw)}(?![a-z0-9])`, 'i');
+  const negRe = /\b(?:no|not|without|non|excluding|never|zero|neither|nor)\b/i;
+  const clauses = text.split(/[,.;:()\n]+|\b(?:but|however|except)\b/i);
+  let sawPositive = false;
+  let sawNegated = false;
+  for (const clause of clauses) {
+    const m = kwRe.exec(clause);
+    if (!m) continue;
+    const prefix = clause.slice(0, m.index);
+    if (negRe.test(prefix)) sawNegated = true;
+    else sawPositive = true;
+  }
+  return { matched: sawPositive, negated: !sawPositive && sawNegated };
+}
+
+function reconcileShadowSignals(task, baseSignals, cfg) {
+  const effectiveSignals = { ...(baseSignals || {}) };
   const text = extractTaskText(task);
   const synonymHits = [];
+  const negatedSynonyms = [];
+  const applicabilityConflicts = [];
+
   for (const [signal, words] of Object.entries(cfg.consequence_synonyms || {})) {
-    if (effectiveSignals[signal] === true || effectiveSignals[signal] === 'UNKNOWN') continue;
-    const hit = words.find(w => text.includes(w.toLowerCase()));
-    if (hit) {
-      effectiveSignals[signal] = true;
-      synonymHits.push({ signal, keyword: hit });
+    if (effectiveSignals[signal] === true) continue;
+    for (const word of words) {
+      const check = matchSynonymWithNegation(text, word);
+      if (check.matched) {
+        effectiveSignals[signal] = true;
+        synonymHits.push({ signal, keyword: word });
+        break;
+      }
+      if (check.negated) {
+        negatedSynonyms.push({ signal, keyword: word });
+      }
     }
   }
+
+  const tracked = new Set(cfg.unknown_applicability_signals || []);
+  const declaredUnknowns = new Set();
+  for (const [k, v] of Object.entries(baseSignals || {})) {
+    if (v === 'UNKNOWN' && (!tracked.size || tracked.has(k))) declaredUnknowns.add(k);
+  }
+  const rawUnknowns = task && task.unknown_signals;
+  if (Array.isArray(rawUnknowns)) {
+    for (const s of rawUnknowns) if (typeof s === 'string' && (!tracked.size || tracked.has(s))) declaredUnknowns.add(s);
+  } else if (rawUnknowns && typeof rawUnknowns === 'object') {
+    for (const [k, v] of Object.entries(rawUnknowns)) {
+      if ((v === true || v === 'UNKNOWN') && (!tracked.size || tracked.has(k))) declaredUnknowns.add(k);
+    }
+  }
+
+  for (const signal of [...declaredUnknowns].sort()) {
+    if (effectiveSignals[signal] === true) {
+      applicabilityConflicts.push({
+        signal,
+        conflict: 'TRUE_VS_UNKNOWN',
+        resolved: true,
+        reason: `Signal '${signal}' is inferred/true and cannot be downgraded to UNKNOWN.`
+      });
+      continue;
+    }
+    if (task && task.signals && task.signals[signal] === false) {
+      applicabilityConflicts.push({
+        signal,
+        conflict: 'EXPLICIT_FALSE_VS_UNKNOWN',
+        resolved: 'UNKNOWN',
+        reason: `Conflicting explicit false and UNKNOWN for '${signal}' resolved conservatively to UNKNOWN.`
+      });
+    }
+    effectiveSignals[signal] = 'UNKNOWN';
+  }
+
+  const unknownObligations = Object.keys(effectiveSignals)
+    .filter(k => effectiveSignals[k] === 'UNKNOWN')
+    .sort()
+    .map(signal => ({
+      signal,
+      status: 'UNKNOWN',
+      blocks_architecture: true,
+      reason: `Material applicability of '${signal}' is UNKNOWN; resolve before locking dependent architecture.`
+    }));
+
+  return {
+    effectiveSignals,
+    synonymHits,
+    negatedSynonyms,
+    unknownObligations,
+    applicabilityConflicts
+  };
+}
+
+function scoreRisk(task, type, signals, cfg, options = {}) {
+  if (!type || !cfg.base[type]) throw new Error(`No risk baseline for task type ${type}`);
+  const isShadow = options && options.inception_shadow === true;
+
+  // PIO-NX-01: Ordinary sessions preserve exact baseline e16f5f02 behavior & output shape.
+  if (!isShadow) {
+    const dimensions = { ...cfg.base[type] };
+    const mandatoryMinimums = {};
+    for (const [signal, minimums] of Object.entries(cfg.signal_minimums || {})) {
+      if (!signals[signal]) continue;
+      for (const [dim, min] of Object.entries(minimums)) {
+        mandatoryMinimums[dim] = Math.max(mandatoryMinimums[dim] || 0, min);
+        dimensions[dim] = Math.max(dimensions[dim] || 0, min);
+      }
+    }
+    const triggers = cfg.critical_triggers || [];
+    const firedBefore = new Set(triggers.filter(t => triggerMatches(t, type, signals, dimensions)));
+    for (const [dim, value] of Object.entries(validateRiskOverrides(task.risk_overrides))) {
+      if (!cfg.dimensions.includes(dim)) throw new Error(`Unknown risk override dimension: ${dim}`);
+      dimensions[dim] = Math.max(value, mandatoryMinimums[dim] || 0);
+    }
+    let weighted = 0, weight = 0;
+    for (const dim of cfg.dimensions) {
+      const w = cfg.weights[dim] || 1;
+      weighted += clamp(dimensions[dim]) * w;
+      weight += w;
+      dimensions[dim] = clamp(dimensions[dim]);
+    }
+    const score = weight ? weighted / weight : 0;
+    let mode = score <= cfg.thresholds.LOW ? 'LOW'
+      : score <= cfg.thresholds.MEDIUM ? 'MEDIUM'
+      : score <= cfg.thresholds.HIGH ? 'HIGH' : 'CRITICAL';
+    mode = maxMode(mode, cfg.type_floors[type] || 'LOW');
+    const fired = triggers.filter(t => firedBefore.has(t) || triggerMatches(t, type, signals, dimensions));
+    if (fired.length) mode = 'CRITICAL';
+    return { mode, score: Number(score.toFixed(3)), dimensions, type_floor: cfg.type_floors[type] || 'LOW', critical_triggers_fired: fired.length };
+  }
+
+  // Experimental shadow-mode evaluation (explicitly isolated; never grants authority).
+  const reconciled = options.reconciledShadow || reconcileShadowSignals(task, signals, cfg);
+  const effectiveSignals = reconciled.effectiveSignals;
   const dimensions = { ...cfg.base[type] };
   const mandatoryMinimums = {};
   for (const [signal, minimums] of Object.entries(cfg.signal_minimums || {})) {
@@ -64,8 +169,6 @@ function scoreRisk(task, type, signals, cfg) {
       dimensions[dim] = Math.max(dimensions[dim] || 0, min);
     }
   }
-  // Preserve already-applicable critical triggers as well as those reached
-  // by upward calibration; ordinary input is not exception authority.
   const triggers = cfg.critical_triggers || [];
   const firedBefore = new Set(triggers.filter(t => triggerMatches(t, type, effectiveSignals, dimensions)));
   for (const [dim, value] of Object.entries(validateRiskOverrides(task.risk_overrides))) {
@@ -85,8 +188,6 @@ function scoreRisk(task, type, signals, cfg) {
     : score <= cfg.thresholds.HIGH ? 'HIGH' : 'CRITICAL';
   mode = maxMode(mode, cfg.type_floors[type] || 'LOW');
 
-  // Non-averageable consequence floors (PIO-C02): low scores on unrelated
-  // dimensions must never dilute high-consequence obligations.
   const consequenceFloorsFired = [];
   for (const floor of cfg.consequence_floors || []) {
     if ((dimensions[floor.dimension] || 0) >= floor.min_value) {
@@ -102,16 +203,19 @@ function scoreRisk(task, type, signals, cfg) {
 
   const fired = triggers.filter(t => firedBefore.has(t) || triggerMatches(t, type, effectiveSignals, dimensions));
   if (fired.length) mode = 'CRITICAL';
-  const unknownObligations = collectUnknownSignals(task, effectiveSignals, cfg);
   return {
     mode,
     score: Number(score.toFixed(3)),
     dimensions,
     type_floor: cfg.type_floors[type] || 'LOW',
     critical_triggers_fired: fired.length,
+    evaluation_mode: 'PIO_SHADOW',
+    authority_granted: false,
     consequence_floors_fired: consequenceFloorsFired,
-    synonym_signals_inferred: synonymHits,
-    unknown_obligations: unknownObligations
+    synonym_signals_inferred: reconciled.synonymHits,
+    negated_synonyms_ignored: reconciled.negatedSynonyms,
+    unknown_obligations: reconciled.unknownObligations,
+    applicability_conflicts: reconciled.applicabilityConflicts
   };
 }
 
@@ -210,4 +314,4 @@ function evaluateQualificationDecision(input) {
   });
 }
 
-module.exports = { scoreRisk, modeAtLeast, MODE_ORDER, evaluateQualificationDecision };
+module.exports = { scoreRisk, modeAtLeast, MODE_ORDER, evaluateQualificationDecision, reconcileShadowSignals, matchSynonymWithNegation };

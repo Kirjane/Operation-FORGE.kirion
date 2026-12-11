@@ -67,7 +67,7 @@ function blockedEvaluation(stage,reason){
   return {verdict:'BLOCK',through_stage:stage,blocking_failures:1,results:[{id:'CONTEXT_CONTINUITY',stage,severity:'BLOCK',status:'FAIL',reason}]};
 }
 function stageCheckpoint(run,ids,stage){
-  const basis={stage,effective_stage:run.route?.evaluated_stage||null,stage_run_id:ids.run_id,task_sha256:ids.task_sha256,runtime_sha256:run.runtime_fingerprint.sha256,config_sha256:run.config_sha256,context_sha256:ids.context_sha256,context_manifest:ids.context_manifest,provider:run.context.provider||null,snapshot_sha256:run.context.snapshot_sha256||null,source_root:sourceRoot(run),target_repository_sha256:targetRealityHash(run.target_repository)};
+  const basis={stage,effective_stage:run.route?.evaluated_stage||null,stage_run_id:ids.run_id,task_sha256:ids.task_sha256,runtime_sha256:run.runtime_fingerprint.sha256,config_sha256:run.config_sha256,context_sha256:ids.context_sha256,context_manifest:ids.context_manifest,provider:run.context.provider||null,snapshot_sha256:run.context.snapshot_sha256||null,source_root:sourceRoot(run),target_repository_sha256:targetRealityHash(run.target_repository),...(run.evaluation_mode==='PIO_SHADOW'?{evaluation_mode:'PIO_SHADOW'}:{})};
   return {...basis,checkpoint_sha256:sha256(canonicalJson(basis))};
 }
 function gateEvent(history,stage,evaluation,run,evidence,checkpoint){
@@ -104,6 +104,7 @@ function createSession(taskInput,evidence={version:1,claims:{}},options={}){
     current_stage,
     blocked_stage,
     status:blocked_stage?'BLOCKED':'ACTIVE',
+    ...(initialRun.evaluation_mode==='PIO_SHADOW'?{evaluation_mode:'PIO_SHADOW',authority_granted:false}:{}),
     task_id:initialRun.task.id,
     harness_version:initialRun.cfg.manifest.version,
     protocol_version:initialRun.cfg.manifest.protocol_version,
@@ -119,6 +120,7 @@ function assertFresh(session,run,ids){
   for(const key of Object.keys(now)) if(session[key]!==now[key]) changed.push(key);
   const expectedRun=session.version===2?session.checkpoint?.stage_run_id:session.run_id;
   if(expectedRun!==ids.run_id) changed.push('run_id');
+  if((session.evaluation_mode||'STANDARD')!==(run.evaluation_mode||'STANDARD')) changed.push('evaluation_mode');
   if(session.version===2){
     if(session.checkpoint?.provider!==(run.context.provider||null)) changed.push('provider');
     if(canonicalJson(session.checkpoint.context_manifest)!==canonicalJson(ids.context_manifest)) changed.push('context_manifest');
@@ -133,6 +135,9 @@ function preflightSession(session,taskInput,options={}){
   const integrity=verifySessionIntegrity(session,options);
   if(!integrity.valid) return {ok:false,result:{verdict:'BLOCK',status:'TAMPERED',reason:integrity.reason,session}};
   if(session.version!==SESSION_VERSION) return {ok:false,result:{verdict:'BLOCK',status:'MIGRATION_REQUIRED',reason:'Historical v1 session is readable but cannot acquire v2 stage authority; create a new session.',session}};
+  const sessionMode=session.evaluation_mode==='PIO_SHADOW'?'PIO_SHADOW':'STANDARD';
+  const requestedMode=options.inception_shadow===true?'PIO_SHADOW':'STANDARD';
+  if(sessionMode!==requestedMode) return {ok:false,result:{verdict:'BLOCK',status:'EVALUATION_MODE_MISMATCH',reason:`Session mode ${sessionMode} cannot be resumed or advanced under ${requestedMode}.`,session}};
   const stage=session.current_stage||'BOOTSTRAP';
   const run=buildTask(taskInput,{...options,stage}),ids=computeRun(run),fresh=assertFresh(session,run,ids);
   if((run.task.feature_context||run.context.feature_context) && run.context.feature_context?.evidence_ready!==true)

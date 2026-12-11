@@ -45,6 +45,8 @@ function applyStageScope(lanes, routing, taskType, stage) {
   return { active, deferred, effectiveStage };
 }
 
+const SHADOW_DOCTRINE_ROOT = 'project-factory/PIO_R1_SHADOW_INCEPTION_DOCTRINE.md';
+
 const EARLY_CONSTRAINT_HINTS = {
   BUILD_RELEASE: 'Verify packaging, code signing, artifact custody, and upgrade continuity before architecture lock.',
   RUNTIME_HOST: 'Verify target OS, privileges, offline runtime capability, and persistent host constraints before design.',
@@ -54,7 +56,8 @@ const EARLY_CONSTRAINT_HINTS = {
   SUPPLY_CHAIN_TRUST: 'Verify third-party API/package account-tier capability via bounded probe before design commitment.'
 };
 
-const LOW_SHADOW_ESSENTIAL_LANES = new Set(['PROBLEM_SCOPE', 'CODE_QUALITY', 'VERIFICATION']);
+// Preserves monotonic REQUIRED_SEED continuity and later-stage verification/delivery obligations.
+const LOW_SHADOW_ESSENTIAL_LANES = new Set(['PROBLEM_SCOPE', 'CODE_QUALITY', 'VERIFICATION', 'DELIVERY_ACCEPTANCE']);
 
 function buildEarlyConstraintSummaries(effectiveStage, deferred) {
   if (effectiveStage !== 'PRE_DESIGN') return [];
@@ -73,11 +76,12 @@ function buildEarlyConstraintSummaries(effectiveStage, deferred) {
 
 function routeTask(type, signals, mode, routing, registry, controlRoots, options = {}) {
   const stage = options.stage || 'PRE_DESIGN';
+  const isShadow = options.inception_shadow === true;
   const map = laneMap(registry);
   const ids = new Set(routing.always || []);
   for (const id of routing.by_task[type] || []) ids.add(id);
   for (const [signal, laneIds] of Object.entries(routing.by_signal || {})) {
-    if (signals[signal] === true || signals[signal] === 'UNKNOWN') {
+    if (isShadow ? (signals[signal] === true || signals[signal] === 'UNKNOWN') : Boolean(signals[signal])) {
       for (const id of laneIds) ids.add(id);
     }
   }
@@ -89,12 +93,30 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
   const routed = [...ids].map(id => map.get(id)).sort(bySort);
   let { active, deferred, effectiveStage } = applyStageScope(routed, routing, type, stage);
 
-  // PIO-R1 Shadow Mode proportional LOW-rigor narrowing: for reversible LOW-rigor
-  // BUG_FIX/REFACTOR tasks with no unknown obligations, avoid seeding broad non-essential lanes.
+  // PIO-NX-01: Ordinary sessions return exact e16f5f02 baseline route shape and roots.
+  if (!isShadow) {
+    return {
+      task_type: type,
+      rigor_mode: mode,
+      evaluated_stage: effectiveStage,
+      control_roots: [...controlRoots],
+      lanes: active,
+      deferred_lanes: deferred.map(x => ({ id: x.id, family: x.family, activates_at: x.activates_at })),
+      routed_lane_count: routed.length,
+      active_lane_count: active.length,
+      families: [...new Set(active.map(x => x.family))].sort(),
+      routed_families: [...new Set(routed.map(x => x.family))].sort(),
+      active_signals: Object.keys(signals).filter(k => signals[k]).sort()
+    };
+  }
+
+  // Experimental shadow-mode routing (PIO-NX-02 / PIO-NX-03 / PIO-NX-04):
+  // - Appends isolated SHADOW_DOCTRINE_ROOT via existing control_roots mechanism.
+  // - Preserves monotonic REQUIRED_SEED continuity and later-stage obligations across lifecycle stages.
   const hasUnknownSignals = Object.values(signals || {}).some(v => v === 'UNKNOWN');
   let proportionalNarrowed = false;
   let effectiveControlRoots = [...controlRoots];
-  if (options.inception_shadow === true && mode === 'LOW' && !hasUnknownSignals && (type === 'BUG_FIX' || type === 'REFACTOR')) {
+  if (mode === 'LOW' && !hasUnknownSignals && (type === 'BUG_FIX' || type === 'REFACTOR')) {
     const kept = [];
     const newlyDeferred = [...deferred];
     for (const lane of active) {
@@ -107,6 +129,9 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
     if (authorityRoots.length) effectiveControlRoots = authorityRoots;
     proportionalNarrowed = true;
   }
+  if (!effectiveControlRoots.includes(SHADOW_DOCTRINE_ROOT)) {
+    effectiveControlRoots.push(SHADOW_DOCTRINE_ROOT);
+  }
 
   const earlyConstraintSummaries = buildEarlyConstraintSummaries(effectiveStage, deferred);
 
@@ -114,6 +139,8 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
     task_type: type,
     rigor_mode: mode,
     evaluated_stage: effectiveStage,
+    evaluation_mode: 'PIO_SHADOW',
+    shadow_doctrine_root: SHADOW_DOCTRINE_ROOT,
     control_roots: effectiveControlRoots,
     lanes: active,
     deferred_lanes: deferred.map(x => ({ id: x.id, family: x.family, activates_at: x.activates_at })),
@@ -128,4 +155,4 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
   };
 }
 
-module.exports = { routeTask, laneMap, applyStageScope, STAGE_ORDER, EARLY_CONSTRAINT_HINTS };
+module.exports = { routeTask, laneMap, applyStageScope, STAGE_ORDER, EARLY_CONSTRAINT_HINTS, SHADOW_DOCTRINE_ROOT };

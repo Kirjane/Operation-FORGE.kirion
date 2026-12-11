@@ -2,7 +2,7 @@ const fs=require('fs');
 const path=require('path');
 const {repoRoot,writeJson,canonicalJson,sha256,normalizeTask,loadConfig}=require('./io');
 const {classifyTask,inferSignals,SIGNAL_KEYWORDS}=require('./classify');
-const {scoreRisk,MODE_ORDER}=require('./risk');
+const {scoreRisk,MODE_ORDER,reconcileShadowSignals}=require('./risk');
 const {routeTask,laneMap}=require('./route');
 const {evaluateGates,STAGE_ORDER,REQUIREMENT_KINDS,INTERNAL_CHECKS}=require('./gates');
 const {renderContext,renderRun}=require('./render');
@@ -77,27 +77,43 @@ function compileFeatureContext(task,target,options){
 }
 function buildTask(taskInput,options={}){
   const root=options.root||repoRoot(),cfg=loadConfig(root),task=normalizeTask(taskInput),classification=classifyTask(task,cfg.taskTypes),signals=inferSignals(task);
+  const inceptionShadow=options.inception_shadow===true;
   const harness_git=probeGitRepository(root),target_repository=resolveTargetRepository(task,options.taskBaseDir),runtime_fingerprint=runtimeFingerprint(root),config_sha256=configFingerprint(cfg);
   if(classification.status!=='RESOLVED'){
     const context={status:'BLOCKED',provider:null,reason:'classification unresolved',documents:[],unresolved_links:[]};
     const gateCtx={task,type:null,classification,signals,risk:{mode:'LOW'},route:null,context,harness_git,target_repository};
     const gates=evaluateGates(cfg.gates,gateCtx,{version:1,claims:{}},{throughStage:'PRE_DESIGN'});
-    return {cfg,task,classification,signals,risk:null,route:null,context,gates,gateCtx,harness_git,target_repository,runtime_fingerprint,config_sha256};
+    return {cfg,task,classification,signals,risk:null,route:null,context,gates,gateCtx,harness_git,target_repository,runtime_fingerprint,config_sha256,...(inceptionShadow?{evaluation_mode:'PIO_SHADOW',authority_granted:false}:{})};
   }
-  const risk=scoreRisk(task,classification.type,signals,cfg.risk);
   const stage=options.stage||'PRE_DESIGN';
-  const route=routeTask(classification.type,signals,risk.mode,cfg.routing,cfg.lanes,cfg.manifest.control_roots,{stage});
+  if(!inceptionShadow){
+    const risk=scoreRisk(task,classification.type,signals,cfg.risk);
+    const route=routeTask(classification.type,signals,risk.mode,cfg.routing,cfg.lanes,cfg.manifest.control_roots,{stage});
+    let context=compileSemanticContext(root,route,cfg.manifest,semanticOptions(cfg,options));
+    const feature=compileFeatureContext(task,target_repository,options);
+    if(feature) context=feature.evidence_ready===true?{...context,feature_context:feature}:
+      {...context,status:'BLOCKED',reason:feature.code,documents:[],feature_context:feature};
+    const gateCtx={task,type:classification.type,classification,signals,risk,route,context,harness_git,target_repository};
+    const gates=evaluateGates(cfg.gates,gateCtx,{version:1,claims:{}},{throughStage:'PRE_DESIGN'});
+    return {cfg,task,classification,signals,risk,route,context,gates,gateCtx,harness_git,target_repository,runtime_fingerprint,config_sha256};
+  }
+  // Shadow-mode evaluation (PIO-NX-01..NX-04): reconcile applicability once and propagate consistently.
+  const reconciledShadow=reconcileShadowSignals(task,signals,cfg.risk);
+  const effectiveSignals=reconciledShadow.effectiveSignals;
+  const risk=scoreRisk(task,classification.type,effectiveSignals,cfg.risk,{inception_shadow:true,reconciledShadow});
+  const route=routeTask(classification.type,effectiveSignals,risk.mode,cfg.routing,cfg.lanes,cfg.manifest.control_roots,{stage,inception_shadow:true});
   let context=compileSemanticContext(root,route,cfg.manifest,semanticOptions(cfg,options));
   const feature=compileFeatureContext(task,target_repository,options);
   if(feature) context=feature.evidence_ready===true?{...context,feature_context:feature}:
     {...context,status:'BLOCKED',reason:feature.code,documents:[],feature_context:feature};
-  const gateCtx={task,type:classification.type,classification,signals,risk,route,context,harness_git,target_repository};
+  const gateCtx={task,type:classification.type,classification,signals:effectiveSignals,risk,route,context,harness_git,target_repository,evaluation_mode:'PIO_SHADOW'};
   const gates=evaluateGates(cfg.gates,gateCtx,{version:1,claims:{}},{throughStage:'PRE_DESIGN'});
-  return {cfg,task,classification,signals,risk,route,context,gates,gateCtx,harness_git,target_repository,runtime_fingerprint,config_sha256};
+  return {cfg,task,classification,signals:effectiveSignals,base_signals:signals,risk,route,context,gates,gateCtx,harness_git,target_repository,runtime_fingerprint,config_sha256,evaluation_mode:'PIO_SHADOW',authority_granted:false,shadow_applicability:reconciledShadow};
 }
 function computeRun(run){
   const task_sha256=sha256(canonicalJson(run.task)),cm=contextManifest(run.context),context_sha256=run.context.status==='RESOLVED'?sha256(canonicalJson(cm)):null;
-  const basis={harness_version:run.cfg.manifest.version,protocol_version:run.cfg.manifest.protocol_version,runtime_sha256:run.runtime_fingerprint.sha256,config_sha256:run.config_sha256,task_sha256,classification:run.classification,risk:run.risk,route:run.route&&{lanes:run.route.lanes.map(x=>x.id),deferred:(run.route.deferred_lanes||[]).map(x=>x.id),stage:run.route.evaluated_stage,signals:run.route.active_signals},semantic_provider:run.context.provider||null,context_sha256};
+  const isShadow=run.evaluation_mode==='PIO_SHADOW';
+  const basis={harness_version:run.cfg.manifest.version,protocol_version:run.cfg.manifest.protocol_version,runtime_sha256:run.runtime_fingerprint.sha256,config_sha256:run.config_sha256,task_sha256,classification:run.classification,risk:run.risk,route:run.route&&{lanes:run.route.lanes.map(x=>x.id),deferred:(run.route.deferred_lanes||[]).map(x=>x.id),stage:run.route.evaluated_stage,signals:run.route.active_signals,...(isShadow?{unknown_signals:run.route.unknown_signals||[],shadow_doctrine_root:run.route.shadow_doctrine_root||null}:{})},semantic_provider:run.context.provider||null,context_sha256,...(isShadow?{evaluation_mode:'PIO_SHADOW'}:{})};
   return {run_id:sha256(canonicalJson(basis)).slice(0,20),task_sha256,context_sha256,context_manifest:cm};
 }
 function bootstrapTask(taskInput,options={}){

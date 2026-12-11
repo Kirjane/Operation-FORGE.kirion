@@ -174,6 +174,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       issued_at: now - 5_000,
       expires_at: now + 3_600_000,
       mission_state: 'MCP_TRANSPORT_QUALIFICATION_V3',
+      constitutional_manifest_version: 1,
       authority_rules: ['Root Trust Anchor + Ed25519 public-key verification required'],
       safety_constraints: ['Zero private keys in MCP server process'],
       open_blockers: ['Kirion-Nox independent qualification pending'],
@@ -199,6 +200,15 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       fixture_root_fingerprints: [rootKp.fingerprint],
     });
 
+    const constitutionalManifest = {
+      manifest_version: 1,
+      mandatory_sources: [
+        { path: 'AGENTS.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'RULE-MCP-1', text: 'RULE-MCP-1: Never bypass anchored Ed25519 verifier.' }] },
+        { path: 'SYSTEM_BOUNDARY.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'BOUNDARY-MCP-1', text: 'BOUNDARY-MCP-1: Zero private keys in MCP.' }] },
+        { path: 'EVIDENCE_CROSSWALK.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'CROSSWALK-MCP-1', text: 'CROSSWALK-MCP-1: Fixture trust never equals operational authority.' }] },
+      ],
+      authorized_removals: [],
+    };
     const trustBundlePath = path.join(tmp, 'trust-bundle.json');
     const trustBundlePayload = {
       version: 3,
@@ -219,6 +229,9 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       ],
       repo_bindings: [buildRepoBindingCustody('Kirjane/Operation-FORGE.kirion', realRepo)],
       mission_records: [missionEnvelope],
+      constitutional_manifests: {
+        'kirjane/operation-forge.kirion': constitutionalManifest,
+      },
     };
     fs.writeFileSync(
       trustBundlePath,
@@ -230,6 +243,12 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       freshnessRefPath,
       JSON.stringify(signFreshnessReferenceFixture(trustBundlePayload, rootKp, {
         lineage_floors: { 'kirjane/operation-forge.kirion': { memory: { min_seq: 0, min_head_sha256: GENESIS_LINEAGE_SHA256 } } },
+        constitutional_pins: {
+          'kirjane/operation-forge.kirion': {
+            manifest_version: 1,
+            manifest_sha256: sha256(canonicalSerialize(constitutionalManifest)),
+          },
+        },
       }), null, 2) + '\n',
       'utf8'
     );
@@ -545,11 +564,31 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       });
       assert.equal(resOutsideRecover.isError, true);
       assert.match(resOutsideRecover.structuredContent.error, /outside PSB_HARNESS_ALLOWED_REPO_ROOTS/);
+
+      // R-02: Disallowed repository on reconstruct MUST fail closed EVEN with rebuild_index=false & include_episodic=false!
+      const resDisallowedReconstruct = await client.callTool('second_brain_memory_reconstruct', {
+        repository: 'Kirjane/Unauthorized-Repo',
+        repo_path: realRepo,
+        query: '',
+        include_episodic: false,
+        rebuild_index: false,
+      });
+      assert.equal(resDisallowedReconstruct.isError, true);
+      assert.match(resDisallowedReconstruct.structuredContent.error, /REPOSITORY_NOT_ALLOWED/);
+
+      // R-02: rebuild_from_git=true without repo_path fails closed instead of silently skipping rebuild!
+      const resRebuildNoPath = await client.callTool('second_brain_memory_recall', {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        query: 'anchored',
+        rebuild_from_git: true,
+      });
+      assert.equal(resRebuildNoPath.isError, true);
+      assert.match(resRebuildNoPath.structuredContent.error, /REPO_PATH_REQUIRED_FOR_GIT_REBUILD/);
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
 
-    // Reconstruct fresh session over live stdio + verify strict final rendered budget!
+    // Reconstruct fresh session over live stdio + verify strict final rendered budget + R-03 constitutional_rules enforcement!
     const updatedMissionPayload = { ...missionPayload, expected_head_sha: newHead };
     const updatedMissionEnv = {
       payload: updatedMissionPayload,
@@ -561,6 +600,21 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     assert.notEqual(resReconstruct.isError, true, JSON.stringify(resReconstruct));
     assert.equal(resReconstruct.structuredContent.index_rebuilt, true);
     assert.match(resReconstruct.structuredContent.compacted_context, /RULE-MCP-1: Never bypass anchored Ed25519 verifier\./);
+
+    // R-03: Omitting a verified constitutional rule in caller_obligations.constitutional_rules fails closed over live MCP!
+    const resOmitConstRule = await client.callTool('second_brain_memory_reconstruct', {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      repo_path: realRepo,
+      query: 'anchored',
+      mission_envelope_json: JSON.stringify(updatedMissionEnv),
+      caller_obligations: {
+        source_sha: newHead,
+        constitutional_rules: ['[AGENTS.md | RULE-MCP-1] RULE-MCP-1: Never bypass anchored Ed25519 verifier.'],
+      },
+      max_bytes: 16384,
+    });
+    assert.equal(resOmitConstRule.isError, true);
+    assert.match(resOmitConstRule.structuredContent.error, /OBLIGATION_OMITTED_OR_SUBSTITUTED: missing constitutional_rule/);
 
     const resBudgetFail = await client.callTool('second_brain_memory_reconstruct', {
       repository: 'Kirjane/Operation-FORGE.kirion', repo_path: realRepo, query: 'anchored', mission_envelope_json: JSON.stringify(updatedMissionEnv), max_bytes: 512,

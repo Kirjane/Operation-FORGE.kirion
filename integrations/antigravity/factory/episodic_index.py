@@ -241,8 +241,13 @@ class EpisodicIndex:
         origin_ref: str,
         created_at: str | int | float,
         superseded_by: str | None = None,
+        allowed_repositories: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Ingest a non-canonical episodic record. Refuses caller-asserted APPROVED_CANONICAL."""
+        if allowed_repositories is not None:
+            allowed_set = {str(r).lower() for r in allowed_repositories}
+            if (repository or "").lower() not in allowed_set:
+                raise ValueError("REPOSITORY_NOT_ALLOWED")
         if trust_tier == "APPROVED_CANONICAL":
             raise ValueError("CANONICAL_TRUST_ELEVATION_DENIED: callers cannot assert APPROVED_CANONICAL")
         if trust_tier not in CALLER_ALLOWED_TRUST_TIERS:
@@ -573,6 +578,7 @@ class EpisodicIndex:
         query: str,
         *,
         repository: str,
+        allowed_repositories: list[str] | set[str] | tuple[str, ...] | None = None,
         limit: int = 8,
         include_superseded: bool = False,
         after: str | int | None = None,
@@ -581,6 +587,10 @@ class EpisodicIndex:
     ) -> dict[str, Any]:
         if not REPO_RE.fullmatch(repository or ""):
             raise ValueError(f"INVALID_REPOSITORY: {repository!r}")
+        if allowed_repositories is not None:
+            allowed_set = {str(r).lower() for r in allowed_repositories}
+            if repository.lower() not in allowed_set:
+                raise ValueError("REPOSITORY_NOT_ALLOWED")
         fts_q = _safe_fts_query(query)
         after_ts = parse_time_bound(after)
         before_ts = parse_time_bound(before)

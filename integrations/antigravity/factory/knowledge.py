@@ -24,6 +24,8 @@ CONSTITUTIONAL_TARGETS = (
     "integrations/antigravity/factory/authority.py",
     "integrations/antigravity/factory/assurance.py",
     "integrations/antigravity/factory/native_boundary.py",
+    "integrations/antigravity/factory/memory_authority.py",
+    "second-brain/tools/harness/lib/memory-authority.js",
 )
 MAX_PROPOSALS_PER_SESSION = 8
 MAX_DISTILLATION_DEPTH = 1

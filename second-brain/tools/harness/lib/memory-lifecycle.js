@@ -49,6 +49,8 @@ const CONSTITUTIONAL_PATHS = [
   'integrations/antigravity/factory/authority.py',
   'integrations/antigravity/factory/assurance.py',
   'integrations/antigravity/factory/native_boundary.py',
+  'integrations/antigravity/factory/memory_authority.py',
+  'second-brain/tools/harness/lib/memory-authority.js',
 ];
 
 function isProtectedBranch(branchName) {
@@ -404,9 +406,10 @@ function proposedMemoryBootstrapContract(repository) {
   };
 }
 
-// IV-NX-03: Authenticated Prefix Checkpoint + Verified Authorized Append Transitions + Local Monotonic Floor!
+// IV-NX-03 & R-02: Authenticated Prefix Checkpoint + Verified Authorized Append Transitions + Repository Allowlist!
 function loadApprovedRepositoryMemory(repoRoot, {
   repository,
+  allowedRepositories,
   authorityVerifier,
   commitRef = null,
   includeSuperseded = false,
@@ -419,6 +422,9 @@ function loadApprovedRepositoryMemory(repoRoot, {
   const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
   const repo = String(repository || '').toLowerCase();
   if (!REPO_PATTERN.test(repo)) throw new Error('INVALID_REPOSITORY');
+  if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
+    throw new Error('REPOSITORY_NOT_ALLOWED');
+  }
 
   const { gitTop, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
   const resolvedRefRes = gitExec(gitTop, ['rev-parse', '--verify', commitRef || 'HEAD']);
@@ -1145,7 +1151,9 @@ function recoverMemoryPromotion(repoRoot, {
       throw new Error(`RECOVERY_SECURITY_STATE_UNRECONCILED: missing promotion nonce ${txPromotionNonce}`);
     }
 
-    // D-02: Accurate, verified recovery completion classification (never falsely claims COMMITTED_HEAD_SCOPED_SYNC!)
+    // D-02 & R-01: Accurate, verified recovery completion semantics:
+    // - Never report `recovered: true` or release `op_leases` while canonical working-tree sync remains pending!
+    // - Verify actual on-disk + index blob equality on BOTH committed post-SHA and uncommitted pre-SHA paths.
     let syncedPaths = [];
     let workingTreeSynced = false;
     let resolution;
@@ -1155,11 +1163,15 @@ function recoverMemoryPromotion(repoRoot, {
       }
       continuousCustody.verifyUnchanged();
       syncedPaths = syncScopedCanonicalPaths(gitTop, expectedPreSha, observedHead, g.target_record_path, normSubdir);
-      workingTreeSynced = true;
-      resolution = 'COMMITTED_HEAD_SCOPED_SYNC';
+      workingTreeSynced = verifyCommittedSubdirSynced(gitTop, observedHead, normSubdir);
+      resolution = workingTreeSynced
+        ? 'COMMITTED_HEAD_SCOPED_SYNC'
+        : 'COMMITTED_HEAD_PARTIAL_SYNC_PENDING';
     } else if (observedHead === expectedPreSha) {
-      workingTreeSynced = true;
-      resolution = 'UNCOMMITTED_PRE_STATE_PRESERVED';
+      workingTreeSynced = verifyCommittedSubdirSynced(gitTop, observedHead, normSubdir);
+      resolution = workingTreeSynced
+        ? 'UNCOMMITTED_PRE_STATE_PRESERVED'
+        : 'UNCOMMITTED_PRE_STATE_SYNC_PENDING';
     } else {
       workingTreeSynced = verifyCommittedSubdirSynced(gitTop, observedHead, normSubdir);
       resolution = workingTreeSynced
@@ -1169,18 +1181,26 @@ function recoverMemoryPromotion(repoRoot, {
 
     continuousCustody.verifyUnchanged();
     authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref, 'RECOVER_PROMOTION');
-    recoveryCompleted = true;
+    const recoveryComplete = workingTreeSynced === true;
+    if (!recoveryComplete) {
+      // Retain op_leases row (op='RECOVER', tx_id=g.tx_id) until follow-up SYNC completes working-tree alignment!
+      recoveryStateTouched = true;
+    }
+    recoveryCompleted = recoveryComplete;
 
     return {
-      recovered: true,
+      recovered: recoveryComplete,
+      recovery_complete: recoveryComplete,
+      sync_pending: !workingTreeSynced,
       security_state_reconciled: true,
       working_tree_synced: workingTreeSynced,
+      lease_released: recoveryComplete,
       reconciled_promotion_nonces: reconcileRes.reconciled_nonces,
       resumed_from_op: lease.resumedFromOp,
       tx_id: g.tx_id,
       resolution,
       observed_head: observedHead,
-      abandoned_lock_cleared: lease.abandonedLockCleared,
+      abandoned_lock_cleared: lease.abandonedLockCleared && recoveryComplete,
       scoped_temp_index_cleared: scopedTempIndexCleared,
       synced_paths: syncedPaths,
       unrelated_worktree_untouched: true,

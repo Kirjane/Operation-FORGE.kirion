@@ -31,6 +31,12 @@ const featureContextHost=hostFromEnvironment();
 function allowedMemoryRepositories(){
   return (process.env.PSB_MEMORY_ALLOWED_REPOSITORIES||'').split(',').map(x=>x.trim()).filter(Boolean);
 }
+function assertAllowedMemoryRepository(repository){
+  const repo=String(repository||'').toLowerCase();
+  const allowed=allowedMemoryRepositories();
+  if(!allowed.length||!allowed.some(r=>r.toLowerCase()===repo)) throw new Error('REPOSITORY_NOT_ALLOWED');
+  return allowed;
+}
 function activeMemoryAuthorityVerifier(){
   return memoryAuthorityFromEnvironment(process.env,{stateDirectory:defaultStateDirectory()});
 }
@@ -140,10 +146,11 @@ function createHarnessServer(){
   }));
 
   server.registerTool('second_brain_memory_recall',{title:'Second Brain Institutional & Episodic Memory Recall',description:'Search repo-scoped approved Git memory and the rebuildable local episodic index. Rebuilding canonical Git memory requires an Ed25519 public trust bundle (zero optional verification bypass). Caller-asserted APPROVED_CANONICAL on episodes is denied.',inputSchema:z.strictObject({repository:z.string().max(200),query:z.string().min(1).max(500),repo_path:z.string().max(500).optional(),rebuild_from_git:z.boolean().default(false),ingest_episode:z.strictObject({record_id:z.string().max(64).optional(),subject_key:z.string().max(128).optional(),kind:z.string().max(64).optional(),title:z.string().min(1).max(400),body:z.string().min(1).max(8000),trust_tier:z.enum(['VERIFIED_EPISODE','UNVERIFIED_EPISODE','AUTOMATED_NOISE']).default('UNVERIFIED_EPISODE'),source_kind:z.string().max(64).default('session_summary'),candidate_sha:z.string().length(40),origin_ref:z.string().max(500).optional(),created_at:z.string().max(40).optional()}).optional(),limit:z.number().int().min(1).max(32).default(8),include_superseded:z.boolean().default(false),after:z.string().max(40).optional(),before:z.string().max(40).optional(),max_excerpt_chars:z.number().int().min(80).max(2000).default(600)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
-    const allowedRepositories=allowedMemoryRepositories();
+    const allowedRepositories=assertAllowedMemoryRepository(args.repository);
     const stateDirectory=defaultStateDirectory();
     const authorityVerifier=activeMemoryAuthorityVerifier();
     let rebuild=null;
+    if(args.rebuild_from_git&&!args.repo_path) throw new Error('REPO_PATH_REQUIRED_FOR_GIT_REBUILD');
     if(args.repo_path) assertAllowedRepoPath(args.repo_path);
     if(args.rebuild_from_git&&args.repo_path){
       rebuild=rebuildFromGitMemory(args.repo_path,{repository:args.repository,authorityVerifier,allowedRepositories,stateDirectory});
@@ -156,15 +163,17 @@ function createHarnessServer(){
     return output({rebuild,ingested,search},`Memory recall (${search.repository}): ${search.hit_count} hit(s); authoritative_git_outranks_memory=true.`);
   }));
 
-  server.registerTool('second_brain_memory_reconstruct',{title:'Second Brain Fresh-Session Memory Reconstruction',description:'Reconstruct a fresh engineering session from Ed25519-verified Git memory and authority-derived obligations. Signed mission input must be supplied as strict raw serialized JSON (mission_envelope_json).',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),query:z.string().max(500).default(''),max_bytes:z.number().int().min(512).max(262144).default(12288),include_episodic:z.boolean().default(true),rebuild_index:z.boolean().default(true),mission_envelope_json:z.string().max(65536).optional(),caller_obligations:z.strictObject({authority_rules:z.array(z.string().min(1)).max(32).optional(),mission_state:z.string().min(1).max(1000).optional(),source_sha:z.string().length(40).optional(),safety_constraints:z.array(z.string().min(1)).max(32).optional(),open_blockers:z.array(z.string().min(1)).max(64).optional(),acceptance_obligations:z.array(z.string().min(1)).max(64).optional(),evidence_links:z.array(z.string().min(1)).max(64).optional()}).optional(),operator_preferences:z.record(z.string(),z.string().max(200)).optional()}),annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+  server.registerTool('second_brain_memory_reconstruct',{title:'Second Brain Fresh-Session Memory Reconstruction',description:'Reconstruct a fresh engineering session from Ed25519-verified Git memory and authority-derived obligations. Signed mission input must be supplied as strict raw serialized JSON (mission_envelope_json).',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),query:z.string().max(500).default(''),max_bytes:z.number().int().min(512).max(262144).default(12288),include_episodic:z.boolean().default(true),rebuild_index:z.boolean().default(true),mission_envelope_json:z.string().max(65536).optional(),caller_obligations:z.strictObject({constitutional_rules:z.array(z.string().min(1)).max(64).optional(),authority_rules:z.array(z.string().min(1)).max(32).optional(),mission_state:z.string().min(1).max(1000).optional(),source_sha:z.string().length(40).optional(),safety_constraints:z.array(z.string().min(1)).max(32).optional(),open_blockers:z.array(z.string().min(1)).max(64).optional(),acceptance_obligations:z.array(z.string().min(1)).max(64).optional(),evidence_links:z.array(z.string().min(1)).max(64).optional()}).optional(),operator_preferences:z.record(z.string(),z.string().max(200)).optional()}),annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
+    const allowedRepositories=assertAllowedMemoryRepository(args.repository);
     assertAllowedRepoPath(args.repo_path);
     const missionEnvelope=parseStrictEnvelopeJson(args.mission_envelope_json,'mission_envelope');
     const authorityVerifier=activeMemoryAuthorityVerifier();
-    const r=reconstructFreshSessionContext({repoRoot:args.repo_path,repository:args.repository,authorityVerifier,missionEnvelope,allowedRepositories:allowedMemoryRepositories(),stateDirectory:defaultStateDirectory(),query:args.query,callerSuppliedObligations:args.caller_obligations||null,maxBytes:args.max_bytes,includeEpisodic:args.include_episodic,rebuildIndex:args.rebuild_index,operatorPreferences:args.operator_preferences||null});
+    const r=reconstructFreshSessionContext({repoRoot:args.repo_path,repository:args.repository,authorityVerifier,missionEnvelope,allowedRepositories,stateDirectory:defaultStateDirectory(),query:args.query,callerSuppliedObligations:args.caller_obligations||null,maxBytes:args.max_bytes,includeEpisodic:args.include_episodic,rebuildIndex:args.rebuild_index,operatorPreferences:args.operator_preferences||null});
     return output(r,`Reconstructed ${r.repository}: approved=${r.approved_records_loaded}, trust_mode=${r.trust_mode}, obligations_authority_verified=${r.manifest.obligations_authority_verified}.`);
   }));
 
   server.registerTool('second_brain_memory_promote',{title:'Second Brain Authorized Atomic Git Memory Promotion',description:'Atomically promote a server-stored handback candidate into an immutable Git tree via `git update-ref --stdin` CAS. Signed grant and attestation envelopes must be supplied exclusively as strict raw serialized JSON (grant_envelope_json, attestation_envelope_json).',inputSchema:z.strictObject({candidate_id:z.string().regex(/^handback-[a-f0-9]{32}$/),repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_base_sha:z.string().length(40),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),grant_envelope_json:z.string().max(65536),attestation_envelope_json:z.string().max(65536)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+    const allowedRepositories=assertAllowedMemoryRepository(args.repository);
     assertAllowedRepoPath(args.repo_path);
     const grantEnvelope=parseStrictEnvelopeJson(args.grant_envelope_json,'grant_envelope',{required:true});
     const attestationEnvelope=parseStrictEnvelopeJson(args.attestation_envelope_json,'attestation_envelope',{required:true});
@@ -172,20 +181,22 @@ function createHarnessServer(){
     if(!authorityVerifier) throw new Error('TRUST_BUNDLE_UNAVAILABLE');
     const storedCandidate=loadStoredHandbackCandidate(args.candidate_id,{stateDirectory:defaultStateDirectory()});
     if(storedCandidate.source.repository!==args.repository.toLowerCase()) throw new Error('CANDIDATE_REPOSITORY_MISMATCH');
-    const r=promoteMemoryCandidate(storedCandidate,{repoRoot:args.repo_path,allowedRepositories:allowedMemoryRepositories(),expectedBaseSha:args.expected_base_sha,grantEnvelope,attestationEnvelope,authorityVerifier,targetSubdir:args.target_subdir});
+    const r=promoteMemoryCandidate(storedCandidate,{repoRoot:args.repo_path,allowedRepositories,expectedBaseSha:args.expected_base_sha,grantEnvelope,attestationEnvelope,authorityVerifier,targetSubdir:args.target_subdir});
     return output(r,r.promoted?`Promoted ${r.record.id} atomically at commit ${r.commit_sha} (trust_mode=${r.trust_mode}).`:`Promotion blocked: ${r.status}.`);
   }));
 
   server.registerTool('second_brain_memory_recover',{title:'Second Brain Authorized Transaction-Scoped Memory Recovery',description:'Recover abandoned locks or path-scoped canonical files after an interrupted promotion without touching unrelated engineering work. Signed recovery grant must be supplied exclusively as strict raw serialized JSON (recovery_grant_envelope_json).',inputSchema:z.strictObject({repository:z.string().max(200),repo_path:z.string().min(1).max(500),expected_pre_sha:z.string().length(40),expected_post_sha:z.string().length(40),expected_tx_id:z.string().min(8).max(128).optional(),target_subdir:z.enum(['memory','memory/institutional']).default('memory'),recovery_grant_envelope_json:z.string().max(65536)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false}},toolHandler(async args=>{
+    const allowedRepositories=assertAllowedMemoryRepository(args.repository);
     assertAllowedRepoPath(args.repo_path);
     const recoveryGrantEnvelope=parseStrictEnvelopeJson(args.recovery_grant_envelope_json,'recovery_grant_envelope',{required:true});
     const authorityVerifier=activeMemoryAuthorityVerifier();
-    const r=recoverMemoryPromotion(args.repo_path,{repository:args.repository,allowedRepositories:allowedMemoryRepositories(),authorityVerifier,recoveryGrantEnvelope,expectedPreSha:args.expected_pre_sha,expectedPostSha:args.expected_post_sha,expectedTxId:args.expected_tx_id||null,targetSubdir:args.target_subdir});
-    return output(r,`Memory recovery (${args.repository}): resolution=${r.resolution}, observed_head=${r.observed_head}, security_state_reconciled=${r.security_state_reconciled}.`);
+    const r=recoverMemoryPromotion(args.repo_path,{repository:args.repository,allowedRepositories,authorityVerifier,recoveryGrantEnvelope,expectedPreSha:args.expected_pre_sha,expectedPostSha:args.expected_post_sha,expectedTxId:args.expected_tx_id||null,targetSubdir:args.target_subdir});
+    return output(r,`Memory recovery (${args.repository}): resolution=${r.resolution}, observed_head=${r.observed_head}, recovered=${r.recovered}, working_tree_synced=${r.working_tree_synced}, sync_pending=${r.sync_pending}, security_state_reconciled=${r.security_state_reconciled}.`);
   }));
 
   server.registerTool('second_brain_experience_distill',{title:'Second Brain Session Experience Distillation',description:'Evaluate bounded session observations against known lessons and emit review-only lesson proposals or an explicit NO_LESSON_EXTRACTED receipt. Never mutates canonical memory or doctrine and blocks recursive distillation.',inputSchema:z.strictObject({session_id:z.string().min(1).max(128),mission_id:z.string().min(1).max(128),repository:z.string().min(1).max(200),observed_sha:z.string().length(40),author_id:z.string().min(1).max(128),source_kind:z.string().max(64).default('engineering_session'),distillation_depth:z.number().int().min(0).max(4).default(0),known_lesson_fingerprints:z.array(z.string().max(64)).max(256).default([]),max_proposals:z.number().int().min(1).max(8).default(8),observations:z.array(z.strictObject({failure_signature:z.string().min(1).max(500),root_cause:z.string().min(1).max(2000),applicability:z.string().max(1000).optional(),counterexample:z.string().max(1000).optional(),proposed_guidance:z.string().min(1).max(2000),discriminating_test_name:z.string().min(1).max(200),target_skill_name:z.string().max(128).optional(),target_path:z.string().max(300).optional(),evidence_refs:z.array(z.string().max(300)).max(16).optional()})).max(32)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}},toolHandler(async args=>{
-    const r=distillSessionExperience(args,{stateDirectory:defaultStateDirectory(),allowedRepositories:allowedMemoryRepositories()});
+    const allowedRepositories=assertAllowedMemoryRepository(args.repository);
+    const r=distillSessionExperience(args,{stateDirectory:defaultStateDirectory(),allowedRepositories});
     return output(r,`Experience distillation ${r.receipt.receipt_id}: outcome=${r.receipt.outcome}, proposals=${r.receipt.proposals_emitted}, canonical_memory_mutated=false.`);
   }));
 

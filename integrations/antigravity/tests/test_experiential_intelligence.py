@@ -325,7 +325,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         idx = EpisodicIndex(self.tmp / "ep.sqlite")
         state_dir = self.tmp / "ledger-state"
 
-        # D-05: allowed_repositories enforcement parity in Python EpisodicIndex
+        # D-05 & R-02: allowed_repositories enforcement parity across rebuild, ingest, and search in Python EpisodicIndex
         with self.assertRaisesRegex(ValueError, "REPOSITORY_NOT_ALLOWED"):
             idx.rebuild_from_git_memory(
                 repo,
@@ -335,6 +335,56 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 allowed_repositories=["Kirjane/Other-Repo"],
                 state_dir=state_dir,
                 allow_fixture_trust=True,
+            )
+        with self.assertRaisesRegex(ValueError, "REPOSITORY_NOT_ALLOWED"):
+            idx.ingest_record(
+                record_id="ep-r02-denied",
+                repository="Kirjane/Operation-FORGE.kirion",
+                subject_key="r02:test",
+                kind="SESSION_EPISODE",
+                title="R02 denied",
+                body="Must fail disallowed repo",
+                trust_tier="UNVERIFIED_EPISODE",
+                source_kind="session_summary",
+                status="ACTIVE",
+                candidate_sha=base_sha,
+                origin_ref="host",
+                created_at="2026-12-11T00:00:00Z",
+                allowed_repositories=["Kirjane/Other-Repo"],
+            )
+        with self.assertRaisesRegex(ValueError, "REPOSITORY_NOT_ALLOWED"):
+            idx.search(
+                "Anchored",
+                repository="Kirjane/Operation-FORGE.kirion",
+                allowed_repositories=["Kirjane/Other-Repo"],
+            )
+
+        # R-03: Python MemoryAuthorityVerifier parity — freshness constitutional pin without manifest fails closed!
+        pin_no_m_ref = self.tmp / "py-pin-no-manifest.json"
+        pin_no_m_ref.write_text(
+            json.dumps(sign_freshness_reference_fixture(
+                bundle_payload,
+                self.root_priv,
+                overrides={
+                    "lineage_floors": {"kirjane/operation-forge.kirion": {"memory": {"min_seq": 1, "min_head_sha256": next_head}}},
+                    "constitutional_pins": {"kirjane/operation-forge.kirion": {"manifest_version": 1, "manifest_sha256": "a" * 64}},
+                },
+            ), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        v_pin_check = MemoryAuthorityVerifier(
+            root_trust_anchor_path=anchor_path,
+            trust_bundle_path=bundle_path,
+            freshness_reference_path=pin_no_m_ref,
+            state_dir=self.tmp / "py-r03-state",
+            allow_fixture_trust=True,
+        )
+        loaded_for_pin = v_pin_check.load_verified_trust_bundle()
+        with self.assertRaisesRegex(ValueError, "CONSTITUTIONAL_MANIFEST_REQUIRED_BY_FRESHNESS_PIN"):
+            v_pin_check.get_external_constitutional_pin(
+                loaded_for_pin,
+                "Kirjane/Operation-FORGE.kirion",
+                has_protected_manifest=False,
             )
 
         # Offline rebuild without external freshness reference passes as HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS

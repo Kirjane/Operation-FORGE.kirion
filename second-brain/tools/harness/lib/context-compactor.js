@@ -78,15 +78,72 @@ function validateObligationShape(obligations) {
   };
 }
 
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const ALLOWED_APPLICABILITY_KEYS = new Set(['repositories', 'branches', 'all_repositories']);
+
+function assertAllowedRepoScope(repository, allowedRepositories) {
+  const repo = String(repository || '').toLowerCase();
+  if (!REPO_PATTERN.test(repo)) {
+    throw new Error('INVALID_REPOSITORY');
+  }
+  if (Array.isArray(allowedRepositories) && !allowedRepositories.some(r => String(r).toLowerCase() === repo)) {
+    throw new Error('REPOSITORY_NOT_ALLOWED');
+  }
+  return repo;
+}
+
+function evaluateRuleApplicability(applicability, { repository, branch, ruleId, sourcePath }) {
+  if (applicability === undefined) return true;
+  if (typeof applicability === 'string') {
+    if (!applicability.trim()) {
+      throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+    }
+    return true;
+  }
+  if (!applicability || typeof applicability !== 'object' || Array.isArray(applicability)) {
+    throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+  }
+  const keys = Object.keys(applicability);
+  if (keys.length === 0) {
+    throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+  }
+  for (const k of keys) {
+    if (!ALLOWED_APPLICABILITY_KEYS.has(k)) {
+      throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: unknown key ${k} on ${ruleId} in ${sourcePath}`);
+    }
+  }
+  if (applicability.all_repositories !== undefined && typeof applicability.all_repositories !== 'boolean') {
+    throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+  }
+  if (applicability.repositories !== undefined) {
+    if (!Array.isArray(applicability.repositories) || applicability.repositories.length === 0) {
+      throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+    }
+    const repoMatch = applicability.repositories.some(
+      r => String(r).toLowerCase() === String(repository).toLowerCase()
+    );
+    if (!repoMatch) return false;
+  }
+  if (applicability.branches !== undefined) {
+    if (!Array.isArray(applicability.branches) || applicability.branches.length === 0) {
+      throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${ruleId} in ${sourcePath}`);
+    }
+    if (!applicability.branches.includes(branch)) return false;
+  }
+  return true;
+}
+
 function deriveAuthoritativeObligations({
   repoRoot,
   repository,
+  allowedRepositories,
   authorityVerifier,
   missionEnvelope = null,
   approvedRecords = [],
   callerSuppliedObligations = null,
   snapshotSha = null,
 }) {
+  assertAllowedRepoScope(repository, allowedRepositories);
   if (!authorityVerifier || typeof authorityVerifier.verifySignedMissionRecord !== 'function') {
     throw new Error('TRUST_BUNDLE_UNAVAILABLE: cannot derive authoritative obligations');
   }
@@ -114,11 +171,22 @@ function deriveAuthoritativeObligations({
   }
   const pinnedByPath = new Map();
   for (const s of sources) {
-    if (s && typeof s.path === 'string') pinnedByPath.set(s.path, s);
+    if (!s || typeof s.path !== 'string' || !s.path.trim()) {
+      throw new Error('CONSTITUTIONAL_SOURCE_PATH_INVALID');
+    }
+    if (pinnedByPath.has(s.path)) {
+      throw new Error(`CONSTITUTIONAL_SOURCE_DUPLICATE_PATH: ${s.path}`);
+    }
+    pinnedByPath.set(s.path, s);
   }
 
   const protectedManifest = typeof authorityVerifier.getConstitutionalManifest === 'function'
     ? authorityVerifier.getConstitutionalManifest(repository)
+    : null;
+
+  // R-03: Enforce external freshness constitutional pin unconditionally (even when protectedManifest is omitted!)
+  const extConstPin = typeof authorityVerifier.getExternalConstitutionalPin === 'function'
+    ? authorityVerifier.getExternalConstitutionalPin(repository, { hasProtectedManifest: Boolean(protectedManifest) })
     : null;
 
   const authorizedRemovalMap = new Map();
@@ -138,9 +206,6 @@ function deriveAuthoritativeObligations({
         `CONSTITUTIONAL_MANIFEST_VERSION_MISMATCH: mission=${mission.constitutional_manifest_version} manifest=${protectedManifest.manifest_version}`
       );
     }
-    const extConstPin = typeof authorityVerifier.getExternalConstitutionalPin === 'function'
-      ? authorityVerifier.getExternalConstitutionalPin(repository)
-      : null;
     if (extConstPin) {
       if (
         extConstPin.manifest_version !== protectedManifest.manifest_version ||
@@ -156,6 +221,9 @@ function deriveAuthoritativeObligations({
     for (const ms of activeSources) {
       if (!ms || typeof ms.path !== 'string' || !ms.path.trim()) {
         throw new Error('CONSTITUTIONAL_MANIFEST_ENTRY_INVALID');
+      }
+      if (declaredSourcePaths.has(ms.path)) {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_DUPLICATE_PATH: ${ms.path}`);
       }
       declaredSourcePaths.add(ms.path);
       const st = ms.status ?? 'ACTIVE';
@@ -177,6 +245,9 @@ function deriveAuthoritativeObligations({
       }
       if (!declaredSourcePaths.has(rem.path)) {
         throw new Error(`CONSTITUTIONAL_REMOVAL_UNKNOWN_SOURCE: ${rem.path}`);
+      }
+      if (authorizedRemovalMap.has(rem.path)) {
+        throw new Error(`CONSTITUTIONAL_REMOVAL_DUPLICATE_PATH: ${rem.path}`);
       }
       authorizedRemovalMap.set(rem.path, rem);
     }
@@ -240,11 +311,17 @@ function deriveAuthoritativeObligations({
     if (!pin || typeof pin.path !== 'string' || !pin.path || pin.path.includes('..') || pin.path.includes('\\')) {
       throw new Error('CONSTITUTIONAL_SOURCE_PATH_INVALID');
     }
+    if (authorizedRemovalMap.has(pin.path)) {
+      throw new Error(`CONSTITUTIONAL_REMOVED_SOURCE_PINNED: ${pin.path}`);
+    }
+    if (typeof pin.expected_blob_sha !== 'string' || !SHA_PATTERN.test(pin.expected_blob_sha)) {
+      throw new Error(`CONSTITUTIONAL_SOURCE_BLOB_SHA_REQUIRED: ${pin.path}`);
+    }
     const blobIdRes = gitExec(gitTop, ['rev-parse', '--verify', `${observedHead}:${pin.path}`]);
     if (!blobIdRes.ok || !SHA_PATTERN.test(blobIdRes.stdout)) {
       throw new Error(`CONSTITUTIONAL_SOURCE_MISSING_IN_COMMIT: ${pin.path}`);
     }
-    if (pin.expected_blob_sha && blobIdRes.stdout !== pin.expected_blob_sha) {
+    if (blobIdRes.stdout !== pin.expected_blob_sha) {
       throw new Error(`CONSTITUTIONAL_SOURCE_TAMPERED: blob SHA mismatch for ${pin.path}`);
     }
     const blobRes = gitExec(gitTop, ['cat-file', 'blob', blobIdRes.stdout]);
@@ -272,21 +349,8 @@ function deriveAuthoritativeObligations({
         if (!mrId || !mrText || !content.includes(mrText)) {
           throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: ${mrId} in ${pin.path}`);
         }
-        if (mr.applicability !== undefined) {
-          if (typeof mr.applicability === 'string') {
-            if (!mr.applicability.trim()) {
-              throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${mrId} in ${pin.path}`);
-            }
-          } else if (mr.applicability && typeof mr.applicability === 'object' && !Array.isArray(mr.applicability)) {
-            if (Array.isArray(mr.applicability.repositories)) {
-              const applies = mr.applicability.repositories.some(
-                r => String(r).toLowerCase() === String(repository).toLowerCase()
-              );
-              if (!applies) continue;
-            }
-          } else {
-            throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${mrId} in ${pin.path}`);
-          }
+        if (!evaluateRuleApplicability(mr.applicability, { repository, branch: observedBranch, ruleId: mrId, sourcePath: pin.path })) {
+          continue;
         }
         manifestRuleTexts.add(mrText);
         verifiedConstitutionalRules.push(`[${pin.path} | ${mrId}] ${mrText}`);
@@ -327,6 +391,9 @@ function deriveAuthoritativeObligations({
       const mrText = String(mr.text || '').trim();
       if (!mrId || !mrText) {
         throw new Error(`CONSTITUTIONAL_TRANSITION_RULE_INVALID: ${remSrc.path}`);
+      }
+      if (!evaluateRuleApplicability(mr.applicability, { repository, branch: observedBranch, ruleId: mrId, sourcePath: remSrc.path })) {
+        continue;
       }
       if (retiredSet.has(mrId)) continue;
       if (!rem.superseded_by) {
@@ -386,6 +453,7 @@ function deriveAuthoritativeObligations({
         }
       }
     };
+    checkSet(callerSuppliedObligations.constitutional_rules, verifiedConstitutionalRules, 'constitutional_rule');
     checkSet(callerSuppliedObligations.authority_rules, mission.authority_rules, 'authority_rule');
     checkSet(callerSuppliedObligations.safety_constraints, mission.safety_constraints, 'safety_constraint');
     checkSet(callerSuppliedObligations.open_blockers, derivedBlockers, 'open_blocker');
@@ -635,6 +703,7 @@ function reconstructFreshSessionContext({
   rebuildIndex = true,
   operatorPreferences = null,
 }) {
+  assertAllowedRepoScope(repository, allowedRepositories);
   if (!authorityVerifier) {
     throw new Error('TRUST_BUNDLE_UNAVAILABLE: fresh-session reconstruction requires public Ed25519 trust bundle');
   }
@@ -648,6 +717,7 @@ function reconstructFreshSessionContext({
 
   const approved = loadApprovedRepositoryMemory(repoRoot, {
     repository,
+    allowedRepositories,
     authorityVerifier,
     commitRef: snapshotSha,
     includeSuperseded: false,
@@ -657,6 +727,7 @@ function reconstructFreshSessionContext({
   const derived = deriveAuthoritativeObligations({
     repoRoot,
     repository,
+    allowedRepositories,
     authorityVerifier,
     missionEnvelope,
     approvedRecords: approved.records,

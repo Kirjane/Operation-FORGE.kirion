@@ -592,6 +592,47 @@ class MemoryAuthorityVerifier:
             raise ValueError(f"EXTERNAL_FRESHNESS_LINEAGE_FLOOR_REQUIRED: repo={repository.lower()} subdir={target_subdir}")
         return {"min_seq": f["min_seq"], "min_head_sha256": f["min_head_sha256"]}
 
+    def get_constitutional_manifest(self, bundle: dict[str, Any], repository: str) -> dict[str, Any] | None:
+        manifests = bundle.get("constitutional_manifests")
+        if not isinstance(manifests, dict):
+            return None
+        m = manifests.get(repository.lower())
+        return m if isinstance(m, dict) else None
+
+    def get_external_constitutional_pin(
+        self,
+        bundle: dict[str, Any],
+        repository: str,
+        *,
+        require_when_external_fresh: bool = False,
+        has_protected_manifest: bool = True,
+    ) -> dict[str, Any] | None:
+        ext = bundle.get("_external_freshness")
+        repo_l = repository.lower()
+        must_require = require_when_external_fresh or bundle.get("_require_external_freshness_for_read") is True
+        if ext is None:
+            if must_require:
+                raise ValueError(f"EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo={repo_l}")
+            return None
+        raw_pins = ext.get("constitutional_pins")
+        has_entry = isinstance(raw_pins, dict) and repo_l in raw_pins
+        if not has_protected_manifest:
+            if has_entry:
+                raise ValueError(f"CONSTITUTIONAL_MANIFEST_REQUIRED_BY_FRESHNESS_PIN: repo={repo_l}")
+            if must_require:
+                raise ValueError(f"CONSTITUTIONAL_MANIFEST_REQUIRED_FOR_OPERATIONAL_TRUST: repo={repo_l}")
+            return None
+        p = raw_pins[repo_l] if has_entry else None
+        if (
+            not isinstance(p, dict)
+            or type(p.get("manifest_version")) is not int
+            or p["manifest_version"] < 1
+            or not isinstance(p.get("manifest_sha256"), str)
+            or not HEX64_RE.fullmatch(p["manifest_sha256"])
+        ):
+            raise ValueError(f"EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo={repo_l}")
+        return dict(p)
+
     def verify_canonical_record_certificate(
         self,
         bundle: dict[str, Any],

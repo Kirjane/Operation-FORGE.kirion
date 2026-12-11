@@ -1324,19 +1324,29 @@ function createMemoryAuthorityVerifier({
     return Object.freeze({ min_seq: f.min_seq, min_head_sha256: f.min_head_sha256 });
   }
 
-  function getExternalConstitutionalPin(repository, { requireWhenExternalFresh = false } = {}) {
+  function getExternalConstitutionalPin(repository, { requireWhenExternalFresh = false, hasProtectedManifest = true } = {}) {
     const bundle = loadVerifiedTrustBundle();
     const ext = bundle._external_freshness;
+    const repoLower = String(repository || '').toLowerCase();
     const mustRequire = requireWhenExternalFresh || bundle._require_external_freshness_for_read === true;
     if (!ext) {
       if (mustRequire) {
-        throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${String(repository || '').toLowerCase()}`);
+        throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${repoLower}`);
       }
       return null;
     }
-    const p = ext.constitutional_pins && typeof ext.constitutional_pins === 'object'
-      ? ext.constitutional_pins[String(repository || '').toLowerCase()]
-      : null;
+    const rawPins = ext.constitutional_pins;
+    const hasEntry = Boolean(rawPins && typeof rawPins === 'object' && Object.prototype.hasOwnProperty.call(rawPins, repoLower));
+    if (!hasProtectedManifest) {
+      if (hasEntry) {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_REQUIRED_BY_FRESHNESS_PIN: repo=${repoLower}`);
+      }
+      if (mustRequire) {
+        throw new Error(`CONSTITUTIONAL_MANIFEST_REQUIRED_FOR_OPERATIONAL_TRUST: repo=${repoLower}`);
+      }
+      return null;
+    }
+    const p = hasEntry ? rawPins[repoLower] : null;
     if (
       !p ||
       typeof p !== 'object' ||
@@ -1345,7 +1355,7 @@ function createMemoryAuthorityVerifier({
       typeof p.manifest_sha256 !== 'string' ||
       !HEX64.test(p.manifest_sha256)
     ) {
-      throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${String(repository || '').toLowerCase()}`);
+      throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${repoLower}`);
     }
     return Object.freeze({ ...p });
   }

@@ -163,7 +163,18 @@ class ReplayLedger:
                     pass
             raise ValueError(f"REPLAY_LEDGER_CORRUPT: {exc}") from exc
 
+        init_tx = False
         try:
+            init_deadline = time.monotonic() + 5.0
+            while not init_tx:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    init_tx = True
+                except sqlite3.OperationalError as exc:
+                    if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or time.monotonic() > init_deadline:
+                        raise
+                    time.sleep(0.015)
+
             if existed:
                 existing_tables = {
                     r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -176,46 +187,21 @@ class ReplayLedger:
                     if ver is None or ver[0] != SCHEMA_VERSION:
                         raise ValueError(f"unexpected schema_version={ver[0] if ver else 'missing'}")
 
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS ledger_meta (
-                  key TEXT PRIMARY KEY,
-                  value TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS policy_revisions (
-                  epoch INTEGER PRIMARY KEY,
-                  policy_digest_sha256 TEXT NOT NULL UNIQUE,
-                  recorded_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS consumed_nonces (
-                  nonce TEXT PRIMARY KEY,
-                  grant_ref TEXT NOT NULL,
-                  effect TEXT NOT NULL,
-                  consumed_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS lineage_floors (
-                  repository TEXT NOT NULL,
-                  target_subdir TEXT NOT NULL,
-                  seq INTEGER NOT NULL,
-                  head_sha256 TEXT NOT NULL,
-                  updated_at TEXT NOT NULL,
-                  PRIMARY KEY (repository, target_subdir)
-                );
-                CREATE TABLE IF NOT EXISTS op_leases (
-                  repo_key TEXT PRIMARY KEY,
-                  tx_id TEXT NOT NULL,
-                  op TEXT NOT NULL,
-                  owner_token TEXT NOT NULL,
-                  holder_pid INTEGER NOT NULL,
-                  started_at TEXT NOT NULL
-                );
-                """
-            )
+            for ddl in (
+                "CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS policy_revisions (epoch INTEGER PRIMARY KEY, policy_digest_sha256 TEXT NOT NULL UNIQUE, recorded_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS consumed_nonces (nonce TEXT PRIMARY KEY, grant_ref TEXT NOT NULL, effect TEXT NOT NULL, consumed_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS lineage_floors (repository TEXT NOT NULL, target_subdir TEXT NOT NULL, seq INTEGER NOT NULL, head_sha256 TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (repository, target_subdir))",
+                "CREATE TABLE IF NOT EXISTS op_leases (repo_key TEXT PRIMARY KEY, tx_id TEXT NOT NULL, op TEXT NOT NULL, owner_token TEXT NOT NULL, holder_pid INTEGER NOT NULL, started_at TEXT NOT NULL)",
+            ):
+                conn.execute(ddl)
             conn.execute("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
             conn.execute(
                 "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)",
                 ("PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",),
             )
+            conn.execute("COMMIT;")
+            init_tx = False
             if os.name != "nt":
                 for suffix in ("", "-wal", "-shm"):
                     fp = Path(f"{self.db_path}{suffix}")
@@ -226,6 +212,11 @@ class ReplayLedger:
                         pass
             return conn
         except Exception as exc:
+            if init_tx:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
             try:
                 conn.close()
             except Exception:

@@ -2496,7 +2496,9 @@ promoteMemoryCandidate(job.candidate, { repoRoot: job.repoDir, allowedRepositori
     pChild.kill('SIGKILL');
     await exitP02;
 
-    // D-02: CLEANUP_ABANDONED_LOCK when working tree is NOT synced MUST report COMMITTED_HEAD_LOCK_CLEARED_SYNC_PENDING & working_tree_synced=false!
+    // D-02 & R-01: CLEANUP_ABANDONED_LOCK when working tree is NOT synced MUST report
+    // COMMITTED_HEAD_LOCK_CLEARED_SYNC_PENDING, working_tree_synced=false, recovered=false, sync_pending=true,
+    // AND retain op_leases so subsequent PROMOTE stays blocked until SYNC finishes!
     const cleanupGrant = signRecoveryGrant(fixture, {
       expectedPreSha: head0,
       expectedPostSha: md02.new_commit,
@@ -2514,9 +2516,41 @@ promoteMemoryCandidate(job.candidate, { repoRoot: job.repoDir, allowedRepositori
     });
     assert.equal(cleanupRes.resolution, 'COMMITTED_HEAD_LOCK_CLEARED_SYNC_PENDING');
     assert.equal(cleanupRes.working_tree_synced, false);
+    assert.equal(cleanupRes.recovered, false);
+    assert.equal(cleanupRes.recovery_complete, false);
+    assert.equal(cleanupRes.sync_pending, true);
+    assert.equal(cleanupRes.lease_released, false);
     assert.deepEqual(cleanupRes.synced_paths, []);
 
-    // Now sync via SYNC_SCOPED_RECORD_AND_INDEX -> COMMITTED_HEAD_SCOPED_SYNC & working_tree_synced=true!
+    // While sync_pending=true, a new PROMOTE MUST remain blocked by retained op_leases!
+    const capBlocked = captureSignedCandidate(fixture, d07State, {
+      comment: '9002',
+      candidate_sha: md02.new_commit,
+      subject_key: 'forge:r01-blocked-by-pending-sync',
+      records: [{ kind: 'DECISION', text: 'Must fail while sync_pending lease is retained.' }],
+    });
+    const prevHeadAfter02 = loadApprovedRepositoryMemory(repoDir, {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      authorityVerifier: vD07,
+    }).lineage_head_sha256;
+    const signedBlocked = signPromotionBundle(fixture, {
+      candidate: capBlocked.candidate,
+      expectedBaseSha: md02.new_commit,
+      prevLineageHeadSha256: prevHeadAfter02,
+    });
+    assert.throws(
+      () => promoteMemoryCandidate(capBlocked.candidate, {
+        repoRoot: repoDir,
+        allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+        expectedBaseSha: md02.new_commit,
+        grantEnvelope: signedBlocked.grantEnvelope,
+        attestationEnvelope: signedBlocked.attestationEnvelope,
+        authorityVerifier: vD07,
+      }),
+      /UNRECOVERED_INTERRUPTED_TRANSACTION_REQUIRES_RECOVERY/
+    );
+
+    // Now sync via SYNC_SCOPED_RECORD_AND_INDEX -> resumes RECOVER lease, syncs, reports recovered=true & releases lease!
     const syncGrant = signRecoveryGrant(fixture, {
       expectedPreSha: head0,
       expectedPostSha: md02.new_commit,
@@ -2535,9 +2569,14 @@ promoteMemoryCandidate(job.candidate, { repoRoot: job.repoDir, allowedRepositori
     });
     assert.equal(syncRes.resolution, 'COMMITTED_HEAD_SCOPED_SYNC');
     assert.equal(syncRes.working_tree_synced, true);
+    assert.equal(syncRes.recovered, true);
+    assert.equal(syncRes.recovery_complete, true);
+    assert.equal(syncRes.sync_pending, false);
+    assert.equal(syncRes.lease_released, true);
+    assert.equal(syncRes.resumed_from_op, 'RECOVER');
     assert.equal(syncRes.synced_paths.length, 2);
 
-    // Subsequent CLEANUP_ABANDONED_LOCK when already synced reports COMMITTED_HEAD_ALREADY_SYNCED & working_tree_synced=true!
+    // Subsequent CLEANUP_ABANDONED_LOCK when already synced reports COMMITTED_HEAD_ALREADY_SYNCED & recovered=true!
     const alreadyGrant = signRecoveryGrant(fixture, {
       expectedPreSha: head0,
       expectedPostSha: md02.new_commit,
@@ -2555,6 +2594,34 @@ promoteMemoryCandidate(job.candidate, { repoRoot: job.repoDir, allowedRepositori
     });
     assert.equal(alreadyRes.resolution, 'COMMITTED_HEAD_ALREADY_SYNCED');
     assert.equal(alreadyRes.working_tree_synced, true);
+    assert.equal(alreadyRes.recovered, true);
+    assert.equal(alreadyRes.lease_released, true);
+
+    // R-01b: CLEANUP_ABANDONED_LOCK on pre-state when working-tree canonical file is missing reports UNCOMMITTED_PRE_STATE_SYNC_PENDING!
+    const idxDisk = path.join(repoDir, 'memory', 'INDEX.json');
+    const savedIdx = fs.readFileSync(idxDisk, 'utf8');
+    fs.unlinkSync(idxDisk);
+    const preUnsyncedGrant = signRecoveryGrant(fixture, {
+      expectedPreSha: md02.new_commit,
+      expectedPostSha: md02.new_commit,
+      txId: 'tx-pre-unsynced-1234',
+      allowedAction: 'CLEANUP_ABANDONED_LOCK',
+    });
+    const preUnsyncedRes = recoverMemoryPromotion(repoDir, {
+      repository: 'Kirjane/Operation-FORGE.kirion',
+      allowedRepositories: ['Kirjane/Operation-FORGE.kirion'],
+      authorityVerifier: vD07,
+      recoveryGrantEnvelope: preUnsyncedGrant,
+      expectedPreSha: md02.new_commit,
+      expectedPostSha: md02.new_commit,
+      expectedTxId: 'tx-pre-unsynced-1234',
+    });
+    assert.equal(preUnsyncedRes.resolution, 'UNCOMMITTED_PRE_STATE_SYNC_PENDING');
+    assert.equal(preUnsyncedRes.working_tree_synced, false);
+    assert.equal(preUnsyncedRes.recovered, false);
+    assert.equal(preUnsyncedRes.sync_pending, true);
+    fs.writeFileSync(idxDisk, savedIdx, 'utf8');
+    vD07.replayLedger.withImmediateTransaction(db => { db.prepare('DELETE FROM op_leases').run(); });
 
     // D-05: recoverMemoryPromotion enforces allowedRepositories!
     assert.throws(
@@ -2604,6 +2671,199 @@ promoteMemoryCandidate(job.candidate, { repoRoot: job.repoDir, allowedRepositori
     });
     assert.throws(() => vLegacyMap.getLineageCheckpoint('Kirjane/Operation-FORGE.kirion', 'memory'), /LINEAGE_CHECKPOINT_SCHEMA_INVALID/);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('R-02 & R-03 final closeout regressions: consistent repository allowlist across reconstruct/load/derive and complete constitutional-reference enforcement', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-r02-r03-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const { repoDir, headSha: head0 } = initFixtureRepo(tmp);
+    const fixture = createV3Fixture(tmp, { repoDir, policyEpoch: 3, minimumAnchorEpoch: 2 });
+    const verifier = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: fixture.bundlePath,
+      stateDirectory: stateDir,
+      allowFixtureTrust: true,
+    });
+
+    // R-02: reconstructFreshSessionContext MUST enforce allowedRepositories EVEN when rebuildIndex=false & includeEpisodic=false!
+    assert.throws(
+      () => reconstructFreshSessionContext({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        allowedRepositories: ['Kirjane/Other-Repo'],
+        stateDirectory: stateDir,
+        query: '',
+        includeEpisodic: false,
+        rebuildIndex: false,
+      }),
+      /REPOSITORY_NOT_ALLOWED/
+    );
+    assert.throws(
+      () => loadApprovedRepositoryMemory(repoDir, {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        allowedRepositories: [],
+        authorityVerifier: verifier,
+      }),
+      /REPOSITORY_NOT_ALLOWED/
+    );
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        allowedRepositories: ['Kirjane/Other-Repo'],
+        authorityVerifier: verifier,
+      }),
+      /REPOSITORY_NOT_ALLOWED/
+    );
+
+    // R-03a: Freshness reference pinning constitutional_pins[repo] while trust bundle omits constitutional_manifests[repo] MUST fail closed!
+    const pinWithoutManifestRef = path.join(tmp, 'pin-no-manifest.json');
+    fs.writeFileSync(
+      pinWithoutManifestRef,
+      JSON.stringify(signFreshnessReferenceFixture(fixture.bundlePayload, fixture.rootKp, {
+        lineage_floors: { 'kirjane/operation-forge.kirion': { memory: { min_seq: 0, min_head_sha256: GENESIS_LINEAGE_SHA256 } } },
+        constitutional_pins: { 'kirjane/operation-forge.kirion': { manifest_version: 1, manifest_sha256: 'a'.repeat(64) } },
+      }), null, 2) + '\n',
+      'utf8'
+    );
+    const vPinNoManifest = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: fixture.bundlePath,
+      freshnessReferenceFile: pinWithoutManifestRef,
+      stateDirectory: path.join(tmp, 'st-pin-no-m'),
+      allowFixtureTrust: true,
+    });
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vPinNoManifest,
+      }),
+      /CONSTITUTIONAL_MANIFEST_REQUIRED_BY_FRESHNESS_PIN/
+    );
+
+    // R-03b: require_external_freshness=true without constitutional_manifests[repo] MUST fail closed (no silent fallback to defaults)!
+    const reqExtAnchor = path.join(tmp, 'req-ext-anchor.json');
+    writeProtectedRootAnchor(reqExtAnchor, { ...fixture.anchorObj, require_external_freshness: true });
+    const extNoConstRef = path.join(tmp, 'ext-no-const-ref.json');
+    fs.writeFileSync(
+      extNoConstRef,
+      JSON.stringify(signFreshnessReferenceFixture(fixture.bundlePayload, fixture.rootKp, {
+        lineage_floors: { 'kirjane/operation-forge.kirion': { memory: { min_seq: 0, min_head_sha256: GENESIS_LINEAGE_SHA256 } } },
+      }), null, 2) + '\n',
+      'utf8'
+    );
+    const vReqExtNoManifest = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: reqExtAnchor,
+      trustBundleFile: fixture.bundlePath,
+      freshnessReferenceFile: extNoConstRef,
+      stateDirectory: path.join(tmp, 'st-reqext-no-m'),
+      allowFixtureTrust: true,
+    });
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vReqExtNoManifest,
+      }),
+      /CONSTITUTIONAL_MANIFEST_REQUIRED_FOR_OPERATIONAL_TRUST/
+    );
+
+    // R-03c: Duplicate constitutional_sources path MUST fail closed!
+    const dupMission = {
+      ...fixture.missionEnvelope.payload,
+      constitutional_sources: [
+        ...fixture.missionEnvelope.payload.constitutional_sources,
+        fixture.missionEnvelope.payload.constitutional_sources[0],
+      ],
+    };
+    const dupMissionEnv = { payload: dupMission, issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.MISSION, dupMission, fixture.issuerKp.privateKey) };
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        missionEnvelope: dupMissionEnv,
+      }),
+      /CONSTITUTIONAL_SOURCE_DUPLICATE_PATH/
+    );
+
+    // R-03d: Missing expected_blob_sha on a constitutional source pin MUST fail closed!
+    const noBlobSources = fixture.missionEnvelope.payload.constitutional_sources.map((s, idx) => {
+      if (idx !== 0) return s;
+      const { expected_blob_sha, ...rest } = s;
+      return rest;
+    });
+    const noBlobMission = { ...fixture.missionEnvelope.payload, constitutional_sources: noBlobSources };
+    const noBlobEnv = { payload: noBlobMission, issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.MISSION, noBlobMission, fixture.issuerKp.privateKey) };
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        missionEnvelope: noBlobEnv,
+      }),
+      /CONSTITUTIONAL_SOURCE_BLOB_SHA_REQUIRED/
+    );
+
+    // R-03e: Unknown applicability predicate key in protected manifest MUST fail closed!
+    const badAppBundlePath = path.join(tmp, 'bad-app-bundle.json');
+    const badAppPayload = {
+      ...fixture.bundlePayload,
+      policy_epoch: 4,
+      constitutional_manifests: {
+        'kirjane/operation-forge.kirion': {
+          manifest_version: 1,
+          mandatory_sources: [
+            {
+              path: 'AGENTS.md',
+              status: 'ACTIVE',
+              mandatory_rules: [{ rule_id: 'RULE-1', text: 'RULE-1: Never self-approve governed memory promotions.', applicability: { unsupported_key: 'prod' } }],
+            },
+            { path: 'SYSTEM_BOUNDARY.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'BOUNDARY-1', text: 'BOUNDARY-1: No private signing keys inside repository or agent context.' }] },
+            { path: 'EVIDENCE_CROSSWALK.md', status: 'ACTIVE', mandatory_rules: [{ rule_id: 'CROSSWALK-1', text: 'CROSSWALK-1: Fixture tests never establish operational authority.' }] },
+          ],
+          authorized_removals: [],
+        },
+      },
+    };
+    fs.writeFileSync(badAppBundlePath, JSON.stringify(signTrustBundleFixture(badAppPayload, fixture.rootKp), null, 2) + '\n', 'utf8');
+    const vBadApp = createMemoryAuthorityVerifier({
+      rootTrustAnchorFile: fixture.anchorPath,
+      trustBundleFile: badAppBundlePath,
+      stateDirectory: path.join(tmp, 'st-bad-app'),
+      allowFixtureTrust: true,
+    });
+    const mVer1 = { ...fixture.missionEnvelope.payload, constitutional_manifest_version: 1 };
+    const mVer1Env = { payload: mVer1, issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.MISSION, mVer1, fixture.issuerKp.privateKey) };
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: vBadApp,
+        missionEnvelope: mVer1Env,
+      }),
+      /CONSTITUTIONAL_RULE_APPLICABILITY_INVALID/
+    );
+
+    // R-03f: Omitting a verified constitutional rule in callerSuppliedObligations.constitutional_rules MUST fail closed!
+    assert.throws(
+      () => deriveAuthoritativeObligations({
+        repoRoot: repoDir,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        authorityVerifier: verifier,
+        callerSuppliedObligations: {
+          source_sha: head0,
+          constitutional_rules: ['[AGENTS.md] RULE-1: Never self-approve governed memory promotions.'],
+        },
+      }),
+      /OBLIGATION_OMITTED_OR_SUBSTITUTED: missing constitutional_rule/
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -204,7 +204,19 @@ function openReplayLedgerDb(stateDirectory) {
     throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  let initTx = false;
   try {
+    const initDeadline = Date.now() + 5000;
+    while (!initTx) {
+      try {
+        db.exec('BEGIN IMMEDIATE;');
+        initTx = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/locked|busy/i.test(msg) || Date.now() > initDeadline) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
     if (existed) {
       const existingTables = new Set(
         db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name)
@@ -257,6 +269,8 @@ function openReplayLedgerDb(stateDirectory) {
     `);
     db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
     db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)").run('PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED');
+    db.exec('COMMIT;');
+    initTx = false;
     if (process.platform !== 'win32') {
       for (const fp of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
         try { if (fs.existsSync(fp)) fs.chmodSync(fp, 0o600); } catch {}
@@ -264,6 +278,7 @@ function openReplayLedgerDb(stateDirectory) {
     }
     return { db, dbPath };
   } catch (err) {
+    if (initTx) { try { db.exec('ROLLBACK;'); } catch {} }
     try { db.close(); } catch {}
     throw new Error(`REPLAY_LEDGER_CORRUPT: ${err instanceof Error ? err.message : String(err)}`);
   }

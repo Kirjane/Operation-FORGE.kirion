@@ -47,6 +47,10 @@ HUMAN TECHNICAL AUTHORITY
 - `schemas/` — machine-readable structural contracts.
 - `tools/` and CI — read-only structural conformance checks.
 
+## Experiential intelligence convergence
+
+See [EXPERIENTIAL_INTELLIGENCE_ARCHITECTURE.md](EXPERIENTIAL_INTELLIGENCE_ARCHITECTURE.md) for the governed institutional memory, rebuildable episodic retrieval, session-driven self-improvement, obligation-preserving context compaction, and MCP convergence architecture, and [memory/write-contracts.md](../memory/write-contracts.md) for exact repository write-path contracts. Upstream attribution is recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Progressive loading
 
 Subsystem READMEs state what to load, when, what is canonical, and what they depend on. Historical context remains cold unless a current decision needs it.

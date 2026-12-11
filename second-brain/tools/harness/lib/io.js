@@ -34,8 +34,39 @@ function validateControlRecord(value, field, valid) {
 function validateRiskOverrides(value) {
   return validateControlRecord(value, 'risk_overrides', n => Number.isInteger(n) && n >= 0 && n <= 4);
 }
+const VALID_UNKNOWN_SIGNALS = new Set([
+  'ui','data','auth','security','privacy','supply_chain','distributed',
+  'performance','deployment','network','ai','incident','commercial',
+  'compliance','recovery','migration','external_dependency','offline',
+  'production','financial'
+]);
+
 function validateSignals(value) {
   return validateControlRecord(value, 'signals', v => typeof v === 'boolean');
+}
+function validateUnknownSignals(value) {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    const out = new Set();
+    for (const item of value) {
+      if (typeof item !== 'string' || !VALID_UNKNOWN_SIGNALS.has(item)) {
+        throw new Error(`Invalid unknown_signals entry: ${String(item)}`);
+      }
+      out.add(item);
+    }
+    return [...out].sort();
+  }
+  if (!value || typeof value !== 'object' ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new Error('unknown_signals must be an array of signal names or a plain object.');
+  }
+  const out = new Set();
+  for (const [key, item] of Object.entries(value)) {
+    if (!VALID_UNKNOWN_SIGNALS.has(key)) throw new Error(`Invalid unknown_signals.${key}`);
+    if (item !== true && item !== 'UNKNOWN') throw new Error(`Invalid unknown_signals.${key}`);
+    out.add(key);
+  }
+  return [...out].sort();
 }
 function normalizeFeaturePin(pin) {
   if (!pin || typeof pin!=='object' || Array.isArray(pin) ||
@@ -58,10 +89,11 @@ function normalizeTask(task) {
     if (ids.has(j.id)) throw new Error(`Duplicate primary journey id: ${j.id}`);
     ids.add(j.id);
   }
-  return {version:1,id:task.id.trim(),intent:task.intent.trim(),...(task.type?{type:String(task.type).trim()}:{}),constraints:Array.isArray(task.constraints)?task.constraints.map(String):[],signals:validateSignals(task.signals),risk_overrides:validateRiskOverrides(task.risk_overrides),primary_journeys:journeys,...(Object.hasOwn(task,'feature_context')?{feature_context:normalizeFeaturePin(task.feature_context)}:{}),repository:task.repository||{},acceptance:Array.isArray(task.acceptance)?task.acceptance.map(String):[]};
+  const hasUnknownSignals = Object.hasOwn(task, 'unknown_signals') && task.unknown_signals !== undefined;
+  return {version:1,id:task.id.trim(),intent:task.intent.trim(),...(task.type?{type:String(task.type).trim()}:{}),constraints:Array.isArray(task.constraints)?task.constraints.map(String):[],signals:validateSignals(task.signals),...(hasUnknownSignals?{unknown_signals:validateUnknownSignals(task.unknown_signals)}:{}),risk_overrides:validateRiskOverrides(task.risk_overrides),primary_journeys:journeys,...(Object.hasOwn(task,'feature_context')?{feature_context:normalizeFeaturePin(task.feature_context)}:{}),repository:task.repository||{},acceptance:Array.isArray(task.acceptance)?task.acceptance.map(String):[]};
 }
 function loadConfig(root = repoRoot()) {
   const h = path.join(root, 'harness');
   return {manifest:readJson(path.join(h,'HARNESS_MANIFEST.json')),lanes:readJson(path.join(h,'config','lane-registry.json')),taskTypes:readJson(path.join(h,'config','task-types.json')),risk:readJson(path.join(h,'config','risk-model.json')),routing:readJson(path.join(h,'config','routing-rules.json')),gates:readJson(path.join(h,'config','gates.json')),evidence:readJson(path.join(h,'config','evidence-levels.json')),semanticProvider:readJson(path.join(h,'notion','control-plane.json')),routePack:readJson(path.join(h,'notion','route-pack.json'))};
 }
-module.exports = { repoRoot, readJson, writeJson, sha256, canonicalJson, normalizeTask, loadConfig, validateRiskOverrides, validateSignals };
+module.exports = { repoRoot, readJson, writeJson, sha256, canonicalJson, normalizeTask, loadConfig, validateRiskOverrides, validateSignals, validateUnknownSignals, VALID_UNKNOWN_SIGNALS };

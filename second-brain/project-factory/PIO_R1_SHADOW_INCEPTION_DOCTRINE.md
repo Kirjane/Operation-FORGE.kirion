@@ -86,3 +86,9 @@ Never use weighted ordinal sums or arbitrary measurement-percentage thresholds:
 1. **Planning / Constitution Approval (`APPROVED`):** Authorizes discovery, planning, and isolated non-prod spikes only.
 2. **Readiness Projection (`eligible_for_forge_handoff: true`, `authority_granted: false`):** Non-authoritative pointer certification only.
 3. **Technical Authority Implementation Grant (Forge Authority / `ContractJournal`):** Sole boundary authorizing bounded source mutation.
+
+---
+
+## References (One-Way Grounding — Unreachable from Ordinary Sessions)
+
+- Governed by [[05_AUTHORITY_AND_TRUTH]] (authority and truth invariants remain strictly unchanged).

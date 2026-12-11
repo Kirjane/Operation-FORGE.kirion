@@ -298,20 +298,25 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     assert.equal(badDupKey.isError, true);
     assert.match(badDupKey.structuredContent.error, /STRICT_JSON_DUPLICATE_KEY/);
 
-    // Direct parsed JSON-RPC object carrying own "__proto__" property must also fail closed!
+    // V-NX-03: Pre-parsed object parameter MUST be rejected (eliminates JSON-RPC JSON.parse normalization bypass!)
     const directProtoPayload = JSON.parse('{"__proto__":{"polluted":true},"version":3}');
-    const badDirectProto = await client.callTool('second_brain_handback_capture', {
-      repository: 'Kirjane/Operation-FORGE.kirion',
-      issue: '44',
-      comment: '5001',
-      source_updated_at: '2026-12-10T12:05:01Z',
-      candidate_sha: baseSha,
-      subject_key: 'forge:mcp-v3-proof',
-      author_signature_envelope: { payload: directProtoPayload, author_signature: '00'.repeat(64) },
-      records,
-    });
-    assert.equal(badDirectProto.isError, true);
-    assert.match(badDirectProto.structuredContent.error, /CANONICAL_FORBIDDEN_KEY_DENIED/);
+    let objectParamRejected = false;
+    try {
+      const badObjRes = await client.callTool('second_brain_handback_capture', {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        issue: '44',
+        comment: '5001',
+        source_updated_at: '2026-12-10T12:05:01Z',
+        candidate_sha: baseSha,
+        subject_key: 'forge:mcp-v3-proof',
+        author_signature_envelope: { payload: directProtoPayload, author_signature: '00'.repeat(64) },
+        records,
+      });
+      if (badObjRes && badObjRes.isError) objectParamRejected = true;
+    } catch (err) {
+      if (/RPC_ERROR|unrecognized|invalid/i.test(String(err))) objectParamRejected = true;
+    }
+    assert.equal(objectParamRejected, true, 'Legacy pre-parsed author_signature_envelope object MUST be rejected at MCP ingress');
 
     // CR-04 adversarial over MCP: substituting records after signing capture MUST fail!
     const badCap = await client.callTool('second_brain_handback_capture', {
@@ -321,13 +326,13 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       source_updated_at: '2026-12-10T12:05:01Z',
       candidate_sha: baseSha,
       subject_key: 'forge:mcp-v3-proof',
-      author_signature_envelope: captureEnv,
+      author_signature_envelope_json: JSON.stringify(captureEnv),
       records: [{ kind: 'DECISION', text: 'TAMPERED RECORDS OVER STDIO!' }],
     });
     assert.equal(badCap.isError, true);
     assert.match(badCap.structuredContent.error, /CAPTURE_PAYLOAD_SIGNATURE_BINDING_MISMATCH/);
 
-    // Valid full-payload-signed capture succeeds
+    // Valid full-payload-signed capture succeeds via strict raw serialized JSON envelope!
     const capRes = await client.callTool('second_brain_handback_capture', {
       repository: 'Kirjane/Operation-FORGE.kirion',
       issue: '44',
@@ -335,7 +340,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       source_updated_at: '2026-12-10T12:05:01Z',
       candidate_sha: baseSha,
       subject_key: 'forge:mcp-v3-proof',
-      author_signature_envelope: captureEnv,
+      author_signature_envelope_json: JSON.stringify(captureEnv),
       records,
     });
     assert.notEqual(capRes.isError, true, JSON.stringify(capRes));
@@ -409,17 +414,34 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
         record_body_sha256: recordBodySha256,
       };
       return {
-        attestation_envelope: {
+        attestation_envelope_json: JSON.stringify({
           payload: attPayload,
           attester_signature: signDomainPayloadFixture(DOMAIN_TAGS.ATTESTATION, attPayload, overrides.attKey || attesterKp.privateKey),
-        },
-        grant_envelope: {
+        }),
+        grant_envelope_json: JSON.stringify({
           payload: grantPayload,
           issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.GRANT, grantPayload, overrides.issuerKey || issuerKp.privateKey),
           reviewer_signature: signDomainPayloadFixture(DOMAIN_TAGS.GRANT, grantPayload, overrides.reviewerKey || reviewerKp.privateKey),
-        },
+        }),
       };
     }
+
+    // V-NX-03: Pre-parsed grant_envelope object MUST be rejected at promote MCP ingress!
+    let promoteObjRejected = false;
+    try {
+      const badObjPromote = await client.callTool('second_brain_memory_promote', {
+        candidate_id: candidate.id,
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        repo_path: realRepo,
+        expected_base_sha: baseSha,
+        grant_envelope: JSON.parse(mkEnvelopes().grant_envelope_json),
+        attestation_envelope: JSON.parse(mkEnvelopes().attestation_envelope_json),
+      });
+      if (badObjPromote && badObjPromote.isError) promoteObjRejected = true;
+    } catch (err) {
+      if (/RPC_ERROR|unrecognized|invalid|required/i.test(String(err))) promoteObjRejected = true;
+    }
+    assert.equal(promoteObjRejected, true, 'Legacy pre-parsed grant_envelope object MUST be rejected at MCP ingress');
 
     // Adversarial rejections over live stdio:
     const resBadIssuer = await client.callTool('second_brain_memory_promote', {
@@ -475,14 +497,14 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       issuer_signature: signDomainPayloadFixture(DOMAIN_TAGS.MISSION, updatedMissionPayload, issuerKp.privateKey),
     };
     const resReconstruct = await client.callTool('second_brain_memory_reconstruct', {
-      repository: 'Kirjane/Operation-FORGE.kirion', repo_path: realRepo, query: 'anchored', mission_envelope: updatedMissionEnv, max_bytes: 16384,
+      repository: 'Kirjane/Operation-FORGE.kirion', repo_path: realRepo, query: 'anchored', mission_envelope_json: JSON.stringify(updatedMissionEnv), max_bytes: 16384,
     });
     assert.notEqual(resReconstruct.isError, true, JSON.stringify(resReconstruct));
     assert.equal(resReconstruct.structuredContent.index_rebuilt, true);
     assert.match(resReconstruct.structuredContent.compacted_context, /RULE-MCP-1: Never bypass anchored Ed25519 verifier\./);
 
     const resBudgetFail = await client.callTool('second_brain_memory_reconstruct', {
-      repository: 'Kirjane/Operation-FORGE.kirion', repo_path: realRepo, query: 'anchored', mission_envelope: updatedMissionEnv, max_bytes: 512,
+      repository: 'Kirjane/Operation-FORGE.kirion', repo_path: realRepo, query: 'anchored', mission_envelope_json: JSON.stringify(updatedMissionEnv), max_bytes: 512,
     });
     assert.equal(resBudgetFail.isError, true);
     assert.match(resBudgetFail.structuredContent.error, /MANDATORY_OBLIGATIONS_EXCEED_BUDGET/);

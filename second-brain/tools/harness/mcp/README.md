@@ -49,7 +49,7 @@ From this directory:
 npm ci --ignore-scripts
 ```
 
-The package pins the MCP v2 server/node adapters and Zod via committed `package-lock.json`. MCP v2 implements protocol revision `2026-07-28`. All signed authority envelopes (`author_signature_envelope`, `grant_envelope`, `attestation_envelope`, `recovery_grant_envelope`, `mission_envelope`, and raw `*_envelope_json` strings) are validated at MCP ingress against the strict integer-only canonical JSON contract (rejecting `__proto__`/`constructor`/`prototype`, duplicate keys, and non-canonical numeric lexemes such as `1.0`, `0.0`, `-0.0`, and `1e2`).
+The package pins the MCP v2 server/node adapters and Zod via committed `package-lock.json`. MCP v2 implements protocol revision `2026-07-28`. All governed signed authority envelopes (`author_signature_envelope_json`, `grant_envelope_json`, `attestation_envelope_json`, `recovery_grant_envelope_json`, `mission_envelope_json`) MUST be supplied exclusively as strict raw serialized JSON strings (pre-parsed JSON-RPC object inputs are rejected so transport `JSON.parse()` cannot normalize `1.0`/`1e2` or drop duplicate keys) and are validated against the strict integer-only canonical JSON contract.
 
 ## Run locally over stdio
 

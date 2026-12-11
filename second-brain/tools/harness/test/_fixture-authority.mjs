@@ -78,4 +78,23 @@ export function signTrustBundleFixture(bundlePayload, rootKp, { includeFreshness
   return env;
 }
 
+export function signFreshnessReferenceFixture(bundlePayload, rootKp, overrides = {}) {
+  const now = Date.now();
+  const payload = {
+    version: 3,
+    issued_at: overrides.issued_at ?? (now - 2_000),
+    expires_at: overrides.expires_at ?? (now + 300_000),
+    policy_epoch: overrides.policy_epoch ?? bundlePayload.policy_epoch,
+    policy_digest_sha256: overrides.policy_digest_sha256 ?? sha256(canonicalSerialize(bundlePayload)),
+    revocation_list_sha256: overrides.revocation_list_sha256 ?? computeRevocationListHash(bundlePayload),
+    ...(overrides.grant_issued_not_before_ms !== undefined ? { grant_issued_not_before_ms: overrides.grant_issued_not_before_ms } : {}),
+    ...(overrides.lineage_floors ? { lineage_floors: overrides.lineage_floors } : {}),
+    ...(overrides.constitutional_pins ? { constitutional_pins: overrides.constitutional_pins } : {}),
+  };
+  return {
+    payload,
+    root_signature: signDomainPayloadFixture(DOMAIN_TAGS.FRESHNESS_REFERENCE, payload, rootKp.privateKey),
+  };
+}
+
 export { DOMAIN_TAGS };

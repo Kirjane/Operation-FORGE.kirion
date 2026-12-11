@@ -205,6 +205,36 @@ def _is_path_writable_by_current_process(target: Path) -> bool:
     return os.access(target, os.W_OK)
 
 
+def _classify_anchor_ancestor_isolation(safe_path: Path) -> tuple[str, str | None]:
+    """V-NX-01: Full '/' -> leaf ancestor-chain OS custody check matching memory-authority.js."""
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return "FIXTURE_SHARED_UID_NON_OPERATIONAL", "non_posix_platform"
+    euid = os.geteuid()
+    uid = os.getuid() if hasattr(os, "getuid") else euid
+    if euid == 0 or uid == 0:
+        return "FIXTURE_SHARED_UID_NON_OPERATIONAL", "executor_running_as_root"
+
+    segments: list[Path] = []
+    cur = Path(safe_path.anchor)
+    segments.append(cur)
+    for part in safe_path.parts[1:]:
+        cur = cur / part
+        segments.append(cur)
+
+    for seg in segments:
+        st = os.stat(seg, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"symlink:{seg}"
+        if st.st_uid == euid or st.st_uid == uid:
+            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"executor_owned:{seg}"
+        if (st.st_mode & 0o022) != 0:
+            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"group_or_world_writable:{seg}"
+        if _is_path_writable_by_current_process(seg):
+            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"effectively_writable:{seg}"
+
+    return "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID", None
+
+
 def _compute_revocation_list_hash(bundle: dict[str, Any]) -> str:
     return sha256_text(canonical_json({
         "revoked_actors": sorted({str(a).lower() for a in (bundle.get("revoked_actors") or [])}),
@@ -220,6 +250,7 @@ def _verify_public_trust_bundle_v3(
     trust_bundle_path: Path,
     *,
     state_dir: Path,
+    freshness_reference_path: Path | None = None,
     allow_fixture_trust: bool = False,
     require_operational_authority: bool = False,
 ) -> dict[str, Any]:
@@ -228,25 +259,14 @@ def _verify_public_trust_bundle_v3(
     if not stat.S_ISREG(ast.st_mode) or ast.st_nlink != 1:
         raise ValueError("ROOT_TRUST_ANCHOR_CUSTODY_INVALID")
 
-    # IV-NX-01: OS distinct-UID non-writable anchor isolation classification
-    trust_anchor_isolation = "FIXTURE_SHARED_UID_NON_OPERATIONAL"
-    if os.name != "nt" and hasattr(os, "geteuid"):
-        euid = os.geteuid()
-        parent_dir = safe_anchor.parent
-        pst = os.stat(parent_dir, follow_symlinks=False)
-        distinct_uid = ast.st_uid != euid and pst.st_uid != euid
-        non_writable = (
-            (ast.st_mode & 0o022) == 0
-            and (pst.st_mode & 0o022) == 0
-            and not _is_path_writable_by_current_process(safe_anchor)
-            and not _is_path_writable_by_current_process(parent_dir)
-        )
-        if distinct_uid and non_writable:
-            trust_anchor_isolation = "ISOLATED_NON_WRITABLE_DISTINCT_UID"
-        else:
-            if (ast.st_mode & 0o077) != 0:
-                raise ValueError("ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE")
-            trust_anchor_isolation = "FIXTURE_SHARED_UID_NON_OPERATIONAL"
+    # V-NX-01: Full '/' -> leaf ancestor-chain OS custody check
+    trust_anchor_isolation, failing_ancestor = _classify_anchor_ancestor_isolation(safe_anchor)
+    if (
+        os.name != "nt"
+        and trust_anchor_isolation != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID"
+        and (ast.st_mode & 0o077) != 0
+    ):
+        raise ValueError("ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE")
 
     anchor = parse_strict_json(safe_anchor.read_text(encoding="utf-8"))
     if not isinstance(anchor, dict) or anchor.get("version") != 3:
@@ -254,6 +274,8 @@ def _verify_public_trust_bundle_v3(
     min_epoch = anchor.get("minimum_policy_epoch")
     if type(min_epoch) is not int or min_epoch < 1:
         raise ValueError("ROOT_TRUST_ANCHOR_EPOCH_INVALID")
+    raw_win = anchor.get("max_freshness_window_ms")
+    max_freshness_window_ms = raw_win if (type(raw_win) is int and raw_win > 0) else 15 * 60 * 1000
     op_fps = set(anchor.get("operational_root_fingerprints") or [])
     fix_fps = set(anchor.get("fixture_root_fingerprints") or [])
     if op_fps & fix_fps:
@@ -272,8 +294,8 @@ def _verify_public_trust_bundle_v3(
     root_fp = public_key_fingerprint_sha256(root_pub)
     trust_mode = payload.get("trust_mode")
     if trust_mode == "EXTERNAL_OPERATIONAL_KEYRING":
-        if trust_anchor_isolation != "ISOLATED_NON_WRITABLE_DISTINCT_UID":
-            raise ValueError("OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR")
+        if trust_anchor_isolation != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID":
+            raise ValueError(f"OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR: {failing_ancestor}")
         if root_fp not in op_fps:
             raise ValueError("OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH")
     elif trust_mode == "FIXTURE_TEST_KEYRING":
@@ -319,6 +341,7 @@ def _verify_public_trust_bundle_v3(
         seen_pubs[pub] = kid
 
     policy_digest_sha256 = sha256_text(canonical_json(payload))
+    rev_hash = _compute_revocation_list_hash(payload)
 
     # IV-NX-01 & IV-NX-06: Commit/verify (epoch, policy_digest_sha256) in shared SQLite WAL ledger
     ledger = ReplayLedger(state_dir)
@@ -336,7 +359,7 @@ def _verify_public_trust_bundle_v3(
             raise ValueError("FRESHNESS_CHECKPOINT_EXPIRED")
         if cp_p["issued_at"] > now_ms or cp_p["expires_at"] <= now_ms:
             raise ValueError("FRESHNESS_CHECKPOINT_EXPIRED")
-        if cp_p.get("policy_epoch") != bundle_epoch or cp_p.get("revocation_list_sha256") != _compute_revocation_list_hash(payload):
+        if cp_p.get("policy_epoch") != bundle_epoch or cp_p.get("revocation_list_sha256") != rev_hash:
             raise ValueError("FRESHNESS_CHECKPOINT_REVOCATION_MISMATCH")
         if cp_p.get("policy_digest_sha256") and cp_p.get("policy_digest_sha256") != policy_digest_sha256:
             raise ValueError("FRESHNESS_CHECKPOINT_POLICY_DIGEST_MISMATCH")
@@ -345,15 +368,54 @@ def _verify_public_trust_bundle_v3(
     elif anchor.get("require_freshness_checkpoint") is True:
         raise ValueError("FRESHNESS_CHECKPOINT_REQUIRED")
 
+    # V-NX-02 / V-NX-06: Stateless short-lived on-demand External Freshness Reference
+    external_freshness: dict[str, Any] | None = None
+    if freshness_reference_path is not None:
+        safe_ref = _assert_no_symlink_components(Path(freshness_reference_path))
+        if trust_mode == "EXTERNAL_OPERATIONAL_KEYRING":
+            ref_iso, ref_fail = _classify_anchor_ancestor_isolation(safe_ref)
+            if ref_iso != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID":
+                raise ValueError(f"OPERATIONAL_FRESHNESS_REF_NOT_ISOLATED: {ref_fail}")
+        rst = os.stat(safe_ref, follow_symlinks=False)
+        if not stat.S_ISREG(rst.st_mode) or rst.st_nlink != 1:
+            raise ValueError("EXTERNAL_FRESHNESS_REF_CUSTODY_INVALID")
+        ref_env = parse_strict_json(safe_ref.read_text(encoding="utf-8"))
+        ref_p = ref_env.get("payload") if isinstance(ref_env, dict) else None
+        if not isinstance(ref_p, dict) or ref_p.get("version") != 3:
+            raise ValueError("EXTERNAL_FRESHNESS_REFERENCE_VERSION_INVALID")
+        if not verify_domain_payload_ed25519(DOMAIN_TAGS["FRESHNESS_REFERENCE"], ref_p, ref_env.get("root_signature", ""), root_pub):
+            raise ValueError("EXTERNAL_FRESHNESS_REFERENCE_SIGNATURE_INVALID")
+        if type(ref_p.get("issued_at")) is not int or type(ref_p.get("expires_at")) is not int or ref_p["issued_at"] > now_ms or ref_p["expires_at"] <= now_ms:
+            raise ValueError("EXTERNAL_FRESHNESS_STALE_OR_EXPIRED")
+        if ref_p["expires_at"] - ref_p["issued_at"] > max_freshness_window_ms:
+            raise ValueError("EXTERNAL_FRESHNESS_WINDOW_EXCEEDED")
+        if (
+            ref_p.get("policy_epoch") != bundle_epoch
+            or ref_p.get("policy_digest_sha256") != policy_digest_sha256
+            or ref_p.get("revocation_list_sha256") != rev_hash
+        ):
+            raise ValueError("EXTERNAL_FRESHNESS_POLICY_MISMATCH")
+        external_freshness = ref_p
+        current_freshness_verified = True
+        rev_scope = "EXTERNAL_FRESHNESS_REFERENCE_VERIFIED"
+
+    freshness_state = (
+        "EXTERNALLY_FRESH_WITHIN_WINDOW"
+        if external_freshness is not None
+        else ("LOCALLY_MONOTONIC_OBSERVED" if current_freshness_verified else "HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS")
+    )
     genuine_operational = (
         trust_mode == "EXTERNAL_OPERATIONAL_KEYRING"
-        and trust_anchor_isolation == "ISOLATED_NON_WRITABLE_DISTINCT_UID"
-        and current_freshness_verified
+        and trust_anchor_isolation == "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID"
+        and freshness_state == "EXTERNALLY_FRESH_WITHIN_WINDOW"
     )
     trust_assessment = {
         "cryptographic_signature_valid": True,
         "policy_time_window_valid": True,
         "current_policy_freshness_verified": current_freshness_verified,
+        "external_freshness_verified": external_freshness is not None,
+        "freshness_state": freshness_state,
+        "local_state_custody": "EXECUTOR_WRITABLE_NON_AUTHORITATIVE",
         "genuine_operational_authority_established": genuine_operational,
         "trust_mode": trust_mode,
         "trust_anchor_isolation": trust_anchor_isolation,
@@ -364,6 +426,7 @@ def _verify_public_trust_bundle_v3(
         **payload,
         "_policy_digest_sha256": policy_digest_sha256,
         "_revocation_verification_scope": rev_scope,
+        "_external_freshness": external_freshness,
         "_trust_assessment": trust_assessment,
     }
 
@@ -688,6 +751,7 @@ class EpisodicIndex:
         *,
         root_trust_anchor_path: Path,
         trust_bundle_path: Path,
+        freshness_reference_path: Path | None = None,
         state_dir: Path | None = None,
         allow_fixture_trust: bool = False,
         require_operational_authority: bool = False,
@@ -702,6 +766,7 @@ class EpisodicIndex:
             Path(root_trust_anchor_path),
             Path(trust_bundle_path),
             state_dir=effective_state_dir,
+            freshness_reference_path=freshness_reference_path,
             allow_fixture_trust=allow_fixture_trust,
             require_operational_authority=require_operational_authority,
         )
@@ -793,6 +858,11 @@ class EpisodicIndex:
                 raise ValueError("INDEX_MISSING_WITH_UNINDEXED_RECORDS")
             if prefix_seq is not None and (prefix_seq > 0 or (prefix_head and prefix_head != GENESIS_LINEAGE_SHA256)):
                 raise ValueError("CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION")
+            ext_fresh_empty = bundle.get("_external_freshness") or {}
+            ext_floor_empty = ((ext_fresh_empty.get("lineage_floors") or {}).get(repo_l) or {}).get(target_subdir)
+            if isinstance(ext_floor_empty, dict) and type(ext_floor_empty.get("min_seq")) is int:
+                if ext_floor_empty["min_seq"] > 0 or ext_floor_empty.get("min_head_sha256") != GENESIS_LINEAGE_SHA256:
+                    raise ValueError("EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION")
             floor_res = ledger.verify_and_advance_lineage_floor(repo_l, target_subdir, 0, GENESIS_LINEAGE_SHA256, {0: GENESIS_LINEAGE_SHA256}.get)
             self.reset()
             return {
@@ -885,6 +955,13 @@ class EpisodicIndex:
                 raise ValueError(f"CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION: observed={len(ordered_recs)} prefix_seq={prefix_seq}")
             if prefix_head and hash_by_seq.get(prefix_seq) != prefix_head:
                 raise ValueError("CANONICAL_LINEAGE_PREFIX_CHECKPOINT_MISMATCH")
+
+        # V-NX-02 / V-NX-06: External Freshness Reference lineage floor (defends fresh hosts!)
+        ext_fresh = bundle.get("_external_freshness") or {}
+        ext_floor = ((ext_fresh.get("lineage_floors") or {}).get(repo_l) or {}).get(target_subdir)
+        if isinstance(ext_floor, dict) and type(ext_floor.get("min_seq")) is int:
+            if len(ordered_recs) < ext_floor["min_seq"] or hash_by_seq.get(ext_floor["min_seq"]) != ext_floor.get("min_head_sha256"):
+                raise ValueError("EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION")
 
         # IV-NX-03: Local monotonic lineage floor prevents trailing rollback on observed hosts
         floor_res = ledger.verify_and_advance_lineage_floor(repo_l, target_subdir, len(ordered_recs), running_head, hash_by_seq.get)

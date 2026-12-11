@@ -11,6 +11,7 @@
 //   zero ABA simultaneous-reclaimer unlink races.
 // - Explicitly distinguishes process-crash atomicity from hardware power-loss durability.
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -276,6 +277,110 @@ function createReplayLedger(stateDirectory) {
     });
   }
 
+  // V-NX-04: OS kernel-managed exclusive lock (SQLite BEGIN EXCLUSIVE on dedicated per-repo lock DB).
+  // Eliminates PID-reuse and user-space stale-lock reclamation completely: the OS kernel (fcntl/LockFileEx)
+  // releases the lock instantaneously upon SIGKILL/process exit.
+  function acquireKernelExclusiveRepoLock(repoKey) {
+    const dir = resolvedDir;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const slug = crypto.createHash('sha256').update(String(repoKey)).digest('hex').slice(0, 16);
+    const lockDbPath = path.join(dir, `op-lock-${slug}.sqlite`);
+    assertNotSymlinkOrHardlink(lockDbPath);
+
+    let lockDb;
+    try {
+      lockDb = new DatabaseSync(lockDbPath, { timeout: 0 });
+      lockDb.exec('PRAGMA busy_timeout = 0;');
+      lockDb.exec('PRAGMA journal_mode = DELETE;');
+      lockDb.exec('BEGIN EXCLUSIVE;');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try { if (lockDb) lockDb.close(); } catch {}
+      if (/locked|busy/i.test(msg)) {
+        throw new Error(`OPERATION_LOCK_HELD_BY_LIVE_PROCESS: repo_key=${repoKey}`);
+      }
+      throw new Error(`OPERATION_LOCK_ERROR: ${msg}`);
+    }
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(lockDbPath, 0o600); } catch {}
+    }
+    let released = false;
+    return {
+      lockDbPath,
+      release() {
+        if (released) return;
+        released = true;
+        try { lockDb.exec('ROLLBACK;'); } catch {}
+        try { lockDb.close(); } catch {}
+      },
+    };
+  }
+
+  // V-NX-07: Single atomic idempotent reconciliation from authoritative committed Git state -> local SQLite projection.
+  function reconcileCommittedPromotionState({
+    repository,
+    targetSubdir,
+    committedNonces,
+    observedSeq,
+    observedHead,
+    hashBySeqFn,
+  }) {
+    const repoL = repository.toLowerCase();
+    return withImmediateTransaction(resolvedDir, db => {
+      const reconciledNonces = [];
+      const nowIso = new Date().toISOString();
+      for (const item of committedNonces || []) {
+        const { nonce, grant_ref: grantRef, effect = 'PROMOTE_MEMORY' } = item;
+        const existing = db.prepare('SELECT grant_ref, effect FROM consumed_nonces WHERE nonce = ?').get(nonce);
+        if (existing) {
+          if (existing.grant_ref !== grantRef) {
+            throw new Error(`RECONCILIATION_NONCE_CONFLICT: nonce=${nonce}`);
+          }
+          continue;
+        }
+        db.prepare('INSERT INTO consumed_nonces (nonce, grant_ref, effect, consumed_at) VALUES (?, ?, ?, ?)').run(
+          nonce,
+          grantRef,
+          effect,
+          nowIso
+        );
+        reconciledNonces.push(nonce);
+      }
+
+      const row = db.prepare('SELECT seq, head_sha256 FROM lineage_floors WHERE repository = ? AND target_subdir = ?').get(
+        repoL,
+        targetSubdir
+      );
+      const floorSeq = row ? row.seq : 0;
+      const floorHead = row ? row.head_sha256 : GENESIS_HEAD;
+      if (observedSeq < floorSeq) {
+        throw new Error(`CANONICAL_LINEAGE_LOCAL_ROLLBACK_OR_OMISSION: observed_seq=${observedSeq} local_floor_seq=${floorSeq}`);
+      }
+      const observedAtFloor = hashBySeqFn(floorSeq);
+      if (observedAtFloor !== floorHead) {
+        throw new Error(`CANONICAL_LINEAGE_LOCAL_FORK_OR_OMISSION: seq=${floorSeq} observed=${observedAtFloor} local_floor=${floorHead}`);
+      }
+      if (observedSeq > floorSeq) {
+        db.prepare(`
+          INSERT INTO lineage_floors (repository, target_subdir, seq, head_sha256, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(repository, target_subdir) DO UPDATE SET
+            seq = excluded.seq,
+            head_sha256 = excluded.head_sha256,
+            updated_at = excluded.updated_at
+        `).run(repoL, targetSubdir, observedSeq, observedHead, nowIso);
+      }
+      return {
+        reconciled_nonces: reconciledNonces,
+        total_verified_nonces: (committedNonces || []).length,
+        lineage_floor: {
+          seq: Math.max(floorSeq, observedSeq),
+          head_sha256: observedSeq > floorSeq ? observedHead : floorHead,
+        },
+      };
+    });
+  }
+
   return Object.freeze({
     dbPath: path.join(resolvedDir, LEDGER_FILENAME),
     verifyAndRecordPolicyRevision,
@@ -283,6 +388,8 @@ function createReplayLedger(stateDirectory) {
     consumeNonce,
     getLineageFloor,
     verifyAndAdvanceLineageFloor,
+    acquireKernelExclusiveRepoLock,
+    reconcileCommittedPromotionState,
     withImmediateTransaction: fn => withImmediateTransaction(resolvedDir, fn),
   });
 }

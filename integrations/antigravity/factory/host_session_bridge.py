@@ -151,6 +151,50 @@ def _inspect_git_metadata_custody(git_top: Path) -> dict[str, Any]:
     }
 
 
+def verify_executor_confinement(repo_root: Path, *, require_isolated_executor: bool = False) -> dict[str, Any]:
+    """V-NX-05: Source-level executor confinement check matching memory-authority.js."""
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        res = {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": "non_posix_platform"}
+        if require_isolated_executor:
+            raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {res['detail']}")
+        return res
+    euid = os.geteuid()
+    uid = os.getuid() if hasattr(os, "getuid") else euid
+    if euid == 0 or uid == 0:
+        res = {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": "executor_running_as_root_uid_0"}
+        if require_isolated_executor:
+            raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {res['detail']}")
+        return res
+
+    meta = _inspect_git_metadata_custody(repo_root)
+    git_dir = Path(meta["git_dir"])
+    protected = [repo_root, git_dir, git_dir / "config", git_dir / "refs", git_dir / "objects"]
+    if (git_dir / "hooks").exists():
+        protected.append(git_dir / "hooks")
+    for p in protected:
+        st = os.stat(p, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077) != 0:
+            detail = f"exclusive_0700_0600_owner_violation:{p}"
+            if require_isolated_executor:
+                raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {detail}")
+            return {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": detail}
+
+    cur = Path(repo_root.resolve().anchor)
+    ancestors = [cur]
+    for part in repo_root.resolve().parent.parts[1:]:
+        cur = cur / part
+        ancestors.append(cur)
+    for anc in ancestors:
+        st = os.stat(anc, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid not in (0, euid):
+            detail = f"unsafe_repo_ancestor:{anc}"
+            if require_isolated_executor:
+                raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {detail}")
+            return {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": detail}
+
+    return {"status": "EXCLUSIVE_UID_ISOLATED_WORKSPACE", "isolated": True, "detail": None}
+
+
 def _is_protected_branch(branch: str) -> bool:
     b = (branch or "").strip()
     return not b or b in PROTECTED_BRANCHES or b.startswith("release/")

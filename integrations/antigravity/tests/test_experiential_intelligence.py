@@ -31,7 +31,7 @@ from integrations.antigravity.factory.episodic_index import (
     scan_invisible_and_threats,
     two_pass_redact,
 )
-from integrations.antigravity.factory.host_session_bridge import HostSessionBridge
+from integrations.antigravity.factory.host_session_bridge import HostSessionBridge, verify_executor_confinement
 from integrations.antigravity.factory.knowledge import (
     Ed25519AuthorityGrantVerifier,
     KnowledgeManager,
@@ -42,6 +42,7 @@ from integrations.antigravity.factory.skill_registry import PinnedGitSources, Sk
 from integrations.antigravity.tests._fixture_authority import (
     generate_fixture_keypair_from_seed,
     sign_domain_payload_fixture,
+    sign_freshness_reference_fixture,
     sign_proposal_grant_fixture,
     sign_trust_bundle_fixture,
     write_protected_root_anchor,
@@ -339,6 +340,55 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         self.assertEqual(res["checkpoint_verified"], True)
         self.assertEqual(res["revocation_verification_scope"], "CURRENT_REVOCATION_CHECKPOINT_VERIFIED")
         self.assertEqual(res["trust_assessment"]["genuine_operational_authority_established"], False)
+        self.assertEqual(res["trust_assessment"]["freshness_state"], "LOCALLY_MONOTONIC_OBSERVED")
+
+        # V-NX-02 / V-NX-06: External Freshness Reference verifies EXTERNALLY_FRESH_WITHIN_WINDOW and rejects lineage rollback on fresh host!
+        ext_ref_path = self.tmp / "ext-freshness-ref.json"
+        ext_ref_path.write_text(
+            json.dumps(sign_freshness_reference_fixture(
+                bundle_payload,
+                self.root_priv,
+                overrides={"lineage_floors": {"kirjane/operation-forge.kirion": {"memory": {"min_seq": 1, "min_head_sha256": next_head}}}},
+            ), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        res_ext = idx.rebuild_from_git_memory(
+            repo,
+            "Kirjane/Operation-FORGE.kirion",
+            root_trust_anchor_path=anchor_path,
+            trust_bundle_path=bundle_path,
+            freshness_reference_path=ext_ref_path,
+            state_dir=self.tmp / "fresh-ext-state",
+            allow_fixture_trust=True,
+        )
+        self.assertEqual(res_ext["trust_assessment"]["freshness_state"], "EXTERNALLY_FRESH_WITHIN_WINDOW")
+
+        # Oversized freshness TTL rejected!
+        wide_ref_path = self.tmp / "ext-freshness-wide.json"
+        wide_ref_path.write_text(
+            json.dumps(sign_freshness_reference_fixture(
+                bundle_payload,
+                self.root_priv,
+                overrides={"issued_at": now_ms - 1000, "expires_at": now_ms + 999_999_999},
+            ), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "EXTERNAL_FRESHNESS_WINDOW_EXCEEDED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=bundle_path,
+                freshness_reference_path=wide_ref_path,
+                state_dir=self.tmp / "fresh-ext-state-2",
+                allow_fixture_trust=True,
+            )
+
+        # V-NX-05: Source-level executor confinement check fails closed when required on unisolated fixture workspace!
+        conf = verify_executor_confinement(repo, require_isolated_executor=False)
+        self.assertEqual(conf["status"], "FIXTURE_UNISOLATED_NON_OPERATIONAL")
+        with self.assertRaisesRegex(AuthorityError, "OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED"):
+            verify_executor_confinement(repo, require_isolated_executor=True)
 
         # CR-05: Coordinated omission (checking pre-promotion base_sha commit against 1-record prefix checkpoint) -> detected!
         with self.assertRaisesRegex(ValueError, "CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION"):

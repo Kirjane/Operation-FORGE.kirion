@@ -116,15 +116,13 @@ jobs:
           git bundle verify "$BUNDLE"
           git archive --format=tar.gz -o "$ARCHIVE" "$SHA"
 
-          # Bundle offline Python wheelhouse for both Python 3.12 (ubuntu-latest) and Python 3.11 (node:22-bookworm)
-          python3 -m pip download --disable-pip-version-check --only-binary=:all: \
-            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
-            --implementation cp --python-version 3.12 \
-            -d "$PKG/python-wheels" cryptography==44.0.2 jsonschema==4.23.0
-          python3 -m pip download --disable-pip-version-check --only-binary=:all: \
-            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
-            --implementation cp --python-version 3.11 \
-            -d "$PKG/python-wheels" cryptography==44.0.2 jsonschema==4.23.0
+          # Bundle offline Python wheelhouse across Linux x86_64 Python 3.10, 3.11, 3.12, and 3.13 ABIs
+          for PYVER in 3.10 3.11 3.12 3.13; do
+            python3 -m pip download --disable-pip-version-check --only-binary=:all: \
+              --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
+              --implementation cp --python-version "$PYVER" \
+              -d "$PKG/python-wheels" cryptography==44.0.2 jsonschema==4.23.0
+          done
 
           # Bundle exact pinned MCP node_modules tarball + resolved tree
           tar -czf "$PKG/mcp-node-modules.tar.gz" -C second-brain/tools/harness/mcp node_modules
@@ -140,6 +138,14 @@ jobs:
           MANIFEST="$PKG_DIR/MANIFEST.json"
           DEP_MANIFEST="$PKG_DIR/DEPENDENCY_MANIFEST.json"
           MCP_TAR="$PKG_DIR/mcp-node-modules.tar.gz"
+
+          echo "=== Checking network-isolation telemetry ==="
+          NET_IFACES="$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' || true)"
+          if [ -z "$NET_IFACES" ]; then
+            echo "NETWORK_ISOLATION_MODE=OFFLINE_VERIFIED_NO_NON_LOOPBACK_IFACE"
+          else
+            echo "NETWORK_ISOLATION_MODE=LOCAL_WITH_NETWORK_INTERFACES_PRESENT ($(echo "$NET_IFACES" | tr '\n' ' ' | sed 's/ $//'))"
+          fi
 
           echo "=== Verifying package & dependency integrity (offline) ==="
           python3 - "$PKG_DIR" "$MANIFEST" "$DEP_MANIFEST" << 'PYVERIFY'
@@ -309,9 +315,14 @@ jobs:
           mcp_tar = pkg_dir / "mcp-node-modules.tar.gz"
           lock_path = Path("second-brain/tools/harness/mcp/package-lock.json")
           dep_manifest = {
-              "schema_version": 1,
+              "schema_version": 2,
               "python_requirements": ["cryptography==44.0.2", "jsonschema==4.23.0"],
-              "python_wheel_targets": ["cp311-manylinux_x86_64", "cp312-manylinux_x86_64"],
+              "python_wheel_targets": [
+                  "cp310-manylinux_x86_64",
+                  "cp311-manylinux_x86_64",
+                  "cp312-manylinux_x86_64",
+                  "cp313-manylinux_x86_64",
+              ],
               "python_wheels": wheels,
               "mcp_package_lock": {
                   "path": str(lock_path),

@@ -11,6 +11,7 @@
 //   to claim complete reconstruction (MANDATORY_OBLIGATIONS_EXCEED_BUDGET).
 
 const { canonicalJson, sha256 } = require('./io');
+const { canonicalSerialize } = require('./canonical-json');
 const { scanThreats, redactSensitiveValue } = require('./threat-scanner');
 const {
   assertBoundWorktree,
@@ -122,7 +123,33 @@ function deriveAuthoritativeObligations({
 
   const authorizedRemovalMap = new Map();
   const manifestSourceMap = new Map();
+  const removedManifestSources = [];
+  let manifestSha256 = null;
   if (protectedManifest) {
+    if (!Number.isSafeInteger(protectedManifest.manifest_version) || protectedManifest.manifest_version < 1) {
+      throw new Error('CONSTITUTIONAL_MANIFEST_VERSION_INVALID');
+    }
+    manifestSha256 = sha256(canonicalSerialize(protectedManifest));
+    if (
+      mission.constitutional_manifest_version !== undefined &&
+      mission.constitutional_manifest_version !== protectedManifest.manifest_version
+    ) {
+      throw new Error(
+        `CONSTITUTIONAL_MANIFEST_VERSION_MISMATCH: mission=${mission.constitutional_manifest_version} manifest=${protectedManifest.manifest_version}`
+      );
+    }
+    const extConstPin = typeof authorityVerifier.getExternalConstitutionalPin === 'function'
+      ? authorityVerifier.getExternalConstitutionalPin(repository)
+      : null;
+    if (extConstPin) {
+      if (
+        extConstPin.manifest_version !== protectedManifest.manifest_version ||
+        extConstPin.manifest_sha256 !== manifestSha256
+      ) {
+        throw new Error('CONSTITUTIONAL_MANIFEST_FRESHNESS_MISMATCH');
+      }
+    }
+
     const activeSources = Array.isArray(protectedManifest.mandatory_sources) ? protectedManifest.mandatory_sources : [];
     const removals = Array.isArray(protectedManifest.authorized_removals) ? protectedManifest.authorized_removals : [];
     for (const ms of activeSources) {
@@ -135,22 +162,37 @@ function deriveAuthoritativeObligations({
       }
       if (st === 'ACTIVE') {
         manifestSourceMap.set(ms.path, ms);
+      } else {
+        removedManifestSources.push(ms);
       }
     }
     if (manifestSourceMap.size === 0) {
       throw new Error('CONSTITUTIONAL_MANIFEST_EMPTY');
     }
     for (const rem of removals) {
-      if (!rem || typeof rem.path !== 'string' || !rem.authorization_ref || !rem.superseded_by) {
+      if (!rem || typeof rem.path !== 'string' || !rem.authorization_ref || !rem.reason) {
         throw new Error('CONSTITUTIONAL_REMOVAL_ENTRY_INVALID');
       }
-      if (!manifestSourceMap.has(rem.superseded_by)) {
-        throw new Error(`CONSTITUTIONAL_REMOVAL_REPLACEMENT_INACTIVE: ${rem.superseded_by}`);
+      if (rem.superseded_by) {
+        if (!manifestSourceMap.has(rem.superseded_by)) {
+          throw new Error(`CONSTITUTIONAL_REMOVAL_REPLACEMENT_INACTIVE: ${rem.superseded_by}`);
+        }
+      } else if (rem.disposition !== 'RETIRED') {
+        throw new Error('CONSTITUTIONAL_REMOVAL_ENTRY_INVALID');
       }
       authorizedRemovalMap.set(rem.path, rem);
     }
+    // V-NX-08: Every removed mandatory source MUST have an explicit Root-signed authorized_removals entry!
+    for (const remSrc of removedManifestSources) {
+      if (!authorizedRemovalMap.has(remSrc.path)) {
+        throw new Error(`CONSTITUTIONAL_REMOVAL_UNAUTHORIZED: ${remSrc.path}`);
+      }
+    }
     for (const [mPath, ms] of manifestSourceMap.entries()) {
-      if (authorizedRemovalMap.has(mPath)) continue;
+      if (authorizedRemovalMap.has(mPath)) {
+        removedManifestSources.push(ms);
+        continue;
+      }
       const existsInCommit = gitExec(gitTop, ['cat-file', '-e', `${observedHead}:${mPath}`]);
       if (!existsInCommit.ok) {
         throw new Error(`MANDATORY_CONSTITUTIONAL_SOURCE_DELETED_OR_MISSING: ${mPath}`);
@@ -176,6 +218,7 @@ function deriveAuthoritativeObligations({
   }
   const constitutionalDigests = [];
   const verifiedConstitutionalRules = [];
+  const committedContentByPath = new Map();
 
   for (const pin of sources) {
     if (!pin || typeof pin.path !== 'string' || !pin.path || pin.path.includes('..') || pin.path.includes('\\')) {
@@ -191,6 +234,7 @@ function deriveAuthoritativeObligations({
     const blobRes = gitExec(gitTop, ['cat-file', 'blob', blobIdRes.stdout]);
     if (!blobRes.ok) throw new Error(`CONSTITUTIONAL_SOURCE_READ_FAILED: ${pin.path}`);
     const content = blobRes.rawStdout.replace(/\r\n/g, '\n');
+    committedContentByPath.set(pin.path, content);
     const actualSha256 = sha256(content);
     if (!pin.expected_sha256 || actualSha256 !== pin.expected_sha256) {
       throw new Error(`CONSTITUTIONAL_SOURCE_TAMPERED: sha256 mismatch for ${pin.path}`);
@@ -234,6 +278,32 @@ function deriveAuthoritativeObligations({
       sha256: actualSha256,
       rules_verified: mEntry ? (mEntry.mandatory_rules || []).length : requiredRules.length,
     });
+  }
+
+  // V-NX-08: Verify mandatory rules of removed/superseded sources are preserved verbatim in superseded_by
+  // unless explicitly retired via authorized_removals.retired_rule_ids!
+  for (const remSrc of removedManifestSources) {
+    const rem = authorizedRemovalMap.get(remSrc.path);
+    const retiredSet = new Set(Array.isArray(rem.retired_rule_ids) ? rem.retired_rule_ids : []);
+    for (const mr of remSrc.mandatory_rules || []) {
+      const mrId = String(mr.rule_id || '').trim();
+      const mrText = String(mr.text || '').trim();
+      if (!mrId || !mrText) {
+        throw new Error(`CONSTITUTIONAL_TRANSITION_RULE_INVALID: ${remSrc.path}`);
+      }
+      if (retiredSet.has(mrId)) continue;
+      if (!rem.superseded_by) {
+        throw new Error(`CONSTITUTIONAL_TRANSITION_RULE_DROPPED: ${mrId} from ${remSrc.path}`);
+      }
+      const targetContent = committedContentByPath.get(rem.superseded_by);
+      if (!targetContent || !targetContent.includes(mrText)) {
+        throw new Error(`CONSTITUTIONAL_TRANSITION_RULE_DROPPED: ${mrId} missing from ${rem.superseded_by}`);
+      }
+      const entryLine = `[${rem.superseded_by} | ${mrId}] ${mrText}`;
+      if (!verifiedConstitutionalRules.includes(entryLine)) {
+        verifiedConstitutionalRules.push(entryLine);
+      }
+    }
   }
 
   // Reconcile COMPLETE, UNTRUNCATED blocker register (no .slice truncation!)

@@ -18,7 +18,6 @@ const { scanThreats, detectSecrets, detectInvisibleUnicode } = require('./threat
 const {
   assertNoSymlinkPath,
   pathsEqualPlatform,
-  isPidAlive,
   acquireContinuousGitCustody,
   expectedDeterministicSourceUrl,
 } = require('./memory-authority');
@@ -124,7 +123,7 @@ function assertCanonicalTargetSubdir(targetSubdir) {
   return norm;
 }
 
-function gitExec(cwd, args, { input = null, extraEnv = {} } = {}) {
+function gitExec(cwd, args, { input = null, extraEnv = {}, gitDir = null, workTree = null } = {}) {
   const cleanEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (!k.toUpperCase().startsWith('GIT_')) cleanEnv[k] = v;
@@ -140,6 +139,8 @@ function gitExec(cwd, args, { input = null, extraEnv = {} } = {}) {
     GIT_AUTHOR_EMAIL: 'forge-executor@local.invalid',
     GIT_COMMITTER_NAME: 'Forge Governed Executor',
     GIT_COMMITTER_EMAIL: 'forge-executor@local.invalid',
+    ...(gitDir ? { GIT_DIR: gitDir } : {}),
+    ...(workTree ? { GIT_WORK_TREE: workTree } : {}),
     ...extraEnv,
   };
   const hardenedArgs = [
@@ -183,49 +184,65 @@ function assertBoundWorktree(repoRoot, { repository, authorityVerifier }) {
   return { gitTop, gitDir: bound.git_dir, bound };
 }
 
-// IV-NX-04 & IV-NX-06: Kernel-serialized SQLite WAL operation lease binding recovery to exact `tx_id`!
+// V-NX-04: OS kernel-managed exclusive lock (SQLite BEGIN EXCLUSIVE) + resumable SQLite `op_leases`.
+// Eliminates `isPidAlive()` and PID-reuse heuristics completely:
+// - Live concurrent PROMOTE/RECOVER fails immediately with OPERATION_LOCK_HELD_BY_LIVE_PROCESS.
+// - SIGKILL releases the kernel lock instantaneously while preserving `op_leases` tx ownership.
+// - RECOVER safely resumes BOTH interrupted PROMOTE and interrupted RECOVER strictly for exact `tx_id`.
 function acquireMemoryOpLease(authorityVerifier, repoKey, { op, txId }) {
   const ledger = authorityVerifier.replayLedger;
   const myToken = crypto.randomUUID();
+  const kernelLock = ledger.acquireKernelExclusiveRepoLock(repoKey);
   let abandonedLockCleared = false;
+  let resumedFromOp = null;
 
-  ledger.withImmediateTransaction(db => {
-    const existing = db.prepare('SELECT tx_id, op, owner_token, holder_pid FROM op_leases WHERE repo_key = ?').get(repoKey);
-    if (!existing) {
+  try {
+    ledger.withImmediateTransaction(db => {
+      const existing = db.prepare('SELECT tx_id, op, owner_token, holder_pid FROM op_leases WHERE repo_key = ?').get(repoKey);
+      if (!existing) {
+        db.prepare(
+          'INSERT INTO op_leases (repo_key, tx_id, op, owner_token, holder_pid, started_at) VALUES (?, ?, ?, ?, ?, ?)'
+        ).run(repoKey, txId, op, myToken, process.pid, new Date().toISOString());
+        return;
+      }
+
+      if (op === 'PROMOTE') {
+        throw new Error(`UNRECOVERED_INTERRUPTED_TRANSACTION_REQUIRES_RECOVERY: tx=${existing.tx_id} op=${existing.op}`);
+      }
+
+      // op === 'RECOVER': kernel lock already guarantees zero live concurrent holder!
+      // Verify exact tx_id ownership and accept BOTH interrupted PROMOTE and interrupted RECOVER!
+      if (existing.tx_id !== txId) {
+        throw new Error(`RECOVERY_LOCK_TX_ID_MISMATCH: lease_tx=${existing.tx_id} recovery_tx=${txId}`);
+      }
+      if (existing.op !== 'PROMOTE' && existing.op !== 'RECOVER') {
+        throw new Error(`RECOVERY_LOCK_OP_CONFLICT: existing_op=${existing.op}`);
+      }
       db.prepare(
-        'INSERT INTO op_leases (repo_key, tx_id, op, owner_token, holder_pid, started_at) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(repoKey, txId, op, myToken, process.pid, new Date().toISOString());
-      return;
-    }
-
-    if (op === 'PROMOTE') {
-      throw new Error(`PROMOTION_LOCK_CONTENTION: lease held by tx=${existing.tx_id} op=${existing.op} pid=${existing.holder_pid}`);
-    }
-
-    // op === 'RECOVER': strictly verify exact tx_id ownership AND dead PID!
-    if (existing.tx_id !== txId) {
-      throw new Error(`RECOVERY_LOCK_TX_ID_MISMATCH: lease_tx=${existing.tx_id} recovery_tx=${txId}`);
-    }
-    if (existing.op !== 'PROMOTE') {
-      throw new Error(`RECOVERY_LOCK_OP_CONFLICT: existing_op=${existing.op}`);
-    }
-    if (Number.isInteger(existing.holder_pid) && isPidAlive(existing.holder_pid) && existing.holder_pid !== process.pid) {
-      throw new Error(`ACTIVE_PROMOTION_LOCK_LIVE_PID: pid=${existing.holder_pid} tx=${existing.tx_id}`);
-    }
-    db.prepare(
-      'UPDATE op_leases SET op = ?, owner_token = ?, holder_pid = ?, started_at = ? WHERE repo_key = ? AND tx_id = ?'
-    ).run('RECOVER', myToken, process.pid, new Date().toISOString(), repoKey, txId);
-    abandonedLockCleared = true;
-  });
+        'UPDATE op_leases SET op = ?, owner_token = ?, holder_pid = ?, started_at = ? WHERE repo_key = ? AND tx_id = ?'
+      ).run('RECOVER', myToken, process.pid, new Date().toISOString(), repoKey, txId);
+      abandonedLockCleared = true;
+      resumedFromOp = existing.op;
+    });
+  } catch (err) {
+    kernelLock.release();
+    throw err;
+  }
 
   return {
     abandonedLockCleared,
+    resumedFromOp,
     release() {
       try {
         ledger.withImmediateTransaction(db => {
           db.prepare('DELETE FROM op_leases WHERE repo_key = ? AND owner_token = ?').run(repoKey, myToken);
         });
-      } catch {}
+      } finally {
+        kernelLock.release();
+      }
+    },
+    releaseKernelOnly() {
+      kernelLock.release();
     },
   };
 }
@@ -396,6 +413,12 @@ function loadApprovedRepositoryMemory(repoRoot, {
     if (checkpoint && (checkpoint.prefix_seq > 0 || checkpoint.prefix_head_sha256 !== GENESIS_LINEAGE_SHA256)) {
       throw new Error('CANONICAL_LINEAGE_PREFIX_CHECKPOINT_VIOLATION: expected non-empty authenticated prefix');
     }
+    const extFloorEmpty = typeof authorityVerifier.getExternalFreshnessLineageFloor === 'function'
+      ? authorityVerifier.getExternalFreshnessLineageFloor(repo, normSubdir)
+      : null;
+    if (extFloorEmpty && (extFloorEmpty.min_seq > 0 || extFloorEmpty.min_head_sha256 !== GENESIS_LINEAGE_SHA256)) {
+      throw new Error(`EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION: observed_seq=0 min_seq=${extFloorEmpty.min_seq}`);
+    }
     authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(repo, normSubdir, 0, GENESIS_LINEAGE_SHA256, seq => hashBySeq.get(seq));
     return {
       repository: repo,
@@ -514,6 +537,21 @@ function loadApprovedRepositoryMemory(repoRoot, {
     }
   }
 
+  // V-NX-02 / V-NX-06: External Freshness Reference lineage floor (protects fresh hosts against stale snapshots!)
+  const extLineageFloor = typeof authorityVerifier.getExternalFreshnessLineageFloor === 'function'
+    ? authorityVerifier.getExternalFreshnessLineageFloor(repo, normSubdir)
+    : null;
+  if (extLineageFloor) {
+    if (
+      orderedRecords.length < extLineageFloor.min_seq ||
+      hashBySeq.get(extLineageFloor.min_seq) !== extLineageFloor.min_head_sha256
+    ) {
+      throw new Error(
+        `EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION: observed_seq=${orderedRecords.length} min_seq=${extLineageFloor.min_seq}`
+      );
+    }
+  }
+
   // IV-NX-03 Invariant 2: Local Monotonic Lineage Floor (detects trailing rollback/omission & forks!)
   const localFloor = authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(
     repo,
@@ -598,6 +636,9 @@ function promoteMemoryCandidate(candidate, {
   }
 
   const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+  if (typeof authorityVerifier.assertMutationPrerequisites === 'function') {
+    authorityVerifier.assertMutationPrerequisites(gitTop, bound);
+  }
   const continuousCustody = acquireContinuousGitCustody(gitTop, bound.binding, {
     requireIsolatedExecutor: bound.require_isolated_executor,
   });
@@ -639,6 +680,8 @@ function promoteMemoryCandidate(candidate, {
     const repoKey = `${repo}:${normSubdir}`;
     const lease = acquireMemoryOpLease(authorityVerifier, repoKey, { op: 'PROMOTE', txId });
     const tmpIndexFile = path.join(gitDir, `forge-memory-tmp-index-${txId}`);
+    let gitCasCommitted = false;
+    let promotionSucceeded = false;
     try {
       const preState = loadApprovedRepositoryMemory(gitTop, {
         repository: repo,
@@ -836,37 +879,60 @@ function promoteMemoryCandidate(candidate, {
         'commit',
         '',
       ].join('\n');
-      const casRes = gitExec(gitTop, ['-c', 'core.fsync=all', 'update-ref', '--stdin'], { input: refTxScript });
+      const casRes = gitExec(gitTop, ['-c', 'core.fsync=all', 'update-ref', '--stdin'], {
+        input: refTxScript,
+        gitDir,
+        workTree: gitTop,
+      });
       if (!casRes.ok) {
         throw new Error(`CONCURRENT_REF_CAS_CONFLICT: ${casRes.stderr || 'atomic ref update rejected'}`);
       }
+      // AUTHORITATIVE TRANSACTION COMMIT POINT REACHED (V-NX-07)
+      gitCasCommitted = true;
 
-      authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref, 'PROMOTE_MEMORY');
-      // Advance local monotonic lineage floor immediately upon authorized commit
+      if (process.env.PSB_SIGKILL_TEST_STAGE === 'AFTER_REF_CAS_BEFORE_SQLITE_RECONCILE' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+        fs.writeFileSync(
+          process.env.PSB_SIGKILL_TEST_MARKER_FILE,
+          JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SQLITE_RECONCILE', tx_id: txId, promotion_nonce: g.nonce, new_commit: newCommitSha, record_path: relPath }) + '\n'
+        );
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+      }
+
+      // V-NX-07: Single atomic idempotent reconciliation of committed Git promotion nonce + lineage floor into SQLite
       const hashMap = new Map([[nextSeq - 1, prevLineageHead], [nextSeq, newLineageHead]]);
-      authorityVerifier.replayLedger.verifyAndAdvanceLineageFloor(repo, normSubdir, nextSeq, newLineageHead, seq => hashMap.get(seq) ?? prevLineageHead);
+      const reconcileRes = authorityVerifier.replayLedger.reconcileCommittedPromotionState({
+        repository: repo,
+        targetSubdir: normSubdir,
+        committedNonces: [{ nonce: g.nonce, grant_ref: g.grant_ref, effect: 'PROMOTE_MEMORY' }],
+        observedSeq: nextSeq,
+        observedHead: newLineageHead,
+        hashBySeqFn: seq => hashMap.get(seq) ?? prevLineageHead,
+      });
 
       if (process.env.PSB_SIGKILL_TEST_STAGE === 'AFTER_REF_CAS_BEFORE_SYNC' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
         fs.writeFileSync(
           process.env.PSB_SIGKILL_TEST_MARKER_FILE,
-          JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SYNC', tx_id: txId, new_commit: newCommitSha, record_path: relPath }) + '\n'
+          JSON.stringify({ pid: process.pid, stage: 'AFTER_REF_CAS_BEFORE_SYNC', tx_id: txId, promotion_nonce: g.nonce, new_commit: newCommitSha, record_path: relPath }) + '\n'
         );
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
       }
 
       // Re-verify continuous FD custody and unchanged HEAD symbolic ref target
       continuousCustody.verifyUnchanged();
-      const symHeadAfter = gitExec(gitTop, ['symbolic-ref', 'HEAD']).stdout;
+      const symHeadAfter = gitExec(gitTop, ['symbolic-ref', 'HEAD'], { gitDir, workTree: gitTop }).stdout;
       if (symHeadAfter !== symHeadBefore) {
         throw new Error('CONTINUOUS_GIT_HEAD_SYMBOLIC_REF_CHANGED');
       }
 
       const syncedPaths = syncScopedCanonicalPaths(gitTop, observedHead, newCommitSha, relPath, normSubdir);
+      promotionSucceeded = true;
 
       return {
         promoted: true,
         created: true,
         canonical_memory_mutated: true,
+        security_state_reconciled: true,
+        reconciled_promotion_nonces: reconcileRes.reconciled_nonces,
         tx_id: txId,
         seq: nextSeq,
         commit_sha: newCommitSha,
@@ -888,7 +954,11 @@ function promoteMemoryCandidate(candidate, {
       };
     } finally {
       try { fs.unlinkSync(tmpIndexFile); } catch {}
-      lease.release();
+      if (!gitCasCommitted || promotionSucceeded) {
+        lease.release();
+      } else {
+        lease.releaseKernelOnly();
+      }
     }
   } finally {
     continuousCustody.release();
@@ -910,6 +980,9 @@ function recoverMemoryPromotion(repoRoot, {
   const normSubdir = assertCanonicalTargetSubdir(targetSubdir);
   const repo = String(repository || '').toLowerCase();
   const { gitTop, gitDir, bound } = assertBoundWorktree(repoRoot, { repository: repo, authorityVerifier });
+  if (typeof authorityVerifier.assertMutationPrerequisites === 'function') {
+    authorityVerifier.assertMutationPrerequisites(gitTop, bound);
+  }
   const continuousCustody = acquireContinuousGitCustody(gitTop, bound.binding, {
     requireIsolatedExecutor: bound.require_isolated_executor,
   });
@@ -927,8 +1000,17 @@ function recoverMemoryPromotion(repoRoot, {
 
     const repoKey = `${repo}:${normSubdir}`;
     const lease = acquireMemoryOpLease(authorityVerifier, repoKey, { op: 'RECOVER', txId: g.tx_id });
+    let recoveryCompleted = false;
     try {
-      const headRes = gitExec(gitTop, ['rev-parse', 'HEAD']);
+      if (process.env.PSB_SIGKILL_TEST_STAGE === 'MID_RECOVERY_BEFORE_COMPLETE' && process.env.PSB_SIGKILL_TEST_MARKER_FILE) {
+        fs.writeFileSync(
+          process.env.PSB_SIGKILL_TEST_MARKER_FILE,
+          JSON.stringify({ pid: process.pid, stage: 'MID_RECOVERY_BEFORE_COMPLETE', tx_id: g.tx_id }) + '\n'
+        );
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+      }
+
+      const headRes = gitExec(gitTop, ['rev-parse', 'HEAD'], { gitDir, workTree: gitTop });
       if (!headRes.ok || !SHA_PATTERN.test(headRes.stdout)) throw new Error('GIT_HEAD_UNRESOLVED');
       const observedHead = headRes.stdout;
       if (observedHead !== expectedPreSha && observedHead !== expectedPostSha) {
@@ -954,6 +1036,55 @@ function recoverMemoryPromotion(repoRoot, {
         targetSubdir: normSubdir,
       });
 
+      // V-NX-07: Verify Git authoritative receipt consistency & deterministically reconcile committed promotion nonces into SQLite!
+      const txPromotionNonce = g.tx_id.startsWith('tx-') ? g.tx_id.slice(3) : null;
+      const committedNonces = [];
+      const hashBySeq = new Map([[0, GENESIS_LINEAGE_SHA256]]);
+      let seqWalk = 0;
+      let headWalk = GENESIS_LINEAGE_SHA256;
+      for (const rec of verifiedState.records || []) {
+        seqWalk += 1;
+        headWalk = computeLineageHead(headWalk, rec.id, rec.record_sha256);
+        hashBySeq.set(seqWalk, headWalk);
+        const gp = rec.authority_certificate && rec.authority_certificate.grant_payload;
+        if (gp && gp.nonce && gp.grant_ref) {
+          committedNonces.push({ nonce: gp.nonce, grant_ref: gp.grant_ref, effect: 'PROMOTE_MEMORY' });
+        }
+      }
+
+      if (txPromotionNonce && expectedPreSha !== expectedPostSha) {
+        const receiptRef = `refs/forge/memory-receipts/${txPromotionNonce}`;
+        const receiptProbe = gitExec(gitTop, ['rev-parse', '--verify', '--quiet', receiptRef], { gitDir, workTree: gitTop });
+        if (observedHead === expectedPostSha) {
+          if (!receiptProbe.ok || receiptProbe.stdout !== expectedPostSha) {
+            throw new Error(`COMMITTED_RECEIPT_REF_INCONSISTENT: ref=${receiptRef} observed_head=${observedHead}`);
+          }
+          if (!committedNonces.some(c => c.nonce === txPromotionNonce)) {
+            throw new Error(`COMMITTED_RECORD_NONCE_MISMATCH: expected=${txPromotionNonce}`);
+          }
+        } else if (observedHead === expectedPreSha && receiptProbe.ok) {
+          throw new Error(`ORPHANED_RECEIPT_REF_INCONSISTENT: ref=${receiptRef} points=${receiptProbe.stdout}`);
+        }
+      }
+
+      const reconcileRes = authorityVerifier.replayLedger.reconcileCommittedPromotionState({
+        repository: repo,
+        targetSubdir: normSubdir,
+        committedNonces,
+        observedSeq: verifiedState.total_committed_records,
+        observedHead: verifiedState.lineage_head_sha256,
+        hashBySeqFn: s => hashBySeq.get(s),
+      });
+
+      if (
+        txPromotionNonce &&
+        expectedPreSha !== expectedPostSha &&
+        observedHead === expectedPostSha &&
+        !authorityVerifier.replayLedger.hasConsumedNonce(txPromotionNonce)
+      ) {
+        throw new Error(`RECOVERY_SECURITY_STATE_UNRECONCILED: missing promotion nonce ${txPromotionNonce}`);
+      }
+
       let syncedPaths = [];
       if (g.allowed_action === 'SYNC_SCOPED_RECORD_AND_INDEX') {
         if (observedHead !== expectedPostSha) {
@@ -965,9 +1096,13 @@ function recoverMemoryPromotion(repoRoot, {
 
       continuousCustody.verifyUnchanged();
       authorityVerifier.consumeGrantNonce(g.nonce, g.grant_ref, 'RECOVER_PROMOTION');
+      recoveryCompleted = true;
 
       return {
         recovered: true,
+        security_state_reconciled: true,
+        reconciled_promotion_nonces: reconcileRes.reconciled_nonces,
+        resumed_from_op: lease.resumedFromOp,
         tx_id: g.tx_id,
         resolution: observedHead === expectedPostSha ? 'COMMITTED_HEAD_SCOPED_SYNC' : 'UNCOMMITTED_PRE_STATE_PRESERVED',
         observed_head: observedHead,
@@ -983,7 +1118,11 @@ function recoverMemoryPromotion(repoRoot, {
         durability_boundary: 'PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED',
       };
     } finally {
-      lease.release();
+      if (recoveryCompleted || !lease.abandonedLockCleared) {
+        lease.release();
+      } else {
+        lease.releaseKernelOnly();
+      }
     }
   } finally {
     continuousCustody.release();

@@ -152,14 +152,120 @@ function pathsEqualPlatform(a, b) {
   return normA === normB;
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err && err.code === 'EPERM';
+// V-NX-01: Full ancestor-chain OS custody check from filesystem root '/' down to target file.
+// Never classifies operational authority as established if ANY ancestor is owned by or writable by
+// the executor, group/world-writable, a symlink, or if the executor runs as root (uid/euid === 0).
+function classifyAnchorAncestorIsolation(safePath) {
+  if (process.platform === 'win32' || typeof process.geteuid !== 'function') {
+    return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: 'non_posix_platform' };
   }
+  const euid = process.geteuid();
+  const uid = typeof process.getuid === 'function' ? process.getuid() : euid;
+  if (euid === 0 || uid === 0) {
+    return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: 'executor_running_as_root' };
+  }
+
+  const parsed = path.parse(safePath);
+  const rel = safePath.slice(parsed.root.length);
+  const parts = rel.split(path.sep).filter(Boolean);
+  const segments = [parsed.root];
+  let cur = parsed.root;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    segments.push(cur);
+  }
+
+  for (const seg of segments) {
+    const st = fs.lstatSync(seg);
+    if (st.isSymbolicLink()) {
+      return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: `symlink:${seg}` };
+    }
+    if (st.uid === euid || st.uid === uid) {
+      return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: `executor_owned:${seg}` };
+    }
+    if ((st.mode & 0o022) !== 0) {
+      return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: `group_or_world_writable:${seg}` };
+    }
+    if (isPathWritableByCurrentProcess(seg)) {
+      return { status: 'FIXTURE_SHARED_UID_NON_OPERATIONAL', failing_ancestor: `effectively_writable:${seg}` };
+    }
+  }
+
+  return { status: 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID', failing_ancestor: null };
+}
+
+// V-NX-05: Explicit source-level executor confinement validation (separates code checks from OS UID prerequisites).
+function verifyExecutorConfinement(repoRoot, { requireIsolatedExecutor = false } = {}) {
+  if (process.platform === 'win32' || typeof process.geteuid !== 'function') {
+    const res = {
+      status: 'FIXTURE_UNISOLATED_NON_OPERATIONAL',
+      isolated: false,
+      detail: 'non_posix_platform',
+    };
+    if (requireIsolatedExecutor) {
+      throw new Error(`OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: ${res.detail}`);
+    }
+    return res;
+  }
+
+  const euid = process.geteuid();
+  const uid = typeof process.getuid === 'function' ? process.getuid() : euid;
+  if (euid === 0 || uid === 0) {
+    const res = {
+      status: 'FIXTURE_UNISOLATED_NON_OPERATIONAL',
+      isolated: false,
+      detail: 'executor_running_as_root_uid_0',
+    };
+    if (requireIsolatedExecutor) {
+      throw new Error(`OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: ${res.detail}`);
+    }
+    return res;
+  }
+
+  const custody = inspectGitMetadataCustody(repoRoot);
+  const protectedPaths = [
+    custody.repo_root,
+    custody.git_dir,
+    path.join(custody.git_dir, 'config'),
+    path.join(custody.git_dir, 'refs'),
+    path.join(custody.git_dir, 'objects'),
+  ];
+  const hooksDir = path.join(custody.git_dir, 'hooks');
+  if (fs.existsSync(hooksDir)) protectedPaths.push(hooksDir);
+
+  for (const p of protectedPaths) {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || st.uid !== euid || (st.mode & 0o077) !== 0) {
+      const detail = `exclusive_0700_0600_owner_violation:${p}:uid=${st.uid}:euid=${euid}:mode=${(st.mode & 0o777).toString(8)}`;
+      if (requireIsolatedExecutor) {
+        throw new Error(`OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: ${detail}`);
+      }
+      return { status: 'FIXTURE_UNISOLATED_NON_OPERATIONAL', isolated: false, detail };
+    }
+  }
+
+  // Verify every ancestor of repo_root up to '/' is non-symlink, owned by root or executor, and non-group/world-writable!
+  const parsed = path.parse(custody.repo_root);
+  const parentRel = path.dirname(custody.repo_root).slice(parsed.root.length);
+  const parts = parentRel.split(path.sep).filter(Boolean);
+  let cur = parsed.root;
+  const ancestors = [parsed.root];
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    ancestors.push(cur);
+  }
+  for (const anc of ancestors) {
+    const st = fs.lstatSync(anc);
+    if (st.isSymbolicLink() || (st.mode & 0o022) !== 0 || (st.uid !== 0 && st.uid !== euid)) {
+      const detail = `unsafe_repo_ancestor:${anc}:uid=${st.uid}:mode=${(st.mode & 0o777).toString(8)}`;
+      if (requireIsolatedExecutor) {
+        throw new Error(`OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: ${detail}`);
+      }
+      return { status: 'FIXTURE_UNISOLATED_NON_OPERATIONAL', isolated: false, detail };
+    }
+  }
+
+  return { status: 'EXCLUSIVE_UID_ISOLATED_WORKSPACE', isolated: true, detail: null };
 }
 
 function statPathCustody(targetPath) {
@@ -463,6 +569,7 @@ function createMemoryAuthorityVerifier({
   rootTrustAnchorFile,
   trustBundleFile,
   stateDirectory,
+  freshnessReferenceFile = null,
   requireOperationalAuthority = false,
   allowFixtureTrust = false,
 }) {
@@ -477,9 +584,10 @@ function createMemoryAuthorityVerifier({
   }
   const safeAnchorPath = assertNoSymlinkPath(rootTrustAnchorFile);
   const safeBundlePath = assertNoSymlinkPath(trustBundleFile);
+  const safeFreshnessRefPath = freshnessReferenceFile ? assertNoSymlinkPath(freshnessReferenceFile) : null;
   const replayLedger = createReplayLedger(stateDirectory);
 
-  // IV-NX-01: Root Trust Anchor with OS-UID non-writable boundary classification
+  // V-NX-01: Root Trust Anchor with full '/' -> leaf ancestor-chain OS isolation check
   function loadVerifiedRootAnchor() {
     const safe = assertNoSymlinkPath(safeAnchorPath);
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
@@ -494,26 +602,14 @@ function createMemoryAuthorityVerifier({
       fs.closeSync(fd);
     }
 
-    let trustAnchorIsolation = 'FIXTURE_SHARED_UID_NON_OPERATIONAL';
-    if (process.platform !== 'win32' && typeof process.geteuid === 'function') {
-      const euid = process.geteuid();
-      const parentDir = path.dirname(safe);
-      const pSt = fs.lstatSync(parentDir);
-      const distinctUid = st.uid !== euid && pSt.uid !== euid;
-      const nonWritable =
-        (st.mode & 0o022) === 0 &&
-        (pSt.mode & 0o022) === 0 &&
-        !isPathWritableByCurrentProcess(safe) &&
-        !isPathWritableByCurrentProcess(parentDir);
-      if (distinctUid && nonWritable) {
-        trustAnchorIsolation = 'ISOLATED_NON_WRITABLE_DISTINCT_UID';
-      } else {
-        // Shared-UID fixture mode still requires owner-only 0600/0400 permissions!
-        if ((st.mode & 0o077) !== 0) {
-          throw new Error(`ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE: mode=${(st.mode & 0o777).toString(8)}`);
-        }
-        trustAnchorIsolation = 'FIXTURE_SHARED_UID_NON_OPERATIONAL';
-      }
+    const isolation = classifyAnchorAncestorIsolation(safe);
+    const trustAnchorIsolation = isolation.status;
+    if (
+      process.platform !== 'win32' &&
+      trustAnchorIsolation !== 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID' &&
+      (st.mode & 0o077) !== 0
+    ) {
+      throw new Error(`ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE: mode=${(st.mode & 0o777).toString(8)}`);
     }
 
     const anchor = parseStrictJson(raw);
@@ -523,6 +619,9 @@ function createMemoryAuthorityVerifier({
     if (!Number.isSafeInteger(anchor.minimum_policy_epoch) || anchor.minimum_policy_epoch < 1) {
       throw new Error('ROOT_TRUST_ANCHOR_EPOCH_INVALID');
     }
+    const maxFreshnessWindowMs = Number.isSafeInteger(anchor.max_freshness_window_ms) && anchor.max_freshness_window_ms > 0
+      ? anchor.max_freshness_window_ms
+      : 15 * 60 * 1000;
     const opFps = Array.isArray(anchor.operational_root_fingerprints) ? anchor.operational_root_fingerprints : [];
     const fixFps = Array.isArray(anchor.fixture_root_fingerprints) ? anchor.fixture_root_fingerprints : [];
     for (const fp of [...opFps, ...fixFps]) {
@@ -536,9 +635,11 @@ function createMemoryAuthorityVerifier({
     }
     return {
       ...anchor,
+      max_freshness_window_ms: maxFreshnessWindowMs,
       operationalSet: opSet,
       fixtureSet: new Set(fixFps),
       trust_anchor_isolation: trustAnchorIsolation,
+      trust_anchor_isolation_failing_ancestor: isolation.failing_ancestor,
     };
   }
 
@@ -554,9 +655,9 @@ function createMemoryAuthorityVerifier({
     const rootFp = publicKeyFingerprintSha256(rootPubHex);
 
     if (payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING') {
-      // IV-NX-01: Operational mode requires an anchor isolated outside executor's writable OS UID!
-      if (anchor.trust_anchor_isolation !== 'ISOLATED_NON_WRITABLE_DISTINCT_UID') {
-        throw new Error('OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR');
+      // V-NX-01: Operational mode requires FULL '/' -> leaf ancestor chain isolated outside executor UID!
+      if (anchor.trust_anchor_isolation !== 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID') {
+        throw new Error(`OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR: ${anchor.trust_anchor_isolation_failing_ancestor}`);
       }
       if (!anchor.operationalSet.has(rootFp)) {
         throw new Error('OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH');
@@ -589,6 +690,7 @@ function createMemoryAuthorityVerifier({
 
     validateEnrolledKeysAndSeparation(payload, rootPubHex);
     const policyDigestSha256 = sha256(canonicalSerialize(payload));
+    const revHash = computeRevocationListHash(payload);
 
     // IV-NX-01 & IV-NX-06: Commit/verify (epoch, policy_digest_sha256) in shared SQLite WAL ledger
     replayLedger.verifyAndRecordPolicyRevision(payload.policy_epoch, policyDigestSha256, anchor.minimum_policy_epoch);
@@ -607,7 +709,7 @@ function createMemoryAuthorityVerifier({
       if (c.policy_epoch !== payload.policy_epoch || c.policy_epoch < anchor.minimum_policy_epoch) {
         throw new Error('FRESHNESS_CHECKPOINT_EPOCH_MISMATCH');
       }
-      if (c.revocation_list_sha256 !== computeRevocationListHash(payload)) {
+      if (c.revocation_list_sha256 !== revHash) {
         throw new Error('FRESHNESS_CHECKPOINT_REVOCATION_MISMATCH');
       }
       if (c.policy_digest_sha256 && c.policy_digest_sha256 !== policyDigestSha256) {
@@ -619,15 +721,58 @@ function createMemoryAuthorityVerifier({
       throw new Error('FRESHNESS_CHECKPOINT_REQUIRED');
     }
 
+    // V-NX-02 / V-NX-06: Stateless short-lived on-demand External Freshness Reference (zero daemon!)
+    let externalFreshness = null;
+    if (safeFreshnessRefPath) {
+      if (payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING') {
+        const refIso = classifyAnchorAncestorIsolation(safeFreshnessRefPath);
+        if (refIso.status !== 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID') {
+          throw new Error(`OPERATIONAL_FRESHNESS_REF_NOT_ISOLATED: ${refIso.failing_ancestor}`);
+        }
+      }
+      const refRaw = openNoFollowReadUtf8(safeFreshnessRefPath, { requireSingleLink: true, maxBytes: 512 * 1024 });
+      const refEnv = parseStrictJson(refRaw);
+      const refP = refEnv && refEnv.payload;
+      if (!refP || refP.version !== 3) {
+        throw new Error('EXTERNAL_FRESHNESS_REFERENCE_VERSION_INVALID');
+      }
+      if (!verifyDomainPayloadEd25519(DOMAIN_TAGS.FRESHNESS_REFERENCE, refP, refEnv.root_signature, rootPubHex)) {
+        throw new Error('EXTERNAL_FRESHNESS_REFERENCE_SIGNATURE_INVALID');
+      }
+      if (!Number.isSafeInteger(refP.issued_at) || !Number.isSafeInteger(refP.expires_at) || refP.issued_at > now || refP.expires_at <= now) {
+        throw new Error('EXTERNAL_FRESHNESS_STALE_OR_EXPIRED');
+      }
+      if (refP.expires_at - refP.issued_at > anchor.max_freshness_window_ms) {
+        throw new Error(`EXTERNAL_FRESHNESS_WINDOW_EXCEEDED: window_ms=${refP.expires_at - refP.issued_at} max_ms=${anchor.max_freshness_window_ms}`);
+      }
+      if (
+        refP.policy_epoch !== payload.policy_epoch ||
+        refP.policy_digest_sha256 !== policyDigestSha256 ||
+        refP.revocation_list_sha256 !== revHash
+      ) {
+        throw new Error('EXTERNAL_FRESHNESS_POLICY_MISMATCH');
+      }
+      externalFreshness = refP;
+      currentFreshnessVerified = true;
+      revocationScope = 'EXTERNAL_FRESHNESS_REFERENCE_VERIFIED';
+    }
+
+    const freshnessState = externalFreshness
+      ? 'EXTERNALLY_FRESH_WITHIN_WINDOW'
+      : (currentFreshnessVerified ? 'LOCALLY_MONOTONIC_OBSERVED' : 'HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS');
+
     const genuineOperational =
       payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' &&
-      anchor.trust_anchor_isolation === 'ISOLATED_NON_WRITABLE_DISTINCT_UID' &&
-      currentFreshnessVerified;
+      anchor.trust_anchor_isolation === 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID' &&
+      freshnessState === 'EXTERNALLY_FRESH_WITHIN_WINDOW';
 
     const trustAssessment = Object.freeze({
       cryptographic_signature_valid: true,
       policy_time_window_valid: true,
       current_policy_freshness_verified: currentFreshnessVerified,
+      external_freshness_verified: Boolean(externalFreshness),
+      freshness_state: freshnessState,
+      local_state_custody: 'EXECUTOR_WRITABLE_NON_AUTHORITATIVE',
       genuine_operational_authority_established: genuineOperational,
       trust_mode: payload.trust_mode,
       trust_anchor_isolation: anchor.trust_anchor_isolation,
@@ -637,10 +782,12 @@ function createMemoryAuthorityVerifier({
 
     return Object.freeze({
       ...payload,
+      _anchor: anchor,
       _root_public_key_hex: rootPubHex,
       _root_fingerprint: rootFp,
       _policy_digest_sha256: policyDigestSha256,
       _revocation_verification_scope: revocationScope,
+      _external_freshness: externalFreshness,
       _trust_assessment: trustAssessment,
     });
   }
@@ -863,6 +1010,15 @@ function createMemoryAuthorityVerifier({
 
     if (replayLedger.hasConsumedNonce(g.nonce)) {
       throw new Error(`GRANT_REPLAY_DETECTED: nonce=${g.nonce}`);
+    }
+    if (
+      bundle._external_freshness &&
+      Number.isSafeInteger(bundle._external_freshness.grant_issued_not_before_ms) &&
+      g.issued_at < bundle._external_freshness.grant_issued_not_before_ms
+    ) {
+      throw new Error(
+        `GRANT_ISSUED_BEFORE_FRESHNESS_WATERMARK: issued_at=${g.issued_at} not_before=${bundle._external_freshness.grant_issued_not_before_ms}`
+      );
     }
 
     return Object.freeze({
@@ -1123,6 +1279,44 @@ function createMemoryAuthorityVerifier({
     });
   }
 
+  // V-NX-02 / V-NX-06: External Freshness Reference accessors & mutation gate
+  function getExternalFreshnessLineageFloor(repository, targetSubdir = 'memory') {
+    const bundle = loadVerifiedTrustBundle();
+    const ext = bundle._external_freshness;
+    if (!ext || !ext.lineage_floors || typeof ext.lineage_floors !== 'object') return null;
+    const repoFloors = ext.lineage_floors[String(repository || '').toLowerCase()];
+    const f = repoFloors && repoFloors[targetSubdir];
+    if (!f || !Number.isSafeInteger(f.min_seq) || typeof f.min_head_sha256 !== 'string' || !HEX64.test(f.min_head_sha256)) {
+      return null;
+    }
+    return Object.freeze({ min_seq: f.min_seq, min_head_sha256: f.min_head_sha256 });
+  }
+
+  function getExternalConstitutionalPin(repository) {
+    const bundle = loadVerifiedTrustBundle();
+    const ext = bundle._external_freshness;
+    if (!ext || !ext.constitutional_pins || typeof ext.constitutional_pins !== 'object') return null;
+    const p = ext.constitutional_pins[String(repository || '').toLowerCase()];
+    return p && typeof p === 'object' ? Object.freeze({ ...p }) : null;
+  }
+
+  function assertMutationPrerequisites(repoRoot, bound) {
+    const bundle = loadVerifiedTrustBundle();
+    const requireExternalFreshness =
+      bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' ||
+      bundle._anchor.require_external_freshness_for_mutation === true;
+    if (requireExternalFreshness && bundle._trust_assessment.freshness_state !== 'EXTERNALLY_FRESH_WITHIN_WINDOW') {
+      throw new Error(`EXTERNAL_FRESHNESS_REQUIRED_FOR_MUTATION: state=${bundle._trust_assessment.freshness_state}`);
+    }
+    const confinement = verifyExecutorConfinement(repoRoot, {
+      requireIsolatedExecutor: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' || Boolean(bound && bound.require_isolated_executor),
+    });
+    return Object.freeze({
+      freshness_state: bundle._trust_assessment.freshness_state,
+      executor_confinement_status: confinement.status,
+    });
+  }
+
   return Object.freeze({
     replayLedger,
     loadVerifiedRootAnchor,
@@ -1133,6 +1327,9 @@ function createMemoryAuthorityVerifier({
     consumeGrantNonce,
     getLineageCheckpoint,
     getConstitutionalManifest,
+    getExternalFreshnessLineageFloor,
+    getExternalConstitutionalPin,
+    assertMutationPrerequisites,
     isRecordRevoked,
     verifyCanonicalRecordCertificate,
     verifySignedMissionRecord,
@@ -1151,6 +1348,7 @@ function memoryAuthorityFromEnvironment(env = process.env, { stateDirectory }) {
   return createMemoryAuthorityVerifier({
     rootTrustAnchorFile,
     trustBundleFile,
+    freshnessReferenceFile: env.PSB_FRESHNESS_REFERENCE_FILE || null,
     stateDirectory,
     requireOperationalAuthority: env.PSB_REQUIRE_OPERATIONAL_AUTHORITY === '1',
     allowFixtureTrust: env.PSB_ALLOW_FIXTURE_TRUST === '1',
@@ -1166,7 +1364,8 @@ module.exports = {
   verifyEd25519Bytes,
   verifyDomainPayloadEd25519,
   pathsEqualPlatform,
-  isPidAlive,
+  classifyAnchorAncestorIsolation,
+  verifyExecutorConfinement,
   statPathCustody,
   assertNoSymlinkPath,
   openNoFollowReadUtf8,

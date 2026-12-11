@@ -255,3 +255,68 @@ class ReplayLedger:
             return {"seq": max(floor_seq, observed_seq), "head_sha256": observed_head if observed_seq > floor_seq else floor_head}
 
         return self._with_immediate(_op)
+
+    def reconcile_committed_promotion_state(
+        self,
+        repository: str,
+        target_subdir: str,
+        committed_nonces: list[dict[str, str]],
+        observed_seq: int,
+        observed_head: str,
+        hash_by_seq_fn: Callable[[int], str],
+    ) -> dict[str, Any]:
+        """V-NX-07: Atomically reconcile committed Git promotion nonces and lineage floor into local SQLite."""
+        repo_l = repository.lower()
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            reconciled: list[str] = []
+            now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            for item in committed_nonces:
+                nonce = item["nonce"]
+                grant_ref = item["grant_ref"]
+                effect = item.get("effect", "PROMOTE_MEMORY")
+                existing = conn.execute(
+                    "SELECT grant_ref FROM consumed_nonces WHERE nonce = ?", (nonce,)
+                ).fetchone()
+                if existing is not None:
+                    if existing["grant_ref"] != grant_ref:
+                        raise ValueError(f"RECONCILIATION_NONCE_CONFLICT: nonce={nonce}")
+                    continue
+                conn.execute(
+                    "INSERT INTO consumed_nonces (nonce, grant_ref, effect, consumed_at) VALUES (?, ?, ?, ?)",
+                    (nonce, grant_ref, effect, now_utc),
+                )
+                reconciled.append(nonce)
+
+            row = conn.execute(
+                "SELECT seq, head_sha256 FROM lineage_floors WHERE repository = ? AND target_subdir = ?",
+                (repo_l, target_subdir),
+            ).fetchone()
+            floor_seq = int(row["seq"]) if row is not None else 0
+            floor_head = str(row["head_sha256"]) if row is not None else GENESIS_HEAD
+            if observed_seq < floor_seq:
+                raise ValueError(f"CANONICAL_LINEAGE_LOCAL_ROLLBACK_OR_OMISSION: observed_seq={observed_seq} local_floor_seq={floor_seq}")
+            if hash_by_seq_fn(floor_seq) != floor_head:
+                raise ValueError(f"CANONICAL_LINEAGE_LOCAL_FORK_OR_OMISSION: seq={floor_seq}")
+            if observed_seq > floor_seq:
+                conn.execute(
+                    """
+                    INSERT INTO lineage_floors (repository, target_subdir, seq, head_sha256, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(repository, target_subdir) DO UPDATE SET
+                      seq = excluded.seq,
+                      head_sha256 = excluded.head_sha256,
+                      updated_at = excluded.updated_at
+                    """,
+                    (repo_l, target_subdir, observed_seq, observed_head, now_utc),
+                )
+            return {
+                "reconciled_nonces": reconciled,
+                "total_verified_nonces": len(committed_nonces),
+                "lineage_floor": {
+                    "seq": max(floor_seq, observed_seq),
+                    "head_sha256": observed_head if observed_seq > floor_seq else floor_head,
+                },
+            }
+
+        return self._with_immediate(_op)

@@ -93,6 +93,7 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
   // BUG_FIX/REFACTOR tasks with no unknown obligations, avoid seeding broad non-essential lanes.
   const hasUnknownSignals = Object.values(signals || {}).some(v => v === 'UNKNOWN');
   let proportionalNarrowed = false;
+  let effectiveControlRoots = [...controlRoots];
   if (options.inception_shadow === true && mode === 'LOW' && !hasUnknownSignals && (type === 'BUG_FIX' || type === 'REFACTOR')) {
     const kept = [];
     const newlyDeferred = [...deferred];
@@ -102,6 +103,8 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
     }
     active = kept;
     deferred = newlyDeferred;
+    const authorityRoots = effectiveControlRoots.filter(r => r.includes('AUTHORITY_AND_TRUTH'));
+    if (authorityRoots.length) effectiveControlRoots = authorityRoots;
     proportionalNarrowed = true;
   }
 
@@ -111,7 +114,7 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
     task_type: type,
     rigor_mode: mode,
     evaluated_stage: effectiveStage,
-    control_roots: [...controlRoots],
+    control_roots: effectiveControlRoots,
     lanes: active,
     deferred_lanes: deferred.map(x => ({ id: x.id, family: x.family, activates_at: x.activates_at })),
     early_constraint_summaries: earlyConstraintSummaries,

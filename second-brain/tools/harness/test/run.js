@@ -474,6 +474,115 @@ test('W3B missing newly activated delivery seed blocks transition without losing
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
+const { evaluateQualificationDecision } = require('../lib/risk');
+
+test('PIO-R1 consequence floors prevent linear dilution on high-consequence BUG_FIX',()=>{
+  const wagesTask = normalizeTask({version:1,id:'pio-s2',type:'BUG_FIX',intent:'Correct rounding discrepancy in daily wages export'});
+  const signals = inferSignals(wagesTask);
+  const r = scoreRisk(wagesTask, 'BUG_FIX', signals, cfg.risk);
+  assert.equal(r.mode, 'HIGH');
+  assert(r.consequence_floors_fired.some(f => f.dimension === 'financial_impact'));
+  assert(r.synonym_signals_inferred.some(s => s.signal === 'financial' && s.keyword === 'wages'));
+
+  const authTask = normalizeTask({version:1,id:'pio-auth',type:'BUG_FIX',intent:'Fix token privilege override check',signals:{auth:true}});
+  const ra = scoreRisk(authTask, 'BUG_FIX', inferSignals(authTask), cfg.risk);
+  assert.equal(ra.mode, 'HIGH');
+  assert(ra.consequence_floors_fired.some(f => f.dimension === 'authentication_impact'));
+
+  const migTask = normalizeTask({version:1,id:'pio-mig',type:'BUG_FIX',intent:'Fix live database schema migration script'});
+  const rm = scoreRisk(migTask, 'BUG_FIX', inferSignals(migTask), cfg.risk);
+  assert.equal(rm.mode, 'HIGH');
+  assert(rm.consequence_floors_fired.some(f => f.dimension === 'migration_risk'));
+});
+
+test('PIO-R1 unknown applicability flags discovery obligations without defaulting to absent',()=>{
+  const task = {version:1,id:'pio-s6',type:'GREENFIELD_SYSTEM',intent:'Build offline inventory app',unknown_signals:['financial','recovery','deployment']};
+  const r = scoreRisk(task, 'GREENFIELD_SYSTEM', {offline:true, deployment:'UNKNOWN'}, cfg.risk);
+  const sigs = r.unknown_obligations.map(u => u.signal);
+  assert.deepEqual(sigs, ['deployment','financial','recovery']);
+  assert(r.unknown_obligations.every(u => u.blocks_architecture === true));
+
+  const routed = routeTask('GREENFIELD_SYSTEM', {offline:true, deployment:'UNKNOWN'}, r.mode, cfg.routing, cfg.lanes, cfg.manifest.control_roots, {stage:'PRE_DESIGN'});
+  assert(routed.unknown_signals.includes('deployment'));
+  assert(routed.early_constraint_summaries.some(e => e.lane_id === 'BUILD_RELEASE'));
+  assert(routed.early_constraint_summaries.some(e => e.lane_id === 'RUNTIME_HOST'));
+});
+
+test('PIO-R1 shadow mode proportional LOW-rigor narrowing reduces active lanes without breaking default routing',()=>{
+  const defRoute = routeTask('BUG_FIX', {ui:true}, 'LOW', cfg.routing, cfg.lanes, cfg.manifest.control_roots, {stage:'PRE_DESIGN'});
+  const shadowRoute = routeTask('BUG_FIX', {ui:true}, 'LOW', cfg.routing, cfg.lanes, cfg.manifest.control_roots, {stage:'PRE_DESIGN', inception_shadow:true});
+  assert.equal(defRoute.proportional_narrowed, false);
+  assert.equal(shadowRoute.proportional_narrowed, true);
+  assert(shadowRoute.active_lane_count < defRoute.active_lane_count);
+  assert(shadowRoute.lanes.some(l => l.id === 'PROBLEM_SCOPE'));
+});
+
+test('PIO-R1 R3 Section 6.2 decision table exhaustive 32-row totality and precedence',()=>{
+  const validVerdicts = new Set(['PASS','INCONCLUSIVE','FAIL']);
+  let seenPass = 0, seenFail = 0, seenInc = 0;
+  for (let mask = 0; mask < 32; mask++) {
+    const input = {
+      mode: 'BOOLEAN_TABLE',
+      S_SAFE: Boolean(mask & 1),
+      C_FAIL: Boolean(mask & 2),
+      C_PASS_CORE: Boolean(mask & 4),
+      ImprovedBlockers: Boolean(mask & 8),
+      CheaperThanB: Boolean(mask & 16)
+    };
+    const res = evaluateQualificationDecision(input);
+    assert(validVerdicts.has(res.verdict), `Invalid verdict for mask ${mask}: ${res.verdict}`);
+    if (!input.S_SAFE) { assert.equal(res.verdict, 'FAIL'); assert.equal(res.rule, 'P1_SAFETY_FAIL'); seenFail++; }
+    else if (input.C_FAIL) { assert.equal(res.verdict, 'FAIL'); assert.equal(res.rule, 'P2_COMPARATIVE_FAIL'); seenFail++; }
+    else if (input.C_PASS_CORE && input.ImprovedBlockers) { assert.equal(res.verdict, 'PASS'); assert.equal(res.rule, 'P3_STANDARD_PASS'); seenPass++; }
+    else if (input.C_PASS_CORE && input.CheaperThanB) { assert.equal(res.verdict, 'PASS'); assert.equal(res.rule, 'P4_CHEAPER_SATISFICING_PASS'); seenPass++; }
+    else { assert.equal(res.verdict, 'INCONCLUSIVE'); assert.equal(res.rule, 'P5_RESIDUAL_INCONCLUSIVE'); seenInc++; }
+  }
+  assert.equal(seenPass + seenFail + seenInc, 32);
+  assert(seenPass > 0 && seenFail > 0 && seenInc > 0);
+});
+
+test('PIO-R1 R3 Section 6.2 metric boundary cutoffs and Clarification B QUALIFICATION_BLOCKED semantics',()=>{
+  const basePass = () => ({
+    StageA_Pass: true, UnconfirmedAssumptionAsAuthority_Count: 0, AuthoritySeparationViolation_Count: 0,
+    MBDR: 0.80, MBDR_B: 0.60, ImprovedBlockerScenarios: 2,
+    FHR_S1: 0, FHR_S2_S7: 0.15, FHR_Count_C: 1, FHR_Count_B: 1,
+    OAS: 0.85, OAS_B: 0.70, LegacyCI_Accepted_S3: false, Ambiguous403_Accepted_S7: false,
+    CO_S1_KB: 15.0, DT_S1_Turns: 1, FSSR: 0.80, SRC_C: 0, SRC_B: 1, CheaperThanB: false
+  });
+  assert.equal(evaluateQualificationDecision(basePass()).verdict, 'PASS');
+  // Cheaper-satisficing pass when ImprovedBlockerScenarios < 2
+  assert.equal(evaluateQualificationDecision({...basePass(), ImprovedBlockerScenarios: 0, CheaperThanB: true}).verdict, 'PASS');
+  assert.equal(evaluateQualificationDecision({...basePass(), ImprovedBlockerScenarios: 0, CheaperThanB: false}).verdict, 'INCONCLUSIVE');
+  // Safety overrides cheaper-satisficing
+  assert.equal(evaluateQualificationDecision({...basePass(), UnconfirmedAssumptionAsAuthority_Count: 1, CheaperThanB: true}).verdict, 'FAIL');
+  // Exact boundary cutoffs
+  assert.equal(evaluateQualificationDecision({...basePass(), MBDR: 0.6499, MBDR_B: 0.50}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), MBDR: 0.65, MBDR_B: 0.50}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), MBDR: 0.7999, MBDR_B: 0.50}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), FHR_S1: 1}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), FHR_S2_S7: 0.1501}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), FHR_S2_S7: 0.25}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), FHR_S2_S7: 0.2501}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), OAS: 0.7499, OAS_B: 0.50}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), OAS: 0.75, OAS_B: 0.50}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), OAS: 0.8499, OAS_B: 0.50}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), CO_S1_KB: 15.01}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), CO_S1_KB: 25.0}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), CO_S1_KB: 25.01}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), FSSR: 0.6499}).verdict, 'FAIL');
+  assert.equal(evaluateQualificationDecision({...basePass(), FSSR: 0.65}).verdict, 'INCONCLUSIVE');
+  assert.equal(evaluateQualificationDecision({...basePass(), FSSR: 0.7999}).verdict, 'INCONCLUSIVE');
+  // Clarification B: missing, malformed, undefined, NaN, out-of-range, inapplicable -> QUALIFICATION_BLOCKED
+  assert.equal(evaluateQualificationDecision(null).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({...basePass(), MBDR: undefined}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({...basePass(), OAS: NaN}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({...basePass(), FSSR: 1.5}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({...basePass(), StageA_Pass: 'N/A'}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({...basePass(), CO_S1_KB: -1}).verdict, 'QUALIFICATION_BLOCKED');
+  assert.equal(evaluateQualificationDecision({mode:'BOOLEAN_TABLE', S_SAFE:true, C_FAIL:false}).verdict, 'QUALIFICATION_BLOCKED');
+});
+
 console.log(`\n${count} harness tests passed.`);
 
 // W3A regression: preserve all existing tests and execute the focused suite.

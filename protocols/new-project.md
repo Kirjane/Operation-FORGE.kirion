@@ -1,55 +1,35 @@
 # New Project Protocol
 
-A new project is allowed to be born Forge-managed.
+A new project is allowed to be born Forge-managed. This protocol defines the canonical **five-phase, dependency-driven inception lifecycle** (consolidated with `second-brain/project-factory/00_PROJECT_INTAKE_PROTOCOL.md`).
 
-## Flow
+Phases are coverage areas, not a rigid waterfall: downstream discoveries may selectively reopen upstream predicates without restarting unaffected slices.
+
+## Five-Phase Inception Lifecycle
 
 ```text
-ROLE CALL
+ROLE CALL & OBSERVABLE SOURCE CHECK
   ↓
-DISCOVERY
+PHASE 1: INTENT, SCOPE & APPLICABILITY (risk-model.json + consequence floors)
   ↓
-DIGESTION
+PHASE 2: SOCRATIC DISCOVERY & FEASIBILITY (ordered decision table + bounded spikes)
   ↓
-DOMAIN / CONSTRAINT MODEL
+PHASE 3: ARCHITECTURE SELECTION & TRADEOFFS (6-step ADR model when alternatives exist)
   ↓
-ARCHITECTURE PROPOSAL
+PHASE 4: VERIFICATION & DELIVERY PLANNING (applicable oracles + target/recovery where touched)
   ↓
-USER DECISION
-  ↓
-REPOSITORY ESTABLISHMENT
-  ↓
-INITIAL FORGE NEST
-  ↓
-FIRST HANDOFF
+PHASE 5: INDEPENDENT CHALLENGE, AUTHORIZATION & BOOTSTRAP (Readiness Projection -> Forge Grant)
 ```
 
-## Discovery
+## Adaptive Depth (In-Place Risk Convergence)
 
-Gather the actual operational problem before choosing implementation details.
+Scale inception depth using Second Brain's existing `risk.mode` (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`) plus non-averageable `consequence_floors` and `unknown_obligations` in `second-brain/harness/config/risk-model.json`:
 
-Topics may include:
+- **`LOW` (minor reversible correction):** Inspect observable source, define focused test oracle, proceed. No Project Constitution, ADR, or Readiness Projection.
+- **`MEDIUM` (bounded feature):** Phase 1–2 (1–2 targeted frontier rounds), Phase 4 (reconciled acceptance oracle), compact 5-line pointer block in the existing issue/PR.
+- **`HIGH` / `CRITICAL` (new module, complex integration, new product, or consequence-floor hit):** Full applicable Phases 1–5. Obligations (persistent upgrade, recovery rehearsal, multi-option ADR, negative-auth oracle) activate **only** when their actual surface or consequence is present or `UNKNOWN`.
 
-- users and roles;
-- workflows;
-- business/domain rules;
-- data sensitivity;
-- authentication/authorization;
-- online/offline requirements;
-- infrastructure;
-- integrations;
-- deployment;
-- reliability;
-- scale;
-- compliance;
-- timeline and budget where material.
+## Digestion & Authority Boundary
 
-## Digestion
+The Maintainer remains in deliberate discovery/digestion until the active slice is safely and meaningfully decidable. Do not lock architecture on unverified critical premises or start speculative code before explicit Technical Authority authorization.
 
-The Maintainer may remain in a deliberate digestion phase while the user supplies substantial information. Do not prematurely lock architecture or start speculative code solely to create visible activity.
-
-## Architecture
-
-When context is sufficient, propose architecture with explicit decisions, assumptions, risks, and unresolved questions.
-
-Once accepted, record material closed decisions in durable project memory and establish the repository/nest before issuing the first writer handoff.
+Planning/Constitution approval (`APPROVED`) authorizes discovery, phase planning, and isolated non-production spikes only. Code mutation requires a separate signed Technical Authority Forge implementation grant.

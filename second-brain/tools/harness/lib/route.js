@@ -45,13 +45,41 @@ function applyStageScope(lanes, routing, taskType, stage) {
   return { active, deferred, effectiveStage };
 }
 
+const EARLY_CONSTRAINT_HINTS = {
+  BUILD_RELEASE: 'Verify packaging, code signing, artifact custody, and upgrade continuity before architecture lock.',
+  RUNTIME_HOST: 'Verify target OS, privileges, offline runtime capability, and persistent host constraints before design.',
+  NETWORK_OPERATIONS: 'Verify LAN/offline connectivity, firewall/port boundaries, and transport custody before delegation.',
+  COMMERCIAL_COMMITMENT: 'Verify recurring licensing, API tier limits, and Cost-Free Doctrine compliance before adopting dependencies.',
+  RELIABILITY_RECOVERY: 'Verify backup/restore, RPO/RTO bounds, and rollback safety for persistent state before schema lock.',
+  SUPPLY_CHAIN_TRUST: 'Verify third-party API/package account-tier capability via bounded probe before design commitment.'
+};
+
+const LOW_SHADOW_ESSENTIAL_LANES = new Set(['PROBLEM_SCOPE', 'CODE_QUALITY', 'VERIFICATION']);
+
+function buildEarlyConstraintSummaries(effectiveStage, deferred) {
+  if (effectiveStage !== 'PRE_DESIGN') return [];
+  const summaries = [];
+  for (const lane of deferred) {
+    if (EARLY_CONSTRAINT_HINTS[lane.id]) {
+      summaries.push({
+        lane_id: lane.id,
+        activates_at: lane.activates_at,
+        summary: EARLY_CONSTRAINT_HINTS[lane.id]
+      });
+    }
+  }
+  return summaries;
+}
+
 function routeTask(type, signals, mode, routing, registry, controlRoots, options = {}) {
   const stage = options.stage || 'PRE_DESIGN';
   const map = laneMap(registry);
   const ids = new Set(routing.always || []);
   for (const id of routing.by_task[type] || []) ids.add(id);
   for (const [signal, laneIds] of Object.entries(routing.by_signal || {})) {
-    if (signals[signal]) for (const id of laneIds) ids.add(id);
+    if (signals[signal] === true || signals[signal] === 'UNKNOWN') {
+      for (const id of laneIds) ids.add(id);
+    }
   }
   for (const id of routing.by_mode[mode] || []) ids.add(id);
   const unknown = [...ids].filter(id => !map.has(id));
@@ -59,7 +87,25 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
 
   const bySort = (a, b) => a.family.localeCompare(b.family) || a.id.localeCompare(b.id);
   const routed = [...ids].map(id => map.get(id)).sort(bySort);
-  const { active, deferred, effectiveStage } = applyStageScope(routed, routing, type, stage);
+  let { active, deferred, effectiveStage } = applyStageScope(routed, routing, type, stage);
+
+  // PIO-R1 Shadow Mode proportional LOW-rigor narrowing: for reversible LOW-rigor
+  // BUG_FIX/REFACTOR tasks with no unknown obligations, avoid seeding broad non-essential lanes.
+  const hasUnknownSignals = Object.values(signals || {}).some(v => v === 'UNKNOWN');
+  let proportionalNarrowed = false;
+  if (options.inception_shadow === true && mode === 'LOW' && !hasUnknownSignals && (type === 'BUG_FIX' || type === 'REFACTOR')) {
+    const kept = [];
+    const newlyDeferred = [...deferred];
+    for (const lane of active) {
+      if (LOW_SHADOW_ESSENTIAL_LANES.has(lane.id)) kept.push(lane);
+      else newlyDeferred.push({ ...lane, activates_at: lane.activates_at || 'PRE_IMPLEMENTATION' });
+    }
+    active = kept;
+    deferred = newlyDeferred;
+    proportionalNarrowed = true;
+  }
+
+  const earlyConstraintSummaries = buildEarlyConstraintSummaries(effectiveStage, deferred);
 
   return {
     task_type: type,
@@ -68,12 +114,15 @@ function routeTask(type, signals, mode, routing, registry, controlRoots, options
     control_roots: [...controlRoots],
     lanes: active,
     deferred_lanes: deferred.map(x => ({ id: x.id, family: x.family, activates_at: x.activates_at })),
+    early_constraint_summaries: earlyConstraintSummaries,
+    proportional_narrowed: proportionalNarrowed,
     routed_lane_count: routed.length,
     active_lane_count: active.length,
     families: [...new Set(active.map(x => x.family))].sort(),
     routed_families: [...new Set(routed.map(x => x.family))].sort(),
-    active_signals: Object.keys(signals).filter(k => signals[k]).sort()
+    active_signals: Object.keys(signals).filter(k => signals[k] === true).sort(),
+    unknown_signals: Object.keys(signals).filter(k => signals[k] === 'UNKNOWN').sort()
   };
 }
 
-module.exports = { routeTask, laneMap, applyStageScope, STAGE_ORDER };
+module.exports = { routeTask, laneMap, applyStageScope, STAGE_ORDER, EARLY_CONSTRAINT_HINTS };

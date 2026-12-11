@@ -32,10 +32,9 @@ from integrations.antigravity.factory.episodic_index import (
     two_pass_redact,
 )
 from integrations.antigravity.factory.host_session_bridge import HostSessionBridge, verify_executor_confinement
-from integrations.antigravity.factory.knowledge import (
-    Ed25519AuthorityGrantVerifier,
-    KnowledgeManager,
-)
+from integrations.antigravity.factory.knowledge import KnowledgeManager
+from integrations.antigravity.factory.memory_authority import MemoryAuthorityVerifier
+from integrations.antigravity.factory.replay_ledger import verify_operational_state_custody
 from integrations.antigravity.factory.native_boundary import native_workflow_entry
 from integrations.antigravity.factory.skill_evolution import SkillEvolutionEngine
 from integrations.antigravity.factory.skill_registry import PinnedGitSources, SkillRegistry
@@ -294,7 +293,6 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         write_protected_root_anchor(anchor_path, {
             "version": 3,
             "minimum_policy_epoch": 2,
-            "require_freshness_checkpoint": True,
             "operational_root_fingerprints": [],
             "fixture_root_fingerprints": [self.root_fp],
         })
@@ -317,7 +315,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             "repo_bindings": [self._repo_binding(repo)],
             "lineage_checkpoints": {
                 "kirjane/operation-forge.kirion": {
-                    "memory": {"expected_lineage_head_sha256": next_head, "expected_record_count": 1}
+                    "memory": {"prefix_head_sha256": next_head, "prefix_seq": 1}
                 }
             },
         }
@@ -327,22 +325,51 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         idx = EpisodicIndex(self.tmp / "ep.sqlite")
         state_dir = self.tmp / "ledger-state"
 
-        # Valid rebuild passes with checkpoint + freshness verification
+        # D-05: allowed_repositories enforcement parity in Python EpisodicIndex
+        with self.assertRaisesRegex(ValueError, "REPOSITORY_NOT_ALLOWED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=bundle_path,
+                allowed_repositories=["Kirjane/Other-Repo"],
+                state_dir=state_dir,
+                allow_fixture_trust=True,
+            )
+
+        # Offline rebuild without external freshness reference passes as HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS
         res = idx.rebuild_from_git_memory(
             repo,
             "Kirjane/Operation-FORGE.kirion",
             root_trust_anchor_path=anchor_path,
             trust_bundle_path=bundle_path,
+            allowed_repositories=["Kirjane/Operation-FORGE.kirion"],
             state_dir=state_dir,
             allow_fixture_trust=True,
         )
         self.assertEqual(res["records_indexed"], 1)
         self.assertEqual(res["checkpoint_verified"], True)
-        self.assertEqual(res["revocation_verification_scope"], "CURRENT_REVOCATION_CHECKPOINT_VERIFIED")
+        self.assertEqual(res["revocation_verification_scope"], "OFFLINE_SIGNATURE_AND_PINNED_EPOCH_ONLY")
         self.assertEqual(res["trust_assessment"]["genuine_operational_authority_established"], False)
-        self.assertEqual(res["trust_assessment"]["freshness_state"], "LOCALLY_MONOTONIC_OBSERVED")
+        self.assertEqual(res["trust_assessment"]["freshness_state"], "HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS")
+        self.assertEqual(res["trust_assessment"]["local_state_custody"], "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL")
 
-        # V-NX-02 / V-NX-06: External Freshness Reference verifies EXTERNALLY_FRESH_WITHIN_WINDOW and rejects lineage rollback on fresh host!
+        # D-01 & D-08: Legacy freshness_checkpoint inside trust bundle is retired & rejected!
+        legacy_env = sign_trust_bundle_fixture(bundle_payload, self.root_priv, self.root_pub)
+        legacy_env["freshness_checkpoint"] = {"payload": {"version": 3}, "root_signature": "00" * 64}
+        legacy_bundle_path = self.tmp / "legacy-cp-bundle.json"
+        legacy_bundle_path.write_text(json.dumps(legacy_env, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "LEGACY_FRESHNESS_CHECKPOINT_RETIRED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=legacy_bundle_path,
+                state_dir=self.tmp / "legacy-state",
+                allow_fixture_trust=True,
+            )
+
+        # D-01: External Freshness Reference verifies EXTERNALLY_FRESH_WITHIN_WINDOW and requires watermark + lineage_floors!
         ext_ref_path = self.tmp / "ext-freshness-ref.json"
         ext_ref_path.write_text(
             json.dumps(sign_freshness_reference_fixture(
@@ -362,6 +389,51 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             allow_fixture_trust=True,
         )
         self.assertEqual(res_ext["trust_assessment"]["freshness_state"], "EXTERNALLY_FRESH_WITHIN_WINDOW")
+        self.assertEqual(res_ext["revocation_verification_scope"], "EXTERNAL_FRESHNESS_REFERENCE_VERIFIED")
+
+        # D-01: Missing grant_issued_not_before_ms watermark rejected!
+        no_wm_ref = self.tmp / "ext-freshness-no-wm.json"
+        no_wm_ref.write_text(
+            json.dumps(sign_freshness_reference_fixture(
+                bundle_payload,
+                self.root_priv,
+                overrides={"grant_issued_not_before_ms": None, "lineage_floors": {"kirjane/operation-forge.kirion": {"memory": {"min_seq": 1, "min_head_sha256": next_head}}}},
+            ), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "EXTERNAL_FRESHNESS_WATERMARK_REQUIRED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=bundle_path,
+                freshness_reference_path=no_wm_ref,
+                state_dir=self.tmp / "fresh-ext-state-nowm",
+                allow_fixture_trust=True,
+            )
+
+        # D-01: Missing lineage_floors for target repo/subdir rejected when freshness_reference is active!
+        no_floor_ref = self.tmp / "ext-freshness-no-floor.json"
+        no_floor_ref.write_text(
+            json.dumps(sign_freshness_reference_fixture(bundle_payload, self.root_priv), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "EXTERNAL_FRESHNESS_LINEAGE_FLOOR_REQUIRED"):
+            idx.rebuild_from_git_memory(
+                repo,
+                "Kirjane/Operation-FORGE.kirion",
+                root_trust_anchor_path=anchor_path,
+                trust_bundle_path=bundle_path,
+                freshness_reference_path=no_floor_ref,
+                state_dir=self.tmp / "fresh-ext-state-nofloor",
+                allow_fixture_trust=True,
+            )
+
+        # D-04: Operational state custody fails closed on unisolated fixture directory!
+        sc = verify_operational_state_custody(state_dir, require_isolated_state=False)
+        self.assertEqual(sc["status"], "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL")
+        with self.assertRaisesRegex(ValueError, "OPERATIONAL_STATE_CUSTODY_UNSATISFIED"):
+            verify_operational_state_custody(state_dir, require_isolated_state=True)
 
         # Oversized freshness TTL rejected!
         wide_ref_path = self.tmp / "ext-freshness-wide.json"
@@ -496,12 +568,43 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             )
 
     def test_cr01_cr02_cr08_knowledge_manager_and_skill_evolution(self) -> None:
-        # CR-02: Aliased public key across issuer and reviewer MUST fail at verifier construction!
-        with self.assertRaisesRegex(AuthorityError, "DUPLICATE_PUBLIC_KEY_MATERIAL"):
-            Ed25519AuthorityGrantVerifier(
-                issuer_public_keys={"issuer-1": {"actor_id": "engineer-kirch", "public_key_hex": self.issuer_pub}},
-                reviewer_public_keys={"reviewer-alias": {"actor_id": "kirion-nox", "public_key_hex": self.issuer_pub}},
-            )
+        now_ms = int(time.time() * 1000)
+        anchor_path = self.tmp / "km-root-anchor.json"
+        write_protected_root_anchor(anchor_path, {
+            "version": 3,
+            "minimum_policy_epoch": 2,
+            "operational_root_fingerprints": [],
+            "fixture_root_fingerprints": [self.root_fp],
+        })
+
+        # CR-02 & D-06: Aliased public key across issuer and reviewer MUST fail in unified MemoryAuthorityVerifier!
+        alias_bundle_path = self.tmp / "alias-bundle.json"
+        alias_payload = {
+            "version": 3,
+            "trust_mode": "FIXTURE_TEST_KEYRING",
+            "policy_epoch": 2,
+            "issued_at": now_ms - 5000,
+            "expires_at": now_ms + 3_600_000,
+            "revoked_grants": [],
+            "revoked_keys": [],
+            "revoked_actors": [],
+            "revoked_nonces": [],
+            "revoked_records": [],
+            "keys": [
+                {"key_id": "issuer-1", "actor_id": "engineer-kirch", "roles": ["AuthorityIssuer"], "public_key_hex": self.issuer_pub},
+                {"key_id": "reviewer-alias", "actor_id": "kirion-nox", "roles": ["Reviewer"], "public_key_hex": self.issuer_pub},
+            ],
+            "repo_bindings": [],
+        }
+        alias_bundle_path.write_text(json.dumps(sign_trust_bundle_fixture(alias_payload, self.root_priv, self.root_pub), indent=2) + "\n", encoding="utf-8")
+        alias_verifier = MemoryAuthorityVerifier(
+            root_trust_anchor_path=anchor_path,
+            trust_bundle_path=alias_bundle_path,
+            state_dir=self.tmp / "alias-state",
+            allow_fixture_trust=True,
+        )
+        with self.assertRaisesRegex(ValueError, "DUPLICATE_PUBLIC_KEY_MATERIAL"):
+            alias_verifier.load_verified_trust_bundle()
 
         km = KnowledgeManager(self.tmp / "knowledge")
         sha = "a" * 40
@@ -522,18 +625,39 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         prop_body = {k: v for k, v in prop.items() if k != "proposal_path"}
         prop_sha = hashlib.sha256(canonical_serialize(prop_body).encode("utf-8")).hexdigest()
 
-        ledger_file = self.tmp / "py-nonces.json"
-        verifier = Ed25519AuthorityGrantVerifier(
-            issuer_public_keys={"issuer-1": {"actor_id": "engineer-kirch", "public_key_hex": self.issuer_pub}},
-            reviewer_public_keys={
-                "reviewer-1": {"actor_id": "kirion-nox", "public_key_hex": self.reviewer_pub},
-                "author-rev": {"actor_id": "antigravity-executor", "public_key_hex": self.agent_pub},
-            },
-            minimum_policy_epoch=2,
-            nonce_ledger_path=ledger_file,
-            keyring_origin="FIXTURE_TEST_KEYRING",
+        km_bundle_payload = {
+            "version": 3,
+            "trust_mode": "FIXTURE_TEST_KEYRING",
+            "policy_epoch": 2,
+            "issued_at": now_ms - 5000,
+            "expires_at": now_ms + 3_600_000,
+            "revoked_grants": [],
+            "revoked_keys": [],
+            "revoked_actors": [],
+            "revoked_nonces": [],
+            "revoked_records": [],
+            "keys": [
+                {"key_id": "issuer-1", "actor_id": "engineer-kirch", "roles": ["AuthorityIssuer"], "public_key_hex": self.issuer_pub},
+                {"key_id": "reviewer-1", "actor_id": "kirion-nox", "roles": ["Reviewer"], "public_key_hex": self.reviewer_pub},
+                {"key_id": "author-rev", "actor_id": "antigravity-executor", "roles": ["Reviewer"], "public_key_hex": self.agent_pub},
+            ],
+            "repo_bindings": [],
+        }
+        km_bundle_path = self.tmp / "km-trust-bundle.json"
+        km_bundle_path.write_text(json.dumps(sign_trust_bundle_fixture(km_bundle_payload, self.root_priv, self.root_pub), indent=2) + "\n", encoding="utf-8")
+        km_fresh_path = self.tmp / "km-fresh-ref.json"
+        km_fresh_path.write_text(
+            json.dumps(sign_freshness_reference_fixture(km_bundle_payload, self.root_priv, overrides={"grant_issued_not_before_ms": now_ms - 60_000}), indent=2) + "\n",
+            encoding="utf-8",
         )
-        now_s = int(time.time())
+        ledger_dir = self.tmp / "py-km-ledger"
+        verifier = MemoryAuthorityVerifier(
+            root_trust_anchor_path=anchor_path,
+            trust_bundle_path=km_bundle_path,
+            freshness_reference_path=km_fresh_path,
+            state_dir=ledger_dir,
+            allow_fixture_trust=True,
+        )
 
         def mk_grant(**ov: Any) -> dict[str, Any]:
             payload = {
@@ -542,20 +666,32 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 "proposal_sha256": prop_sha,
                 "author_id": "antigravity-executor",
                 "issuer_id": "engineer-kirch",
+                "issuer_key_id": ov.get("issuer_key_id", "issuer-1"),
                 "reviewer_id": ov.get("reviewer_id", "kirion-nox"),
+                "reviewer_key_id": ov.get("reviewer_key_id", "reviewer-1"),
                 "decision": ov.get("decision", "VERIFIED_FOR_PROMOTION"),
                 "grant_ref": ov.get("grant_ref", "GRANT-KM-V3-1"),
                 "nonce": ov.get("nonce", "km-v3-nonce-1234567890ab"),
                 "policy_epoch": ov.get("policy_epoch", 2),
-                "issued_at": now_s - 5,
-                "expires_at": now_s + 3600,
+                "issued_at": ov.get("issued_at", now_ms - 5000),
+                "expires_at": ov.get("expires_at", now_ms + 3_600_000),
             }
             return sign_proposal_grant_fixture(
                 payload,
-                issuer_key_id="issuer-1",
+                issuer_key_id=payload["issuer_key_id"],
                 issuer_priv=ov.get("issuer_priv", self.issuer_priv),
-                reviewer_key_id=ov.get("reviewer_key_id", "reviewer-1"),
+                reviewer_key_id=payload["reviewer_key_id"],
                 reviewer_priv=ov.get("reviewer_priv", self.reviewer_priv),
+            )
+
+        # D-01: Grant issued before freshness watermark rejected in unified proposal verifier!
+        with self.assertRaisesRegex(AuthorityError, "GRANT_ISSUED_BEFORE_FRESHNESS_WATERMARK"):
+            km.record_proposal_disposition(
+                prop["proposal_id"],
+                decision="VERIFIED_FOR_PROMOTION",
+                rationale="Pre-watermark",
+                signed_grant_envelope=mk_grant(nonce="km-v3-old-wm-nonce-123456", issued_at=now_ms - 120_000),
+                authority_verifier=verifier,
             )
 
         with self.assertRaisesRegex(AuthorityError, "SELF_APPROVAL_DENIED"):
@@ -576,8 +712,10 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             authority_verifier=verifier,
         )
         self.assertEqual(disp["reviewer_id"], "kirion-nox")
+        self.assertEqual(disp["trust_mode"], "FIXTURE_TEST_KEYRING")
 
-        with self.assertRaisesRegex(AuthorityError, "GRANT_NONCE_REPLAYED"):
+        # D-08: Unified error code GRANT_REPLAY_DETECTED across Node and Python!
+        with self.assertRaisesRegex(AuthorityError, "GRANT_REPLAY_DETECTED"):
             km.record_proposal_disposition(
                 prop["proposal_id"],
                 decision="VERIFIED_FOR_PROMOTION",
@@ -587,7 +725,7 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
             )
 
         # CR-08 & IV-NX-06: Corrupt SQLite replay ledger refuses instead of resetting!
-        sqlite_ledger = ledger_file.parent / "authority-replay-ledger.sqlite"
+        sqlite_ledger = ledger_dir / "authority-replay-ledger.sqlite"
         sqlite_ledger.write_text("NOT_A_VALID_SQLITE_DB_HEADER_CORRUPT", encoding="utf-8")
         with self.assertRaisesRegex(AuthorityError, "REPLAY_LEDGER_CORRUPT"):
             km.record_proposal_disposition(
@@ -616,11 +754,12 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
         )
         sp_body = {k: v for k, v in sp.items() if k != "proposal_path"}
         sp_sha = hashlib.sha256(canonical_serialize(sp_body).encode("utf-8")).hexdigest()
-        clean_verifier = Ed25519AuthorityGrantVerifier(
-            issuer_public_keys={"issuer-1": {"actor_id": "engineer-kirch", "public_key_hex": self.issuer_pub}},
-            reviewer_public_keys={"reviewer-1": {"actor_id": "kirion-nox", "public_key_hex": self.reviewer_pub}},
-            minimum_policy_epoch=2,
-            keyring_origin="FIXTURE_TEST_KEYRING",
+        clean_verifier = MemoryAuthorityVerifier(
+            root_trust_anchor_path=anchor_path,
+            trust_bundle_path=km_bundle_path,
+            freshness_reference_path=km_fresh_path,
+            state_dir=self.tmp / "py-sk-ledger",
+            allow_fixture_trust=True,
         )
         sp_grant = sign_proposal_grant_fixture(
             {
@@ -629,13 +768,15 @@ class TestPythonExperientialIntelligenceV3(unittest.TestCase):
                 "proposal_sha256": sp_sha,
                 "author_id": "antigravity-executor",
                 "issuer_id": "engineer-kirch",
+                "issuer_key_id": "issuer-1",
                 "reviewer_id": "kirion-nox",
+                "reviewer_key_id": "reviewer-1",
                 "decision": "APPROVED_FOR_PR",
                 "grant_ref": "GRANT-SK-V3",
                 "nonce": "skill-v3-nonce-1234567890",
                 "policy_epoch": 2,
-                "issued_at": now_s - 5,
-                "expires_at": now_s + 3600,
+                "issued_at": now_ms - 5000,
+                "expires_at": now_ms + 3_600_000,
             },
             issuer_key_id="issuer-1",
             issuer_priv=self.issuer_priv,

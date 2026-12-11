@@ -130,10 +130,10 @@ function deriveAuthoritativeObligations({
       throw new Error('CONSTITUTIONAL_MANIFEST_VERSION_INVALID');
     }
     manifestSha256 = sha256(canonicalSerialize(protectedManifest));
-    if (
-      mission.constitutional_manifest_version !== undefined &&
-      mission.constitutional_manifest_version !== protectedManifest.manifest_version
-    ) {
+    if (!Number.isSafeInteger(mission.constitutional_manifest_version)) {
+      throw new Error('CONSTITUTIONAL_MANIFEST_VERSION_REQUIRED');
+    }
+    if (mission.constitutional_manifest_version !== protectedManifest.manifest_version) {
       throw new Error(
         `CONSTITUTIONAL_MANIFEST_VERSION_MISMATCH: mission=${mission.constitutional_manifest_version} manifest=${protectedManifest.manifest_version}`
       );
@@ -152,10 +152,12 @@ function deriveAuthoritativeObligations({
 
     const activeSources = Array.isArray(protectedManifest.mandatory_sources) ? protectedManifest.mandatory_sources : [];
     const removals = Array.isArray(protectedManifest.authorized_removals) ? protectedManifest.authorized_removals : [];
+    const declaredSourcePaths = new Set();
     for (const ms of activeSources) {
       if (!ms || typeof ms.path !== 'string' || !ms.path.trim()) {
         throw new Error('CONSTITUTIONAL_MANIFEST_ENTRY_INVALID');
       }
+      declaredSourcePaths.add(ms.path);
       const st = ms.status ?? 'ACTIVE';
       if (st !== 'ACTIVE' && st !== 'REMOVED') {
         throw new Error(`CONSTITUTIONAL_MANIFEST_STATUS_INVALID: ${ms.path}`);
@@ -173,14 +175,28 @@ function deriveAuthoritativeObligations({
       if (!rem || typeof rem.path !== 'string' || !rem.authorization_ref || !rem.reason) {
         throw new Error('CONSTITUTIONAL_REMOVAL_ENTRY_INVALID');
       }
+      if (!declaredSourcePaths.has(rem.path)) {
+        throw new Error(`CONSTITUTIONAL_REMOVAL_UNKNOWN_SOURCE: ${rem.path}`);
+      }
+      authorizedRemovalMap.set(rem.path, rem);
+    }
+    const survivingActiveSources = new Set();
+    for (const mPath of manifestSourceMap.keys()) {
+      if (!authorizedRemovalMap.has(mPath)) {
+        survivingActiveSources.add(mPath);
+      }
+    }
+    if (survivingActiveSources.size === 0) {
+      throw new Error('CONSTITUTIONAL_MANIFEST_EMPTY');
+    }
+    for (const rem of removals) {
       if (rem.superseded_by) {
-        if (!manifestSourceMap.has(rem.superseded_by)) {
-          throw new Error(`CONSTITUTIONAL_REMOVAL_REPLACEMENT_INACTIVE: ${rem.superseded_by}`);
+        if (rem.superseded_by === rem.path || !survivingActiveSources.has(rem.superseded_by)) {
+          throw new Error(`CONSTITUTIONAL_REMOVAL_CHAINED_TARGET_DENIED: ${rem.path} -> ${rem.superseded_by}`);
         }
       } else if (rem.disposition !== 'RETIRED') {
         throw new Error('CONSTITUTIONAL_REMOVAL_ENTRY_INVALID');
       }
-      authorizedRemovalMap.set(rem.path, rem);
     }
     // V-NX-08: Every removed mandatory source MUST have an explicit Root-signed authorized_removals entry!
     for (const remSrc of removedManifestSources) {
@@ -242,6 +258,7 @@ function deriveAuthoritativeObligations({
 
     // Cross-verify against Root-signed protected constitutional manifest when present!
     const mEntry = manifestSourceMap.get(pin.path);
+    const manifestRuleTexts = new Set();
     if (mEntry) {
       if (mEntry.expected_blob_sha && blobIdRes.stdout !== mEntry.expected_blob_sha) {
         throw new Error(`CONSTITUTIONAL_MANIFEST_BLOB_MISMATCH: ${pin.path}`);
@@ -255,6 +272,23 @@ function deriveAuthoritativeObligations({
         if (!mrId || !mrText || !content.includes(mrText)) {
           throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: ${mrId} in ${pin.path}`);
         }
+        if (mr.applicability !== undefined) {
+          if (typeof mr.applicability === 'string') {
+            if (!mr.applicability.trim()) {
+              throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${mrId} in ${pin.path}`);
+            }
+          } else if (mr.applicability && typeof mr.applicability === 'object' && !Array.isArray(mr.applicability)) {
+            if (Array.isArray(mr.applicability.repositories)) {
+              const applies = mr.applicability.repositories.some(
+                r => String(r).toLowerCase() === String(repository).toLowerCase()
+              );
+              if (!applies) continue;
+            }
+          } else {
+            throw new Error(`CONSTITUTIONAL_RULE_APPLICABILITY_INVALID: ${mrId} in ${pin.path}`);
+          }
+        }
+        manifestRuleTexts.add(mrText);
         verifiedConstitutionalRules.push(`[${pin.path} | ${mrId}] ${mrText}`);
       }
     }
@@ -263,20 +297,23 @@ function deriveAuthoritativeObligations({
     if (requiredRules.length === 0) {
       throw new Error(`CONSTITUTIONAL_REQUIRED_RULES_EMPTY: ${pin.path}`);
     }
+    let extraMissionRules = 0;
     for (const ruleText of requiredRules) {
       const trimmed = String(ruleText || '').trim();
       if (!trimmed || !content.includes(trimmed)) {
         throw new Error(`CONSTITUTIONAL_RULE_MISSING_IN_SOURCE: "${trimmed}" not found in ${pin.path}`);
       }
-      if (!mEntry) {
+      // D-03: Never silently drop mission required_rules when protectedManifest is present!
+      if (!manifestRuleTexts.has(trimmed)) {
         verifiedConstitutionalRules.push(`[${pin.path}] ${trimmed}`);
+        extraMissionRules += 1;
       }
     }
     constitutionalDigests.push({
       path: pin.path,
       blob_sha: blobIdRes.stdout,
       sha256: actualSha256,
-      rules_verified: mEntry ? (mEntry.mandatory_rules || []).length : requiredRules.length,
+      rules_verified: (mEntry ? manifestRuleTexts.size : 0) + extraMissionRules,
     });
   }
 

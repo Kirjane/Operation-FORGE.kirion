@@ -4,202 +4,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import time
 from pathlib import Path
 from typing import Any
 
 from .authority import MISSION_ID_RE, AuthorityError, is_valid_git_sha
-from .canonical_json import DOMAIN_TAGS
 from .canonical_json import canonical_serialize as _canonical_json
-from .ed25519_verify import (
-    validate_ed25519_public_key_hex,
-    verify_domain_payload_ed25519,
-)
 from .evidence import FORGE_LEVEL_TO_CERTAINTY_CEILING, translate_harness_capabilities_to_forge
-from .replay_ledger import ReplayLedger
-
-HEX128_RE_CHARS = frozenset("0123456789abcdef")
-
-
-class Ed25519AuthorityGrantVerifier:
-    """Verification-only Ed25519 verifier backed by shared SQLite WAL replay ledger (CR-01/02, IV-NX-06)."""
-
-    def __init__(
-        self,
-        *,
-        issuer_public_keys: dict[str, dict[str, str]],
-        reviewer_public_keys: dict[str, dict[str, str]],
-        minimum_policy_epoch: int = 1,
-        revoked_grants: set[str] | None = None,
-        revoked_actors: set[str] | None = None,
-        revoked_key_ids: set[str] | None = None,
-        nonce_ledger_path: Path | None = None,
-        keyring_origin: str = "EXTERNAL_OPERATIONAL_KEYRING",
-    ) -> None:
-        if not issuer_public_keys:
-            raise AuthorityError("ISSUER_PUBLIC_KEYS_REQUIRED")
-        if not reviewer_public_keys:
-            raise AuthorityError("REVIEWER_PUBLIC_KEYS_REQUIRED")
-        if type(minimum_policy_epoch) is not int or minimum_policy_epoch < 1:
-            raise AuthorityError("INVALID_POLICY_EPOCH")
-
-        seen_pubs: dict[str, str] = {}
-        self._issuer_keys: dict[str, dict[str, str]] = {}
-        for kid, rec in issuer_public_keys.items():
-            actor = str((rec or {}).get("actor_id") or "").strip()
-            pub = str((rec or {}).get("public_key_hex") or "")
-            if not actor:
-                raise AuthorityError(f"INVALID_ISSUER_ACTOR: {kid}")
-            try:
-                validate_ed25519_public_key_hex(pub)
-            except ValueError as exc:
-                raise AuthorityError(f"INVALID_ISSUER_PUBLIC_KEY: {kid} ({exc})") from exc
-            if pub in seen_pubs:
-                raise AuthorityError(f"DUPLICATE_PUBLIC_KEY_MATERIAL: {kid} aliases {seen_pubs[pub]}")
-            seen_pubs[pub] = kid
-            self._issuer_keys[kid] = {"actor_id": actor, "public_key_hex": pub}
-
-        self._reviewer_keys: dict[str, dict[str, str]] = {}
-        for kid, rec in reviewer_public_keys.items():
-            actor = str((rec or {}).get("actor_id") or "").strip()
-            pub = str((rec or {}).get("public_key_hex") or "")
-            if not actor:
-                raise AuthorityError(f"INVALID_REVIEWER_ACTOR: {kid}")
-            try:
-                validate_ed25519_public_key_hex(pub)
-            except ValueError as exc:
-                raise AuthorityError(f"INVALID_REVIEWER_PUBLIC_KEY: {kid} ({exc})") from exc
-            if kid in self._issuer_keys:
-                raise AuthorityError(f"DUPLICATE_KEY_ID: {kid}")
-            if pub in seen_pubs:
-                raise AuthorityError(f"DUPLICATE_PUBLIC_KEY_MATERIAL: {kid} aliases {seen_pubs[pub]}")
-            seen_pubs[pub] = kid
-            self._reviewer_keys[kid] = {"actor_id": actor, "public_key_hex": pub}
-
-        self._minimum_policy_epoch = minimum_policy_epoch
-        self._revoked_grants = set(revoked_grants or set())
-        self._revoked_actors = {a.lower() for a in (revoked_actors or set())}
-        self._revoked_key_ids = set(revoked_key_ids or set())
-        self._ledger = ReplayLedger(Path(nonce_ledger_path).parent if Path(nonce_ledger_path).suffix else Path(nonce_ledger_path)) if nonce_ledger_path else None
-        self._memory_nonces: set[str] = set()
-        self._keyring_origin = keyring_origin
-
-    def verify_grant(
-        self,
-        envelope: dict[str, Any],
-        *,
-        expected_proposal_id: str,
-        expected_proposal_sha256: str,
-        immutable_author_id: str,
-        consume_nonce: bool = True,
-    ) -> dict[str, Any]:
-        if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), dict):
-            raise AuthorityError("SIGNED_GRANT_ENVELOPE_REQUIRED")
-
-        issuer_key_id = str(envelope.get("issuer_key_id") or "").strip()
-        reviewer_key_id = str(envelope.get("reviewer_key_id") or "").strip()
-        issuer_sig = str(envelope.get("issuer_signature_hex") or "").strip()
-        reviewer_sig = str(envelope.get("reviewer_signature_hex") or "").strip()
-
-        if issuer_key_id in self._revoked_key_ids:
-            raise AuthorityError("ISSUER_KEY_REVOKED")
-        if reviewer_key_id in self._revoked_key_ids:
-            raise AuthorityError("REVIEWER_KEY_REVOKED")
-        if issuer_key_id not in self._issuer_keys:
-            raise AuthorityError("UNAUTHORIZED_ISSUER_KEY")
-        if reviewer_key_id not in self._reviewer_keys:
-            raise AuthorityError("UNAUTHORIZED_REVIEWER_KEY")
-
-        issuer_entry = self._issuer_keys[issuer_key_id]
-        reviewer_entry = self._reviewer_keys[reviewer_key_id]
-        issuer_pub = issuer_entry["public_key_hex"]
-        reviewer_pub = reviewer_entry["public_key_hex"]
-        if (
-            issuer_key_id == reviewer_key_id
-            or issuer_pub == reviewer_pub
-            or issuer_entry["actor_id"].lower() == reviewer_entry["actor_id"].lower()
-        ):
-            raise AuthorityError("ISSUER_REVIEWER_SEPARATION_VIOLATED")
-
-        if len(issuer_sig) != 128 or not set(issuer_sig) <= HEX128_RE_CHARS:
-            raise AuthorityError("SIGNED_GRANT_ISSUER_SIGNATURE_INVALID")
-        if len(reviewer_sig) != 128 or not set(reviewer_sig) <= HEX128_RE_CHARS:
-            raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
-
-        payload = envelope["payload"]
-        if payload.get("version") != 3:
-            raise AuthorityError("GRANT_VERSION_INVALID")
-        if not verify_domain_payload_ed25519(DOMAIN_TAGS["PROPOSAL_GRANT"], payload, issuer_sig, issuer_pub):
-            raise AuthorityError("SIGNED_GRANT_ISSUER_SIGNATURE_INVALID")
-        if not verify_domain_payload_ed25519(DOMAIN_TAGS["PROPOSAL_GRANT"], payload, reviewer_sig, reviewer_pub):
-            raise AuthorityError("SIGNED_GRANT_REVIEWER_SIGNATURE_INVALID")
-
-        grant_epoch = payload.get("policy_epoch")
-        if type(grant_epoch) is not int or grant_epoch < self._minimum_policy_epoch:
-            raise AuthorityError("STALE_POLICY_EPOCH")
-
-        now_s = int(time.time())
-        issued_at = payload.get("issued_at")
-        expires_at = payload.get("expires_at")
-        if type(issued_at) is not int or type(expires_at) is not int or issued_at > now_s or expires_at <= now_s:
-            raise AuthorityError("SIGNED_GRANT_EXPIRED_OR_UNVALIDATED_TIME")
-
-        grant_ref = str(payload.get("grant_ref") or "").strip()
-        if not grant_ref or payload.get("revoked") is True or grant_ref in self._revoked_grants:
-            raise AuthorityError("SIGNED_GRANT_REVOKED_OR_MISSING_REF")
-
-        nonce = str(payload.get("nonce") or "").strip()
-        if len(nonce) < 16:
-            raise AuthorityError("GRANT_NONCE_REQUIRED")
-
-        if payload.get("proposal_id") != expected_proposal_id:
-            raise AuthorityError("GRANT_PROPOSAL_ID_MISMATCH")
-        if payload.get("proposal_sha256") != expected_proposal_sha256:
-            raise AuthorityError("GRANT_PAYLOAD_MISMATCH")
-
-        grant_author = str(payload.get("author_id") or "").strip()
-        if not immutable_author_id or grant_author.lower() != immutable_author_id.strip().lower():
-            raise AuthorityError("GRANT_AUTHOR_MISMATCH")
-
-        if str(payload.get("issuer_id") or "").strip().lower() != issuer_entry["actor_id"].lower():
-            raise AuthorityError("ISSUER_KEY_IDENTITY_MISMATCH")
-        reviewer_id = str(payload.get("reviewer_id") or "").strip()
-        authenticated_reviewer = reviewer_entry["actor_id"]
-        if not reviewer_id or reviewer_id.lower() != authenticated_reviewer.lower():
-            raise AuthorityError("REVIEWER_KEY_IDENTITY_MISMATCH")
-        if authenticated_reviewer.lower() in self._revoked_actors or issuer_entry["actor_id"].lower() in self._revoked_actors:
-            raise AuthorityError("ACTOR_REVOKED")
-        if (
-            authenticated_reviewer.lower() == immutable_author_id.strip().lower()
-            or issuer_entry["actor_id"].lower() == immutable_author_id.strip().lower()
-        ):
-            raise AuthorityError("SELF_APPROVAL_DENIED")
-
-        if consume_nonce:
-            if self._ledger is not None:
-                try:
-                    self._ledger.consume_nonce(
-                        nonce,
-                        grant_ref,
-                        "PROPOSAL_DISPOSITION",
-                        min_epoch=self._minimum_policy_epoch,
-                        grant_epoch=grant_epoch,
-                    )
-                except ValueError as exc:
-                    raise AuthorityError(str(exc)) from exc
-            else:
-                if nonce in self._memory_nonces:
-                    raise AuthorityError("GRANT_NONCE_REPLAYED")
-                self._memory_nonces.add(nonce)
-
-        return {
-            **payload,
-            "issuer_id": issuer_entry["actor_id"],
-            "reviewer_id": authenticated_reviewer,
-            "issuer_key_id": issuer_key_id,
-            "reviewer_key_id": reviewer_key_id,
-            "keyring_origin": self._keyring_origin,
-        }
+from .memory_authority import MemoryAuthorityVerifier
 
 CONSTITUTIONAL_TARGETS = (
     "AGENTS.md",
@@ -456,10 +267,10 @@ class KnowledgeManager:
         decision: str,
         rationale: str,
         signed_grant_envelope: dict[str, Any],
-        authority_verifier: Ed25519AuthorityGrantVerifier,
+        authority_verifier: MemoryAuthorityVerifier,
     ) -> dict[str, Any]:
-        """Record an Ed25519-authenticated non-author disposition (never trusts caller identities)."""
-        if not isinstance(authority_verifier, Ed25519AuthorityGrantVerifier):
+        """Record an Ed25519-authenticated non-author disposition via unified MemoryAuthorityVerifier."""
+        if not isinstance(authority_verifier, MemoryAuthorityVerifier):
             raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("VERIFIED_FOR_PROMOTION", "REJECTED", "DEFERRED"):
             raise AuthorityError(f"Invalid proposal disposition: {decision!r}")
@@ -472,7 +283,7 @@ class KnowledgeManager:
         proposal = json.loads(raw)
         proposal_sha256 = hashlib.sha256(_canonical_json(proposal).encode("utf-8")).hexdigest()
         immutable_author = str(proposal.get("author_id") or "").strip()
-        verified = authority_verifier.verify_grant(
+        verified = authority_verifier.verify_proposal_grant(
             signed_grant_envelope,
             expected_proposal_id=proposal_id,
             expected_proposal_sha256=proposal_sha256,
@@ -488,7 +299,7 @@ class KnowledgeManager:
             "reviewer_id": verified["reviewer_id"],
             "reviewer_key_id": verified["reviewer_key_id"],
             "issuer_key_id": verified["issuer_key_id"],
-            "keyring_origin": verified["keyring_origin"],
+            "trust_mode": verified["trust_mode"],
             "author_id": immutable_author,
             "grant_ref": verified["grant_ref"],
             "nonce": verified["nonce"],

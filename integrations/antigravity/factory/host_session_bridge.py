@@ -26,10 +26,9 @@ from .authority import AuthorityError, is_valid_git_sha
 from .canonical_json import canonical_serialize as canonical_json
 from .episodic_index import two_pass_redact
 from .knowledge import _is_constitutional_target
-
-DANGEROUS_GIT_CONFIG_RE = re.compile(
-    r"(?:^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=|^\s*\[include(?:If\b[^\]]*)?\])",
-    re.IGNORECASE | re.MULTILINE,
+from .memory_authority import (
+    inspect_git_metadata_custody as _inspect_git_metadata_custody_raw,
+    verify_executor_confinement,
 )
 
 SUPPORTED_HOSTS = frozenset({"antigravity", "codex", "chatgpt", "stdio_mcp"})
@@ -76,123 +75,11 @@ def _git(repo_root: Path, *args: str) -> str:
 
 
 def _inspect_git_metadata_custody(git_top: Path) -> dict[str, Any]:
-    """CR-07: Bind & verify worktree + Git metadata custody (.git, config, refs, objects, HEAD)."""
-    if git_top.is_symlink() or (hasattr(git_top, "is_junction") and git_top.is_junction()):
-        raise AuthorityError("WORKTREE_SYMLINK_OR_JUNCTION_DENIED")
-    wt_st = os.stat(git_top, follow_symlinks=False)
-    if not stat.S_ISDIR(wt_st.st_mode):
-        raise AuthorityError("WORKTREE_NOT_DIRECTORY")
-    git_entry = git_top / ".git"
-    if git_entry.is_symlink() or (hasattr(git_entry, "is_junction") and git_entry.is_junction()):
-        raise AuthorityError("GIT_DIR_SYMLINK_DENIED")
-    ge_st = os.stat(git_entry, follow_symlinks=False)
-    git_dir = git_entry
-    if stat.S_ISREG(ge_st.st_mode):
-        if ge_st.st_nlink != 1:
-            raise AuthorityError("GIT_WORKTREE_POINTER_HARDLINK_DENIED")
-        raw = git_entry.read_text(encoding="utf-8").strip()
-        if not raw.startswith("gitdir:"):
-            raise AuthorityError("GIT_WORKTREE_POINTER_INVALID")
-        git_dir = (git_top / raw.split(":", 1)[1].strip()).resolve()
-        if git_dir.is_symlink() or (hasattr(git_dir, "is_junction") and git_dir.is_junction()):
-            raise AuthorityError("GIT_DIR_SYMLINK_DENIED")
-    gd_st = os.stat(git_dir, follow_symlinks=False)
-    if not stat.S_ISDIR(gd_st.st_mode):
-        raise AuthorityError("GIT_DIR_NOT_DIRECTORY")
-
-    cfg_path = git_dir / "config"
-    refs_path = git_dir / "refs"
-    obj_path = git_dir / "objects"
-    head_path = git_dir / "HEAD"
-    for p in (cfg_path, refs_path, obj_path, head_path):
-        if p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction()):
-            raise AuthorityError(f"GIT_METADATA_SYMLINK_DENIED: {p.name}")
-    cfg_st = os.stat(cfg_path, follow_symlinks=False)
-    refs_st = os.stat(refs_path, follow_symlinks=False)
-    obj_st = os.stat(obj_path, follow_symlinks=False)
-    head_st = os.stat(head_path, follow_symlinks=False)
-    if not stat.S_ISREG(cfg_st.st_mode) or cfg_st.st_nlink != 1:
-        raise AuthorityError("GIT_CONFIG_CUSTODY_INVALID")
-    if not stat.S_ISDIR(refs_st.st_mode):
-        raise AuthorityError("GIT_REFS_CUSTODY_INVALID")
-    if not stat.S_ISDIR(obj_st.st_mode):
-        raise AuthorityError("GIT_OBJECTS_CUSTODY_INVALID")
-    if not stat.S_ISREG(head_st.st_mode):
-        raise AuthorityError("GIT_HEAD_CUSTODY_INVALID")
-    cfg_bytes = cfg_path.read_bytes()
-    cfg_raw = cfg_bytes.decode("utf-8", errors="replace")
-    if DANGEROUS_GIT_CONFIG_RE.search(cfg_raw):
-        raise AuthorityError("GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED")
-    cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
-
-    hooks_path = git_dir / "hooks"
-    hooks_identity: list[int] | None = None
-    if hooks_path.exists() or hooks_path.is_symlink():
-        if hooks_path.is_symlink() or (hasattr(hooks_path, "is_junction") and hooks_path.is_junction()):
-            raise AuthorityError("GIT_METADATA_SYMLINK_DENIED: hooks")
-        hst = os.stat(hooks_path, follow_symlinks=False)
-        if not stat.S_ISDIR(hst.st_mode):
-            raise AuthorityError("GIT_HOOKS_CUSTODY_INVALID")
-        for entry_h in hooks_path.iterdir():
-            if not entry_h.name.endswith(".sample"):
-                raise AuthorityError(f"LOCAL_REPOSITORY_HOOKS_UNQUALIFIED: {entry_h.name}")
-        hooks_identity = list(fenced_file.identity(hst))
-
-    return {
-        "worktree_identity": list(fenced_file.identity(wt_st)),
-        "git_dir": str(git_dir),
-        "git_dir_identity": list(fenced_file.identity(gd_st)),
-        "config_identity": list(fenced_file.identity(cfg_st)),
-        "config_sha256": cfg_sha256,
-        "refs_identity": list(fenced_file.identity(refs_st)),
-        "objects_identity": list(fenced_file.identity(obj_st)),
-        "hooks_identity": hooks_identity,
-        "head_identity": list(fenced_file.identity(head_st)),
-    }
-
-
-def verify_executor_confinement(repo_root: Path, *, require_isolated_executor: bool = False) -> dict[str, Any]:
-    """V-NX-05: Source-level executor confinement check matching memory-authority.js."""
-    if os.name == "nt" or not hasattr(os, "geteuid"):
-        res = {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": "non_posix_platform"}
-        if require_isolated_executor:
-            raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {res['detail']}")
-        return res
-    euid = os.geteuid()
-    uid = os.getuid() if hasattr(os, "getuid") else euid
-    if euid == 0 or uid == 0:
-        res = {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": "executor_running_as_root_uid_0"}
-        if require_isolated_executor:
-            raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {res['detail']}")
-        return res
-
-    meta = _inspect_git_metadata_custody(repo_root)
-    git_dir = Path(meta["git_dir"])
-    protected = [repo_root, git_dir, git_dir / "config", git_dir / "refs", git_dir / "objects"]
-    if (git_dir / "hooks").exists():
-        protected.append(git_dir / "hooks")
-    for p in protected:
-        st = os.stat(p, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077) != 0:
-            detail = f"exclusive_0700_0600_owner_violation:{p}"
-            if require_isolated_executor:
-                raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {detail}")
-            return {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": detail}
-
-    cur = Path(repo_root.resolve().anchor)
-    ancestors = [cur]
-    for part in repo_root.resolve().parent.parts[1:]:
-        cur = cur / part
-        ancestors.append(cur)
-    for anc in ancestors:
-        st = os.stat(anc, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid not in (0, euid):
-            detail = f"unsafe_repo_ancestor:{anc}"
-            if require_isolated_executor:
-                raise AuthorityError(f"OPERATIONAL_EXECUTOR_CONFINEMENT_UNSATISFIED: {detail}")
-            return {"status": "FIXTURE_UNISOLATED_NON_OPERATIONAL", "isolated": False, "detail": detail}
-
-    return {"status": "EXCLUSIVE_UID_ISOLATED_WORKSPACE", "isolated": True, "detail": None}
+    """Delegate worktree + Git metadata custody inspection to unified memory_authority."""
+    try:
+        return _inspect_git_metadata_custody_raw(git_top)
+    except ValueError as exc:
+        raise AuthorityError(str(exc)) from exc
 
 
 def _is_protected_branch(branch: str) -> bool:

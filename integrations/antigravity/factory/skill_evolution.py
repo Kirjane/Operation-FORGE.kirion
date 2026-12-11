@@ -21,7 +21,8 @@ from typing import Any
 
 from .authority import AuthorityError, is_valid_git_sha
 from .episodic_index import scan_invisible_and_threats, two_pass_redact
-from .knowledge import Ed25519AuthorityGrantVerifier, _canonical_json
+from .knowledge import _canonical_json
+from .memory_authority import MemoryAuthorityVerifier
 from .skill_registry import SkillRegistry
 
 PROTECTED_POLICY_SNIPPETS = (
@@ -207,17 +208,17 @@ class SkillEvolutionEngine:
         rationale: str,
         current_manifest_pin: dict[str, Any],
         signed_grant_envelope: dict[str, Any],
-        authority_verifier: Ed25519AuthorityGrantVerifier,
+        authority_verifier: MemoryAuthorityVerifier,
     ) -> dict[str, Any]:
-        """Validate Ed25519-authenticated review disposition, exact proposal hash, pin match, and rollback."""
-        if not isinstance(authority_verifier, Ed25519AuthorityGrantVerifier):
+        """Validate Ed25519-authenticated review disposition via unified MemoryAuthorityVerifier."""
+        if not isinstance(authority_verifier, MemoryAuthorityVerifier):
             raise AuthorityError("AUTHORITY_VERIFIER_REQUIRED")
         if decision not in ("APPROVED_FOR_PR", "REJECTED", "ROLLBACK_VERIFIED"):
             raise AuthorityError(f"INVALID_SKILL_DISPOSITION: {decision!r}")
 
         proposal_body = {k: v for k, v in proposal.items() if k != "proposal_path"}
         proposal_sha256 = hashlib.sha256(_canonical_json(proposal_body).encode("utf-8")).hexdigest()
-        verified = authority_verifier.verify_grant(
+        verified = authority_verifier.verify_proposal_grant(
             signed_grant_envelope,
             expected_proposal_id=proposal["proposal_id"],
             expected_proposal_sha256=proposal_sha256,

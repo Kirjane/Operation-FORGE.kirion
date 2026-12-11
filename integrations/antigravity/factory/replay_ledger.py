@@ -20,6 +20,22 @@ SCHEMA_VERSION = "4"
 GENESIS_HEAD = "0" * 64
 
 
+def _assert_no_symlink_state_dir(dir_path: Path) -> Path:
+    raw = Path(dir_path).absolute()
+    cur = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        cur = cur / part
+        if not cur.exists() and not cur.is_symlink():
+            break
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: symlink {cur}")
+        real = cur.resolve()
+        eq = str(real).lower() == str(cur).lower() if os.name == "nt" else str(real) == str(cur)
+        if not eq:
+            raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: path alias {cur}")
+    return raw
+
+
 def _assert_not_symlink_or_hardlink(file_path: Path) -> None:
     if not file_path.exists() and not file_path.is_symlink():
         return
@@ -30,14 +46,100 @@ def _assert_not_symlink_or_hardlink(file_path: Path) -> None:
         raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {file_path}")
 
 
+def _assert_sqlite_sidecars_safe(base_db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        _assert_not_symlink_or_hardlink(Path(f"{base_db_path}{suffix}"))
+
+
+def verify_operational_state_custody(state_dir: Path, *, require_isolated_state: bool = False) -> dict[str, Any]:
+    """D-04: Validate operational state directory, SQLite sidecars, and ancestor chain custody."""
+    safe_dir = _assert_no_symlink_state_dir(Path(state_dir))
+    safe_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dir_st = os.stat(safe_dir, follow_symlinks=False)
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError(f"REPLAY_LEDGER_CUSTODY_INVALID: {safe_dir}")
+    db_path = safe_dir / LEDGER_FILENAME
+    _assert_sqlite_sidecars_safe(db_path)
+    for entry in safe_dir.iterdir():
+        if entry.name.startswith("op-lock-") and entry.name.endswith(".sqlite"):
+            _assert_sqlite_sidecars_safe(entry)
+
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        res = {
+            "status": "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL",
+            "isolated": False,
+            "detail": "non_posix_platform",
+        }
+        if require_isolated_state:
+            raise ValueError(f"OPERATIONAL_STATE_CUSTODY_UNSATISFIED: {res['detail']}")
+        return res
+
+    euid = os.geteuid()
+    uid = os.getuid() if hasattr(os, "getuid") else euid
+    if euid == 0 or uid == 0:
+        res = {
+            "status": "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL",
+            "isolated": False,
+            "detail": "executor_running_as_root_uid_0",
+        }
+        if require_isolated_state:
+            raise ValueError(f"OPERATIONAL_STATE_CUSTODY_UNSATISFIED: {res['detail']}")
+        return res
+
+    if dir_st.st_uid != euid or (dir_st.st_mode & 0o077) != 0:
+        detail = f"state_dir_mode_or_owner_violation:{safe_dir}:uid={dir_st.st_uid}:euid={euid}:mode={oct(dir_st.st_mode & 0o777)}"
+        if require_isolated_state:
+            raise ValueError(f"OPERATIONAL_STATE_CUSTODY_UNSATISFIED: {detail}")
+        return {"status": "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL", "isolated": False, "detail": detail}
+
+    state_files: list[Path] = [Path(f"{db_path}{s}") for s in ("", "-wal", "-shm", "-journal")]
+    for entry in safe_dir.iterdir():
+        if entry.name.startswith("op-lock-") and (
+            entry.name.endswith(".sqlite")
+            or entry.name.endswith(".sqlite-wal")
+            or entry.name.endswith(".sqlite-shm")
+            or entry.name.endswith(".sqlite-journal")
+        ):
+            state_files.append(entry)
+    for fp in state_files:
+        if not fp.exists() and not fp.is_symlink():
+            continue
+        st = os.stat(fp, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != euid or (st.st_mode & 0o077) != 0:
+            detail = f"state_file_mode_or_owner_violation:{fp}:uid={st.st_uid}:euid={euid}:mode={oct(st.st_mode & 0o777)}"
+            if require_isolated_state:
+                raise ValueError(f"OPERATIONAL_STATE_CUSTODY_UNSATISFIED: {detail}")
+            return {"status": "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL", "isolated": False, "detail": detail}
+
+    resolved_dir = safe_dir.resolve()
+    cur = Path(resolved_dir.anchor)
+    ancestors = [cur]
+    for part in resolved_dir.parent.parts[1:]:
+        cur = cur / part
+        ancestors.append(cur)
+    for anc in ancestors:
+        st = os.stat(anc, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid not in (0, euid):
+            detail = f"unsafe_state_ancestor:{anc}:uid={st.st_uid}:mode={oct(st.st_mode & 0o777)}"
+            if require_isolated_state:
+                raise ValueError(f"OPERATIONAL_STATE_CUSTODY_UNSATISFIED: {detail}")
+            return {"status": "FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL", "isolated": False, "detail": detail}
+
+    return {"status": "EXCLUSIVE_UID_PROTECTED_STATE_DIR", "isolated": True, "detail": None}
+
+
 class ReplayLedger:
     def __init__(self, state_dir: Path) -> None:
-        self.state_dir = Path(state_dir).resolve()
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir = _assert_no_symlink_state_dir(Path(state_dir))
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.state_dir / LEDGER_FILENAME
 
+    def verify_state_custody(self, *, require_isolated_state: bool = False) -> dict[str, Any]:
+        return verify_operational_state_custody(self.state_dir, require_isolated_state=require_isolated_state)
+
     def _open_db(self) -> sqlite3.Connection:
-        _assert_not_symlink_or_hardlink(self.db_path)
+        _assert_no_symlink_state_dir(self.state_dir)
+        _assert_sqlite_sidecars_safe(self.db_path)
         existed = self.db_path.exists()
         if existed and self.db_path.stat().st_size == 0:
             raise ValueError("REPLAY_LEDGER_CORRUPT: empty pre-existing sqlite file")
@@ -115,10 +217,13 @@ class ReplayLedger:
                 ("PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED",),
             )
             if os.name != "nt":
-                try:
-                    os.chmod(self.db_path, 0o600)
-                except OSError:
-                    pass
+                for suffix in ("", "-wal", "-shm"):
+                    fp = Path(f"{self.db_path}{suffix}")
+                    try:
+                        if fp.exists():
+                            os.chmod(fp, 0o600)
+                    except OSError:
+                        pass
             return conn
         except Exception as exc:
             try:
@@ -193,6 +298,13 @@ class ReplayLedger:
 
         return self._with_immediate(_op)
 
+    def has_consumed_nonce(self, nonce: str) -> bool:
+        def _op(conn: sqlite3.Connection) -> bool:
+            row = conn.execute("SELECT nonce FROM consumed_nonces WHERE nonce = ?", (nonce,)).fetchone()
+            return row is not None
+
+        return bool(self._with_immediate(_op))
+
     def consume_nonce(self, nonce: str, grant_ref: str, effect: str = "PROPOSAL_DISPOSITION", *, min_epoch: int | None = None, grant_epoch: int | None = None) -> dict[str, Any]:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             if grant_epoch is not None and min_epoch is not None:
@@ -202,7 +314,7 @@ class ReplayLedger:
                     raise ValueError("STALE_POLICY_EPOCH")
             existing = conn.execute("SELECT nonce FROM consumed_nonces WHERE nonce = ?", (nonce,)).fetchone()
             if existing is not None:
-                raise ValueError(f"GRANT_NONCE_REPLAYED: nonce={nonce}")
+                raise ValueError(f"GRANT_REPLAY_DETECTED: nonce={nonce}")
             now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             try:
                 conn.execute(
@@ -210,7 +322,7 @@ class ReplayLedger:
                     (nonce, grant_ref, effect, now_utc),
                 )
             except sqlite3.IntegrityError as exc:
-                raise ValueError(f"GRANT_NONCE_REPLAYED: nonce={nonce}") from exc
+                raise ValueError(f"GRANT_REPLAY_DETECTED: nonce={nonce}") from exc
             return {"consumed": True, "nonce": nonce}
 
         return self._with_immediate(_op)

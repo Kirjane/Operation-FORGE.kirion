@@ -16,6 +16,7 @@ import {
   writeProtectedRootAnchor,
   buildRepoBindingCustody,
   signTrustBundleFixture,
+  signFreshnessReferenceFixture,
 } from './_fixture-authority.mjs';
 
 const require = createRequire(import.meta.url);
@@ -193,7 +194,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     writeProtectedRootAnchor(anchorPath, {
       version: 3,
       minimum_policy_epoch: 3,
-      require_freshness_checkpoint: true,
+      require_external_freshness_for_mutation: true,
       operational_root_fingerprints: [],
       fixture_root_fingerprints: [rootKp.fingerprint],
     });
@@ -221,11 +222,19 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     };
     fs.writeFileSync(
       trustBundlePath,
-      JSON.stringify(signTrustBundleFixture(trustBundlePayload, rootKp, { includeFreshnessCheckpoint: true }), null, 2) + '\n',
+      JSON.stringify(signTrustBundleFixture(trustBundlePayload, rootKp), null, 2) + '\n',
+      'utf8'
+    );
+    const freshnessRefPath = path.join(tmp, 'freshness-ref.json');
+    fs.writeFileSync(
+      freshnessRefPath,
+      JSON.stringify(signFreshnessReferenceFixture(trustBundlePayload, rootKp, {
+        lineage_floors: { 'kirjane/operation-forge.kirion': { memory: { min_seq: 0, min_head_sha256: GENESIS_LINEAGE_SHA256 } } },
+      }), null, 2) + '\n',
       'utf8'
     );
 
-    // Start live MCP server over stdio with PROTECTED ROOT ANCHOR + TRUST BUNDLE ONLY (zero private keys!)
+    // Start live MCP server over stdio with PROTECTED ROOT ANCHOR + TRUST BUNDLE + SHORT-LIVED FRESHNESS REF ONLY (zero private keys!)
     client = new StdioMcpClient(MCP_SERVER_PATH, {
       PSB_HARNESS_SESSION_KEY: crypto.randomBytes(32).toString('hex'),
       PSB_HARNESS_STATE_DIR: stateDir,
@@ -233,6 +242,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
       PSB_HARNESS_ALLOWED_REPO_ROOTS: tmp,
       PSB_ROOT_TRUST_ANCHOR_FILE: anchorPath,
       PSB_TRUST_BUNDLE_FILE: trustBundlePath,
+      PSB_FRESHNESS_REFERENCE_FILE: freshnessRefPath,
       PSB_ALLOW_FIXTURE_TRUST: '1',
     });
     await client.initialize();
@@ -480,7 +490,7 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     });
     assert.notEqual(resOk.isError, true, JSON.stringify(resOk));
     assert.equal(resOk.structuredContent.promoted, true);
-    assert.equal(resOk.structuredContent.revocation_verification_scope, 'CURRENT_REVOCATION_CHECKPOINT_VERIFIED');
+    assert.equal(resOk.structuredContent.revocation_verification_scope, 'EXTERNAL_FRESHNESS_REFERENCE_VERIFIED');
     const newHead = resOk.structuredContent.commit_sha;
 
     // Recall rebuilds from verified Git blobs over live stdio
@@ -489,6 +499,55 @@ test('FEI-NX-03 / IV-NX-02..IV-NX-08: live MCP stdio adversarial & multi-session
     });
     assert.notEqual(resRecall.isError, true, JSON.stringify(resRecall));
     assert.equal(resRecall.structuredContent.search.hit_count, 1);
+
+    // D-05: Consistent access-control enforcement across ALL MCP interfaces!
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mcp-outside-'));
+    try {
+      const resOutsideRecall = await client.callTool('second_brain_memory_recall', {
+        repository: 'Kirjane/Operation-FORGE.kirion', repo_path: outsideDir, rebuild_from_git: true, query: 'anchored',
+      });
+      assert.equal(resOutsideRecall.isError, true);
+      assert.match(resOutsideRecall.structuredContent.error, /outside PSB_HARNESS_ALLOWED_REPO_ROOTS/);
+
+      const resOutsideReconstruct = await client.callTool('second_brain_memory_reconstruct', {
+        repository: 'Kirjane/Operation-FORGE.kirion', repo_path: outsideDir, query: 'anchored',
+      });
+      assert.equal(resOutsideReconstruct.isError, true);
+      assert.match(resOutsideReconstruct.structuredContent.error, /outside PSB_HARNESS_ALLOWED_REPO_ROOTS/);
+
+      const resDisallowedDistill = await client.callTool('second_brain_experience_distill', {
+        session_id: 'sess-d05',
+        mission_id: 'M-D05',
+        repository: 'Kirjane/Unauthorized-Repo',
+        observed_sha: newHead,
+        author_id: 'antigravity-executor',
+        observations: [],
+      });
+      assert.equal(resDisallowedDistill.isError, true);
+      assert.match(resDisallowedDistill.structuredContent.error, /REPOSITORY_NOT_ALLOWED/);
+
+      const resDisallowedRecover = await client.callTool('second_brain_memory_recover', {
+        repository: 'Kirjane/Unauthorized-Repo',
+        repo_path: realRepo,
+        expected_pre_sha: baseSha,
+        expected_post_sha: newHead,
+        recovery_grant_envelope_json: JSON.stringify({ payload: { version: 3 } }),
+      });
+      assert.equal(resDisallowedRecover.isError, true);
+      assert.match(resDisallowedRecover.structuredContent.error, /REPOSITORY_NOT_ALLOWED/);
+
+      const resOutsideRecover = await client.callTool('second_brain_memory_recover', {
+        repository: 'Kirjane/Operation-FORGE.kirion',
+        repo_path: outsideDir,
+        expected_pre_sha: baseSha,
+        expected_post_sha: newHead,
+        recovery_grant_envelope_json: JSON.stringify({ payload: { version: 3 } }),
+      });
+      assert.equal(resOutsideRecover.isError, true);
+      assert.match(resOutsideRecover.structuredContent.error, /outside PSB_HARNESS_ALLOWED_REPO_ROOTS/);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
 
     // Reconstruct fresh session over live stdio + verify strict final rendered budget!
     const updatedMissionPayload = { ...missionPayload, expected_head_sha: newHead };

@@ -39,7 +39,9 @@ function atomicWrite(filePath, data) {
   return filePath;
 }
 
-function distillSessionExperience(input, { stateDirectory }) {
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function distillSessionExperience(input, { stateDirectory, allowedRepositories = null }) {
   const {
     session_id,
     mission_id,
@@ -52,6 +54,16 @@ function distillSessionExperience(input, { stateDirectory }) {
     known_lesson_fingerprints = [],
     max_proposals = MAX_PROPOSALS_PER_SESSION,
   } = input || {};
+
+  const normRepo = String(repository || '').toLowerCase();
+  if (Array.isArray(allowedRepositories)) {
+    if (!REPO_PATTERN.test(normRepo)) {
+      throw new Error('INVALID_REPOSITORY');
+    }
+    if (!allowedRepositories.some(r => String(r).toLowerCase() === normRepo)) {
+      throw new Error('REPOSITORY_NOT_ALLOWED');
+    }
+  }
 
   if (source_kind === 'distillation' || Number(distillation_depth) >= MAX_DISTILLATION_DEPTH) {
     throw new Error('RECURSIVE_DISTILLATION_DENIED');

@@ -62,39 +62,12 @@ def sign_trust_bundle_fixture(
     payload: dict[str, Any],
     root_priv: Ed25519PrivateKey,
     root_pub_hex: str,
-    *,
-    include_freshness_checkpoint: bool = True,
 ) -> dict[str, Any]:
-    env: dict[str, Any] = {
+    return {
         "root_public_key_hex": root_pub_hex,
         "payload": payload,
         "root_signature": sign_domain_payload_fixture(DOMAIN_TAGS["TRUST_BUNDLE"], payload, root_priv),
     }
-    if include_freshness_checkpoint:
-        rev_hash = hashlib.sha256(
-            canonical_serialize({
-                "revoked_actors": sorted({str(a).lower() for a in (payload.get("revoked_actors") or [])}),
-                "revoked_grants": sorted(set(payload.get("revoked_grants") or [])),
-                "revoked_keys": sorted(set(payload.get("revoked_keys") or [])),
-                "revoked_nonces": sorted(set(payload.get("revoked_nonces") or [])),
-                "revoked_records": sorted(set(payload.get("revoked_records") or [])),
-            }).encode("utf-8")
-        ).hexdigest()
-        now_ms = int(time.time() * 1000)
-        policy_digest = hashlib.sha256(canonical_serialize(payload).encode("utf-8")).hexdigest()
-        cp_payload = {
-            "version": 3,
-            "policy_epoch": payload["policy_epoch"],
-            "policy_digest_sha256": policy_digest,
-            "revocation_list_sha256": rev_hash,
-            "issued_at": now_ms - 2000,
-            "expires_at": now_ms + 3_600_000,
-        }
-        env["freshness_checkpoint"] = {
-            "payload": cp_payload,
-            "root_signature": sign_domain_payload_fixture(DOMAIN_TAGS["FRESHNESS_CHECKPOINT"], cp_payload, root_priv),
-        }
-    return env
 
 
 def sign_freshness_reference_fixture(
@@ -123,8 +96,14 @@ def sign_freshness_reference_fixture(
         "policy_digest_sha256": ov.get("policy_digest_sha256", policy_digest),
         "revocation_list_sha256": ov.get("revocation_list_sha256", rev_hash),
     }
+    if "grant_issued_not_before_ms" not in ov:
+        payload["grant_issued_not_before_ms"] = now_ms - 3_600_000
+    elif ov["grant_issued_not_before_ms"] is not None:
+        payload["grant_issued_not_before_ms"] = ov["grant_issued_not_before_ms"]
     if "lineage_floors" in ov:
         payload["lineage_floors"] = ov["lineage_floors"]
+    if "constitutional_pins" in ov:
+        payload["constitutional_pins"] = ov["constitutional_pins"]
     return {
         "payload": payload,
         "root_signature": sign_domain_payload_fixture(DOMAIN_TAGS["FRESHNESS_REFERENCE"], payload, root_priv),

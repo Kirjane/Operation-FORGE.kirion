@@ -304,7 +304,7 @@ function assertNoSymlinkPath(targetPath) {
   return resolved;
 }
 
-function readAllFdUtf8(fd, maxBytes = 8 * 1024 * 1024) {
+function readAllFdBuffer(fd, maxBytes = 8 * 1024 * 1024) {
   const st = fs.fstatSync(fd);
   if (!st.isFile() || st.size > maxBytes) {
     throw new Error('CUSTODY_FILE_INVALID');
@@ -316,10 +316,14 @@ function readAllFdUtf8(fd, maxBytes = 8 * 1024 * 1024) {
     if (n <= 0) break;
     offset += n;
   }
-  return buf.subarray(0, offset).toString('utf8');
+  return buf.subarray(0, offset);
 }
 
-function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireSingleLink = false } = {}) {
+function readAllFdUtf8(fd, maxBytes = 8 * 1024 * 1024) {
+  return readAllFdBuffer(fd, maxBytes).toString('utf8');
+}
+
+function openNoFollowReadBuffer(filePath, { maxBytes = 8 * 1024 * 1024, requireSingleLink = false } = {}) {
   const safe = assertNoSymlinkPath(filePath);
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   const fd = fs.openSync(safe, flags);
@@ -331,10 +335,14 @@ function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireSin
     if (requireSingleLink && st.nlink !== 1) {
       throw new Error(`HARDLINK_FILE_DENIED: ${safe}`);
     }
-    return readAllFdUtf8(fd, maxBytes);
+    return readAllFdBuffer(fd, maxBytes);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function openNoFollowReadUtf8(filePath, { maxBytes = 8 * 1024 * 1024, requireSingleLink = false } = {}) {
+  return openNoFollowReadBuffer(filePath, { maxBytes, requireSingleLink }).toString('utf8');
 }
 
 function isPathWritableByCurrentProcess(targetPath) {
@@ -393,11 +401,12 @@ function inspectGitMetadataCustody(repoRoot) {
   if (!objectsSt.isDirectory) throw new Error('GIT_OBJECTS_CUSTODY_INVALID');
   if (!headSt.isFile) throw new Error('GIT_HEAD_CUSTODY_INVALID');
 
-  const configRaw = openNoFollowReadUtf8(configPath, { maxBytes: 256 * 1024, requireSingleLink: true });
+  const configBuf = openNoFollowReadBuffer(configPath, { maxBytes: 256 * 1024, requireSingleLink: true });
+  const configRaw = configBuf.toString('utf8');
   if (DANGEROUS_GIT_CONFIG_RE.test(configRaw)) {
     throw new Error('GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED');
   }
-  const configSha256 = sha256(configRaw.replace(/\r\n/g, '\n'));
+  const configSha256 = crypto.createHash('sha256').update(configBuf).digest('hex');
 
   return Object.freeze({
     repo_root: safeRoot,
@@ -423,16 +432,7 @@ function inspectGitMetadataCustody(repoRoot) {
 function acquireContinuousGitCustody(repoRoot, expectedCustody, { requireIsolatedExecutor = false } = {}) {
   const initial = inspectGitMetadataCustody(repoRoot);
   if (requireIsolatedExecutor) {
-    if (process.platform === 'win32' || typeof process.geteuid !== 'function') {
-      throw new Error('ISOLATED_EXECUTOR_CUSTODY_UNAVAILABLE');
-    }
-    const euid = process.geteuid();
-    if (
-      initial.root_uid !== euid || (initial.root_mode & 0o077) !== 0 ||
-      initial.git_dir_uid !== euid || (initial.git_dir_mode & 0o077) !== 0
-    ) {
-      throw new Error('EXECUTOR_WORKSPACE_NOT_EXCLUSIVELY_OWNED');
-    }
+    verifyExecutorConfinement(repoRoot, { requireIsolatedExecutor: true });
   }
 
   const fds = [];
@@ -692,36 +692,28 @@ function createMemoryAuthorityVerifier({
     const policyDigestSha256 = sha256(canonicalSerialize(payload));
     const revHash = computeRevocationListHash(payload);
 
+    // D-04: Validate operational state directory & SQLite sidecar custody before touching ledger state
+    const stateCustody = replayLedger.verifyStateCustody({
+      requireIsolatedState: payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+    });
+
     // IV-NX-01 & IV-NX-06: Commit/verify (epoch, policy_digest_sha256) in shared SQLite WAL ledger
     replayLedger.verifyAndRecordPolicyRevision(payload.policy_epoch, policyDigestSha256, anchor.minimum_policy_epoch);
 
-    let currentFreshnessVerified = false;
-    let revocationScope = 'OFFLINE_SIGNATURE_AND_PINNED_EPOCH_ONLY';
-    const cp = envelope.freshness_checkpoint || null;
-    if (cp) {
-      if (!cp.payload || !verifyDomainPayloadEd25519(DOMAIN_TAGS.FRESHNESS_CHECKPOINT, cp.payload, cp.root_signature, rootPubHex)) {
-        throw new Error('FRESHNESS_CHECKPOINT_SIGNATURE_INVALID');
-      }
-      const c = cp.payload;
-      if (c.version !== 3 || !Number.isSafeInteger(c.issued_at) || !Number.isSafeInteger(c.expires_at) || c.issued_at > now || c.expires_at <= now) {
-        throw new Error('FRESHNESS_CHECKPOINT_EXPIRED');
-      }
-      if (c.policy_epoch !== payload.policy_epoch || c.policy_epoch < anchor.minimum_policy_epoch) {
-        throw new Error('FRESHNESS_CHECKPOINT_EPOCH_MISMATCH');
-      }
-      if (c.revocation_list_sha256 !== revHash) {
-        throw new Error('FRESHNESS_CHECKPOINT_REVOCATION_MISMATCH');
-      }
-      if (c.policy_digest_sha256 && c.policy_digest_sha256 !== policyDigestSha256) {
-        throw new Error('FRESHNESS_CHECKPOINT_POLICY_DIGEST_MISMATCH');
-      }
-      currentFreshnessVerified = true;
-      revocationScope = 'CURRENT_REVOCATION_CHECKPOINT_VERIFIED';
-    } else if (anchor.require_freshness_checkpoint === true) {
-      throw new Error('FRESHNESS_CHECKPOINT_REQUIRED');
+    // D-01 & D-08: Consolidated single freshness contract (`freshness_reference` only; legacy `freshness_checkpoint` retired)
+    if (envelope.freshness_checkpoint !== undefined) {
+      throw new Error('LEGACY_FRESHNESS_CHECKPOINT_RETIRED: use stateless short-lived freshness_reference');
     }
 
-    // V-NX-02 / V-NX-06: Stateless short-lived on-demand External Freshness Reference (zero daemon!)
+    const requireExternalFreshnessForRead =
+      payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' ||
+      anchor.require_external_freshness === true;
+    const requireExternalFreshnessForMutation =
+      requireExternalFreshnessForRead ||
+      anchor.require_external_freshness_for_mutation === true;
+
+    let currentFreshnessVerified = false;
+    let revocationScope = 'OFFLINE_SIGNATURE_AND_PINNED_EPOCH_ONLY';
     let externalFreshness = null;
     if (safeFreshnessRefPath) {
       if (payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING') {
@@ -752,18 +744,28 @@ function createMemoryAuthorityVerifier({
       ) {
         throw new Error('EXTERNAL_FRESHNESS_POLICY_MISMATCH');
       }
+      if (
+        !Number.isSafeInteger(refP.grant_issued_not_before_ms) ||
+        refP.grant_issued_not_before_ms < 1 ||
+        refP.grant_issued_not_before_ms > refP.issued_at
+      ) {
+        throw new Error('EXTERNAL_FRESHNESS_WATERMARK_REQUIRED');
+      }
       externalFreshness = refP;
       currentFreshnessVerified = true;
       revocationScope = 'EXTERNAL_FRESHNESS_REFERENCE_VERIFIED';
+    } else if (requireExternalFreshnessForRead) {
+      throw new Error('EXTERNAL_FRESHNESS_REFERENCE_REQUIRED');
     }
 
     const freshnessState = externalFreshness
       ? 'EXTERNALLY_FRESH_WITHIN_WINDOW'
-      : (currentFreshnessVerified ? 'LOCALLY_MONOTONIC_OBSERVED' : 'HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS');
+      : 'HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS';
 
     const genuineOperational =
       payload.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' &&
       anchor.trust_anchor_isolation === 'ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID' &&
+      stateCustody.isolated === true &&
       freshnessState === 'EXTERNALLY_FRESH_WITHIN_WINDOW';
 
     const trustAssessment = Object.freeze({
@@ -772,7 +774,8 @@ function createMemoryAuthorityVerifier({
       current_policy_freshness_verified: currentFreshnessVerified,
       external_freshness_verified: Boolean(externalFreshness),
       freshness_state: freshnessState,
-      local_state_custody: 'EXECUTOR_WRITABLE_NON_AUTHORITATIVE',
+      local_state_custody: stateCustody.status,
+      local_state_authoritative: false,
       genuine_operational_authority_established: genuineOperational,
       trust_mode: payload.trust_mode,
       trust_anchor_isolation: anchor.trust_anchor_isolation,
@@ -788,6 +791,9 @@ function createMemoryAuthorityVerifier({
       _policy_digest_sha256: policyDigestSha256,
       _revocation_verification_scope: revocationScope,
       _external_freshness: externalFreshness,
+      _require_external_freshness_for_read: requireExternalFreshnessForRead,
+      _require_external_freshness_for_mutation: requireExternalFreshnessForMutation,
+      _state_custody: stateCustody,
       _trust_assessment: trustAssessment,
     });
   }
@@ -888,6 +894,15 @@ function createMemoryAuthorityVerifier({
     const now = Date.now();
     if (!Number.isSafeInteger(p.issued_at) || !Number.isSafeInteger(p.expires_at) || p.issued_at > now || p.expires_at <= now) {
       throw new Error('SOURCE_ATTESTATION_EXPIRED');
+    }
+    if (
+      bundle._external_freshness &&
+      Number.isSafeInteger(bundle._external_freshness.grant_issued_not_before_ms) &&
+      p.issued_at < bundle._external_freshness.grant_issued_not_before_ms
+    ) {
+      throw new Error(
+        `ATTESTATION_ISSUED_BEFORE_FRESHNESS_WATERMARK: issued_at=${p.issued_at} not_before=${bundle._external_freshness.grant_issued_not_before_ms}`
+      );
     }
     if (new Set(bundle.revoked_nonces || []).has(p.nonce)) {
       throw new Error('SOURCE_ATTESTATION_REVOKED');
@@ -1037,7 +1052,7 @@ function createMemoryAuthorityVerifier({
     replayLedger.consumeNonce(nonce, grantRef, effect);
   }
 
-  // IV-NX-03: Authenticated Prefix Checkpoint (never breaks subsequent authorized appends!)
+  // IV-NX-03 & D-08: Single canonical Authenticated Prefix Checkpoint schema
   function getLineageCheckpoint(repository, targetSubdir) {
     const bundle = loadVerifiedTrustBundle();
     const cps = bundle.lineage_checkpoints || null;
@@ -1046,8 +1061,8 @@ function createMemoryAuthorityVerifier({
     if (!repoMap || typeof repoMap !== 'object') return null;
     const cp = repoMap[targetSubdir];
     if (!cp || typeof cp !== 'object') return null;
-    const prefixSeq = cp.prefix_seq ?? cp.expected_record_count;
-    const prefixHead = cp.prefix_head_sha256 ?? cp.expected_lineage_head_sha256;
+    const prefixSeq = cp.prefix_seq;
+    const prefixHead = cp.prefix_head_sha256;
     if (!Number.isSafeInteger(prefixSeq) || prefixSeq < 0 || typeof prefixHead !== 'string' || !HEX64.test(prefixHead)) {
       throw new Error('LINEAGE_CHECKPOINT_SCHEMA_INVALID');
     }
@@ -1216,6 +1231,15 @@ function createMemoryAuthorityVerifier({
     if (!Number.isSafeInteger(m.issued_at) || !Number.isSafeInteger(m.expires_at) || m.issued_at > now || m.expires_at <= now) {
       throw new Error('MISSION_RECORD_EXPIRED');
     }
+    if (
+      bundle._external_freshness &&
+      Number.isSafeInteger(bundle._external_freshness.grant_issued_not_before_ms) &&
+      m.issued_at < bundle._external_freshness.grant_issued_not_before_ms
+    ) {
+      throw new Error(
+        `MISSION_ISSUED_BEFORE_FRESHNESS_WATERMARK: issued_at=${m.issued_at} not_before=${bundle._external_freshness.grant_issued_not_before_ms}`
+      );
+    }
     if (String(m.repository || '').toLowerCase() !== String(repository || '').toLowerCase()) {
       throw new Error('MISSION_RECORD_REPOSITORY_MISMATCH');
     }
@@ -1279,41 +1303,72 @@ function createMemoryAuthorityVerifier({
     });
   }
 
-  // V-NX-02 / V-NX-06: External Freshness Reference accessors & mutation gate
-  function getExternalFreshnessLineageFloor(repository, targetSubdir = 'memory') {
+  // D-01: External Freshness Reference accessors with mandatory scope completeness
+  function getExternalFreshnessLineageFloor(repository, targetSubdir = 'memory', { requireWhenExternalFresh = false } = {}) {
     const bundle = loadVerifiedTrustBundle();
     const ext = bundle._external_freshness;
-    if (!ext || !ext.lineage_floors || typeof ext.lineage_floors !== 'object') return null;
-    const repoFloors = ext.lineage_floors[String(repository || '').toLowerCase()];
-    const f = repoFloors && repoFloors[targetSubdir];
-    if (!f || !Number.isSafeInteger(f.min_seq) || typeof f.min_head_sha256 !== 'string' || !HEX64.test(f.min_head_sha256)) {
+    const mustRequire = requireWhenExternalFresh || bundle._require_external_freshness_for_read === true;
+    if (!ext) {
+      if (mustRequire) {
+        throw new Error(`EXTERNAL_FRESHNESS_LINEAGE_FLOOR_REQUIRED: repo=${String(repository || '').toLowerCase()} subdir=${targetSubdir}`);
+      }
       return null;
+    }
+    const repoFloors = ext.lineage_floors && typeof ext.lineage_floors === 'object'
+      ? ext.lineage_floors[String(repository || '').toLowerCase()]
+      : null;
+    const f = repoFloors && typeof repoFloors === 'object' ? repoFloors[targetSubdir] : null;
+    if (!f || !Number.isSafeInteger(f.min_seq) || f.min_seq < 0 || typeof f.min_head_sha256 !== 'string' || !HEX64.test(f.min_head_sha256)) {
+      throw new Error(`EXTERNAL_FRESHNESS_LINEAGE_FLOOR_REQUIRED: repo=${String(repository || '').toLowerCase()} subdir=${targetSubdir}`);
     }
     return Object.freeze({ min_seq: f.min_seq, min_head_sha256: f.min_head_sha256 });
   }
 
-  function getExternalConstitutionalPin(repository) {
+  function getExternalConstitutionalPin(repository, { requireWhenExternalFresh = false } = {}) {
     const bundle = loadVerifiedTrustBundle();
     const ext = bundle._external_freshness;
-    if (!ext || !ext.constitutional_pins || typeof ext.constitutional_pins !== 'object') return null;
-    const p = ext.constitutional_pins[String(repository || '').toLowerCase()];
-    return p && typeof p === 'object' ? Object.freeze({ ...p }) : null;
+    const mustRequire = requireWhenExternalFresh || bundle._require_external_freshness_for_read === true;
+    if (!ext) {
+      if (mustRequire) {
+        throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${String(repository || '').toLowerCase()}`);
+      }
+      return null;
+    }
+    const p = ext.constitutional_pins && typeof ext.constitutional_pins === 'object'
+      ? ext.constitutional_pins[String(repository || '').toLowerCase()]
+      : null;
+    if (
+      !p ||
+      typeof p !== 'object' ||
+      !Number.isSafeInteger(p.manifest_version) ||
+      p.manifest_version < 1 ||
+      typeof p.manifest_sha256 !== 'string' ||
+      !HEX64.test(p.manifest_sha256)
+    ) {
+      throw new Error(`EXTERNAL_FRESHNESS_CONSTITUTIONAL_PIN_REQUIRED: repo=${String(repository || '').toLowerCase()}`);
+    }
+    return Object.freeze({ ...p });
   }
 
-  function assertMutationPrerequisites(repoRoot, bound) {
+  function assertMutationPrerequisites(repoRoot, bound, { targetSubdir = 'memory' } = {}) {
     const bundle = loadVerifiedTrustBundle();
-    const requireExternalFreshness =
-      bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' ||
-      bundle._anchor.require_external_freshness_for_mutation === true;
+    const requireExternalFreshness = bundle._require_external_freshness_for_mutation === true;
     if (requireExternalFreshness && bundle._trust_assessment.freshness_state !== 'EXTERNALLY_FRESH_WITHIN_WINDOW') {
       throw new Error(`EXTERNAL_FRESHNESS_REQUIRED_FOR_MUTATION: state=${bundle._trust_assessment.freshness_state}`);
     }
+    if (requireExternalFreshness && bound && bound.repository) {
+      getExternalFreshnessLineageFloor(bound.repository, targetSubdir, { requireWhenExternalFresh: true });
+    }
+    const stateCustody = replayLedger.verifyStateCustody({
+      requireIsolatedState: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING',
+    });
     const confinement = verifyExecutorConfinement(repoRoot, {
       requireIsolatedExecutor: bundle.trust_mode === 'EXTERNAL_OPERATIONAL_KEYRING' || Boolean(bound && bound.require_isolated_executor),
     });
     return Object.freeze({
       freshness_state: bundle._trust_assessment.freshness_state,
       executor_confinement_status: confinement.status,
+      local_state_custody: stateCustody.status,
     });
   }
 

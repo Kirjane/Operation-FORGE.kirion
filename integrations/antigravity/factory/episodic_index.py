@@ -28,18 +28,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .canonical_json import DOMAIN_TAGS, canonical_serialize as canonical_json, parse_strict_json
-from .ed25519_verify import (
-    public_key_fingerprint_sha256,
-    validate_ed25519_public_key_hex,
-    verify_domain_payload_ed25519,
-)
-from .replay_ledger import ReplayLedger
-
-DANGEROUS_GIT_CONFIG_RE = re.compile(
-    r"(?:^\s*(?:fsmonitor|hooksPath|sshCommand|gitProxy|pager|editor|uploadpack|receivepack|credential\.helper|ext\.allow)\s*=|^\s*\[include(?:If\b[^\]]*)?\])",
-    re.IGNORECASE | re.MULTILINE,
-)
+from .canonical_json import canonical_serialize as canonical_json, parse_strict_json
+from .memory_authority import MemoryAuthorityVerifier, sha256_text
 
 GENESIS_LINEAGE_SHA256 = "0" * 64
 TRUST_TIERS = {
@@ -81,10 +71,6 @@ _THREAT_PATTERNS = (
 )
 
 
-def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _git_run(repo_root: Path, *args: str) -> tuple[bool, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(
@@ -110,19 +96,6 @@ def _git_run(repo_root: Path, *args: str) -> tuple[bool, str]:
         timeout=15,
     )
     return proc.returncode == 0, proc.stdout
-
-
-def _assert_no_symlink_components(target: Path) -> Path:
-    resolved = target.resolve(strict=True)
-    cur = Path(target.anchor) if target.is_absolute() else Path.cwd()
-    parts = target.parts[1:] if target.is_absolute() else target.parts
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
-            raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {target}")
-    if os.name != "nt" and str(resolved) != str(target.absolute()):
-        raise ValueError(f"SYMLINK_OR_JUNCTION_DENIED: {target}")
-    return resolved
 
 
 def scan_invisible_and_threats(text: str) -> list[str]:
@@ -195,355 +168,6 @@ def _bound_excerpt(text: str, max_chars: int) -> str:
         return text
     half = max(32, (max_chars - 24) // 2)
     return f"{text[:half]}\n... [truncated] ...\n{text[-half:]}"
-
-
-def _expected_deterministic_source_url(repository: str, issue: Any, comment: Any) -> str:
-    return f"https://github.com/{str(repository).lower()}/issues/{issue}#issuecomment-{comment}"
-
-
-def _is_path_writable_by_current_process(target: Path) -> bool:
-    return os.access(target, os.W_OK)
-
-
-def _classify_anchor_ancestor_isolation(safe_path: Path) -> tuple[str, str | None]:
-    """V-NX-01: Full '/' -> leaf ancestor-chain OS custody check matching memory-authority.js."""
-    if os.name == "nt" or not hasattr(os, "geteuid"):
-        return "FIXTURE_SHARED_UID_NON_OPERATIONAL", "non_posix_platform"
-    euid = os.geteuid()
-    uid = os.getuid() if hasattr(os, "getuid") else euid
-    if euid == 0 or uid == 0:
-        return "FIXTURE_SHARED_UID_NON_OPERATIONAL", "executor_running_as_root"
-
-    segments: list[Path] = []
-    cur = Path(safe_path.anchor)
-    segments.append(cur)
-    for part in safe_path.parts[1:]:
-        cur = cur / part
-        segments.append(cur)
-
-    for seg in segments:
-        st = os.stat(seg, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode):
-            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"symlink:{seg}"
-        if st.st_uid == euid or st.st_uid == uid:
-            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"executor_owned:{seg}"
-        if (st.st_mode & 0o022) != 0:
-            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"group_or_world_writable:{seg}"
-        if _is_path_writable_by_current_process(seg):
-            return "FIXTURE_SHARED_UID_NON_OPERATIONAL", f"effectively_writable:{seg}"
-
-    return "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID", None
-
-
-def _compute_revocation_list_hash(bundle: dict[str, Any]) -> str:
-    return sha256_text(canonical_json({
-        "revoked_actors": sorted({str(a).lower() for a in (bundle.get("revoked_actors") or [])}),
-        "revoked_grants": sorted(set(bundle.get("revoked_grants") or [])),
-        "revoked_keys": sorted(set(bundle.get("revoked_keys") or [])),
-        "revoked_nonces": sorted(set(bundle.get("revoked_nonces") or [])),
-        "revoked_records": sorted(set(bundle.get("revoked_records") or [])),
-    }))
-
-
-def _verify_public_trust_bundle_v3(
-    root_trust_anchor_path: Path,
-    trust_bundle_path: Path,
-    *,
-    state_dir: Path,
-    freshness_reference_path: Path | None = None,
-    allow_fixture_trust: bool = False,
-    require_operational_authority: bool = False,
-) -> dict[str, Any]:
-    safe_anchor = _assert_no_symlink_components(root_trust_anchor_path)
-    ast = os.stat(safe_anchor, follow_symlinks=False)
-    if not stat.S_ISREG(ast.st_mode) or ast.st_nlink != 1:
-        raise ValueError("ROOT_TRUST_ANCHOR_CUSTODY_INVALID")
-
-    # V-NX-01: Full '/' -> leaf ancestor-chain OS custody check
-    trust_anchor_isolation, failing_ancestor = _classify_anchor_ancestor_isolation(safe_anchor)
-    if (
-        os.name != "nt"
-        and trust_anchor_isolation != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID"
-        and (ast.st_mode & 0o077) != 0
-    ):
-        raise ValueError("ROOT_TRUST_ANCHOR_PERMISSIONS_UNSAFE")
-
-    anchor = parse_strict_json(safe_anchor.read_text(encoding="utf-8"))
-    if not isinstance(anchor, dict) or anchor.get("version") != 3:
-        raise ValueError("ROOT_TRUST_ANCHOR_VERSION_INVALID")
-    min_epoch = anchor.get("minimum_policy_epoch")
-    if type(min_epoch) is not int or min_epoch < 1:
-        raise ValueError("ROOT_TRUST_ANCHOR_EPOCH_INVALID")
-    raw_win = anchor.get("max_freshness_window_ms")
-    max_freshness_window_ms = raw_win if (type(raw_win) is int and raw_win > 0) else 15 * 60 * 1000
-    op_fps = set(anchor.get("operational_root_fingerprints") or [])
-    fix_fps = set(anchor.get("fixture_root_fingerprints") or [])
-    if op_fps & fix_fps:
-        raise ValueError("ROOT_TRUST_ANCHOR_OVERLAPPING_FINGERPRINTS")
-
-    safe_bundle = _assert_no_symlink_components(trust_bundle_path)
-    bst = os.stat(safe_bundle, follow_symlinks=False)
-    if not stat.S_ISREG(bst.st_mode) or bst.st_nlink != 1:
-        raise ValueError("TRUST_BUNDLE_CUSTODY_INVALID")
-    envelope = parse_strict_json(safe_bundle.read_text(encoding="utf-8"))
-    payload = envelope.get("payload")
-    if not isinstance(payload, dict) or payload.get("version") != 3:
-        raise ValueError("TRUST_BUNDLE_VERSION_INVALID")
-
-    root_pub = str(envelope.get("root_public_key_hex") or "")
-    root_fp = public_key_fingerprint_sha256(root_pub)
-    trust_mode = payload.get("trust_mode")
-    if trust_mode == "EXTERNAL_OPERATIONAL_KEYRING":
-        if trust_anchor_isolation != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID":
-            raise ValueError(f"OPERATIONAL_TRUST_ANCHOR_NOT_ISOLATED_FROM_EXECUTOR: {failing_ancestor}")
-        if root_fp not in op_fps:
-            raise ValueError("OPERATIONAL_ROOT_TRUST_ANCHOR_MISMATCH")
-    elif trust_mode == "FIXTURE_TEST_KEYRING":
-        if require_operational_authority:
-            raise ValueError("OPERATIONAL_AUTHORITY_REQUIRED_FIXTURE_KEYRING_REJECTED")
-        if not allow_fixture_trust:
-            raise ValueError("FIXTURE_TRUST_NOT_ENABLED")
-        if root_fp not in fix_fps:
-            raise ValueError("FIXTURE_ROOT_TRUST_ANCHOR_MISMATCH")
-    else:
-        raise ValueError("TRUST_BUNDLE_MODE_INVALID")
-
-    if not verify_domain_payload_ed25519(DOMAIN_TAGS["TRUST_BUNDLE"], payload, envelope.get("root_signature", ""), root_pub):
-        raise ValueError("TRUST_BUNDLE_SIGNATURE_INVALID")
-    now_ms = int(time.time() * 1000)
-    if type(payload.get("issued_at")) is not int or type(payload.get("expires_at")) is not int:
-        raise ValueError("TRUST_BUNDLE_EXPIRED_OR_INVALID_TIME")
-    if payload["issued_at"] > now_ms or payload["expires_at"] <= now_ms:
-        raise ValueError("TRUST_BUNDLE_EXPIRED_OR_INVALID_TIME")
-    bundle_epoch = payload.get("policy_epoch")
-    if type(bundle_epoch) is not int or bundle_epoch < min_epoch:
-        raise ValueError("ANCHOR_POLICY_EPOCH_ROLLBACK_REJECTED")
-
-    # CR-01 & CR-02: Validate all enrolled keys and reject aliased public keys or conflicting roles
-    seen_kids: set[str] = set()
-    seen_pubs: dict[str, str] = {}
-    for k in payload.get("keys") or []:
-        kid = str(k.get("key_id") or "")
-        pub = str(k.get("public_key_hex") or "")
-        roles = set(k.get("roles") or [])
-        if not kid or kid in seen_kids:
-            raise ValueError(f"DUPLICATE_OR_INVALID_KEY_ID: {kid}")
-        seen_kids.add(kid)
-        validate_ed25519_public_key_hex(pub)
-        if pub == root_pub:
-            raise ValueError(f"ROOT_KEY_REUSE_DENIED: {kid}")
-        if pub in seen_pubs:
-            raise ValueError(f"DUPLICATE_PUBLIC_KEY_MATERIAL: {kid} aliases {seen_pubs[pub]}")
-        if "AuthorityIssuer" in roles and "Reviewer" in roles:
-            raise ValueError(f"CONFLICTING_KEY_ROLES: {kid}")
-        if "CodeWriter" in roles and (roles & {"AuthorityIssuer", "Reviewer", "SourceAttester"}):
-            raise ValueError(f"CONFLICTING_KEY_ROLES: {kid}")
-        seen_pubs[pub] = kid
-
-    policy_digest_sha256 = sha256_text(canonical_json(payload))
-    rev_hash = _compute_revocation_list_hash(payload)
-
-    # IV-NX-01 & IV-NX-06: Commit/verify (epoch, policy_digest_sha256) in shared SQLite WAL ledger
-    ledger = ReplayLedger(state_dir)
-    ledger.verify_and_record_policy_revision(bundle_epoch, policy_digest_sha256, min_epoch)
-
-    # CR-03 & IV-NX-01: Freshness checkpoint verification
-    current_freshness_verified = False
-    rev_scope = "OFFLINE_SIGNATURE_AND_PINNED_EPOCH_ONLY"
-    cp = envelope.get("freshness_checkpoint")
-    if cp is not None:
-        cp_p = cp.get("payload") if isinstance(cp, dict) else None
-        if not isinstance(cp_p, dict) or not verify_domain_payload_ed25519(DOMAIN_TAGS["FRESHNESS_CHECKPOINT"], cp_p, cp.get("root_signature", ""), root_pub):
-            raise ValueError("FRESHNESS_CHECKPOINT_SIGNATURE_INVALID")
-        if cp_p.get("version") != 3 or type(cp_p.get("issued_at")) is not int or type(cp_p.get("expires_at")) is not int:
-            raise ValueError("FRESHNESS_CHECKPOINT_EXPIRED")
-        if cp_p["issued_at"] > now_ms or cp_p["expires_at"] <= now_ms:
-            raise ValueError("FRESHNESS_CHECKPOINT_EXPIRED")
-        if cp_p.get("policy_epoch") != bundle_epoch or cp_p.get("revocation_list_sha256") != rev_hash:
-            raise ValueError("FRESHNESS_CHECKPOINT_REVOCATION_MISMATCH")
-        if cp_p.get("policy_digest_sha256") and cp_p.get("policy_digest_sha256") != policy_digest_sha256:
-            raise ValueError("FRESHNESS_CHECKPOINT_POLICY_DIGEST_MISMATCH")
-        current_freshness_verified = True
-        rev_scope = "CURRENT_REVOCATION_CHECKPOINT_VERIFIED"
-    elif anchor.get("require_freshness_checkpoint") is True:
-        raise ValueError("FRESHNESS_CHECKPOINT_REQUIRED")
-
-    # V-NX-02 / V-NX-06: Stateless short-lived on-demand External Freshness Reference
-    external_freshness: dict[str, Any] | None = None
-    if freshness_reference_path is not None:
-        safe_ref = _assert_no_symlink_components(Path(freshness_reference_path))
-        if trust_mode == "EXTERNAL_OPERATIONAL_KEYRING":
-            ref_iso, ref_fail = _classify_anchor_ancestor_isolation(safe_ref)
-            if ref_iso != "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID":
-                raise ValueError(f"OPERATIONAL_FRESHNESS_REF_NOT_ISOLATED: {ref_fail}")
-        rst = os.stat(safe_ref, follow_symlinks=False)
-        if not stat.S_ISREG(rst.st_mode) or rst.st_nlink != 1:
-            raise ValueError("EXTERNAL_FRESHNESS_REF_CUSTODY_INVALID")
-        ref_env = parse_strict_json(safe_ref.read_text(encoding="utf-8"))
-        ref_p = ref_env.get("payload") if isinstance(ref_env, dict) else None
-        if not isinstance(ref_p, dict) or ref_p.get("version") != 3:
-            raise ValueError("EXTERNAL_FRESHNESS_REFERENCE_VERSION_INVALID")
-        if not verify_domain_payload_ed25519(DOMAIN_TAGS["FRESHNESS_REFERENCE"], ref_p, ref_env.get("root_signature", ""), root_pub):
-            raise ValueError("EXTERNAL_FRESHNESS_REFERENCE_SIGNATURE_INVALID")
-        if type(ref_p.get("issued_at")) is not int or type(ref_p.get("expires_at")) is not int or ref_p["issued_at"] > now_ms or ref_p["expires_at"] <= now_ms:
-            raise ValueError("EXTERNAL_FRESHNESS_STALE_OR_EXPIRED")
-        if ref_p["expires_at"] - ref_p["issued_at"] > max_freshness_window_ms:
-            raise ValueError("EXTERNAL_FRESHNESS_WINDOW_EXCEEDED")
-        if (
-            ref_p.get("policy_epoch") != bundle_epoch
-            or ref_p.get("policy_digest_sha256") != policy_digest_sha256
-            or ref_p.get("revocation_list_sha256") != rev_hash
-        ):
-            raise ValueError("EXTERNAL_FRESHNESS_POLICY_MISMATCH")
-        external_freshness = ref_p
-        current_freshness_verified = True
-        rev_scope = "EXTERNAL_FRESHNESS_REFERENCE_VERIFIED"
-
-    freshness_state = (
-        "EXTERNALLY_FRESH_WITHIN_WINDOW"
-        if external_freshness is not None
-        else ("LOCALLY_MONOTONIC_OBSERVED" if current_freshness_verified else "HISTORICALLY_AUTHENTIC_UNVERIFIED_FRESHNESS")
-    )
-    genuine_operational = (
-        trust_mode == "EXTERNAL_OPERATIONAL_KEYRING"
-        and trust_anchor_isolation == "ISOLATED_FULL_ANCESTOR_CHAIN_DISTINCT_UID"
-        and freshness_state == "EXTERNALLY_FRESH_WITHIN_WINDOW"
-    )
-    trust_assessment = {
-        "cryptographic_signature_valid": True,
-        "policy_time_window_valid": True,
-        "current_policy_freshness_verified": current_freshness_verified,
-        "external_freshness_verified": external_freshness is not None,
-        "freshness_state": freshness_state,
-        "local_state_custody": "EXECUTOR_WRITABLE_NON_AUTHORITATIVE",
-        "genuine_operational_authority_established": genuine_operational,
-        "trust_mode": trust_mode,
-        "trust_anchor_isolation": trust_anchor_isolation,
-        "policy_epoch": bundle_epoch,
-        "policy_digest_sha256": policy_digest_sha256,
-    }
-    return {
-        **payload,
-        "_policy_digest_sha256": policy_digest_sha256,
-        "_revocation_verification_scope": rev_scope,
-        "_external_freshness": external_freshness,
-        "_trust_assessment": trust_assessment,
-    }
-
-
-def _resolve_bundle_key(bundle: dict[str, Any], key_id: str, required_role: str) -> dict[str, Any]:
-    if key_id in set(bundle.get("revoked_keys") or []):
-        raise ValueError(f"KEY_REVOKED: {key_id}")
-    entry = next((k for k in bundle.get("keys") or [] if k.get("key_id") == key_id), None)
-    if entry is None or entry.get("revoked") is True:
-        raise ValueError(f"KEY_UNAUTHORIZED_OR_REVOKED: {key_id}")
-    revoked_actors = {str(a).lower() for a in (bundle.get("revoked_actors") or [])}
-    if str(entry.get("actor_id", "")).lower() in revoked_actors:
-        raise ValueError(f"ACTOR_REVOKED: {entry.get('actor_id')}")
-    if required_role not in (entry.get("roles") or []):
-        raise ValueError(f"KEY_ROLE_UNAUTHORIZED: {key_id}")
-    validate_ed25519_public_key_hex(entry["public_key_hex"])
-    return entry
-
-
-def _verify_record_ed25519(bundle: dict[str, Any], rec: dict[str, Any], *, expected_repo: str, expected_subdir: str) -> bool:
-    if rec.get("schema_version") != 3:
-        raise ValueError(f"CANONICAL_RECORD_VERSION_INVALID: {rec.get('id')}")
-    cert = rec.get("authority_certificate") or {}
-    att = rec.get("source_attestation") or {}
-    g = cert.get("grant_payload") or {}
-    att_p = att.get("payload") or {}
-    if not g or not att_p:
-        raise ValueError(f"CANONICAL_SIGNATURE_MISSING: {rec.get('id')}")
-    if g.get("version") != 3 or att_p.get("version") != 3:
-        raise ValueError(f"CANONICAL_ENVELOPE_VERSION_INVALID: {rec.get('id')}")
-    if g.get("effect") != "PROMOTE_MEMORY" or g.get("decision") != "APPROVED":
-        raise ValueError(f"CANONICAL_GRANT_EFFECT_OR_DECISION_INVALID: {rec.get('id')}")
-    if str(g.get("repository", "")).lower() != expected_repo or g.get("target_subdir") != expected_subdir:
-        raise ValueError(f"CANONICAL_GRANT_SCOPE_MISMATCH: {rec.get('id')}")
-
-    issuer_key = _resolve_bundle_key(bundle, g.get("issuer_key_id", ""), "AuthorityIssuer")
-    reviewer_key = _resolve_bundle_key(bundle, g.get("reviewer_key_id", ""), "Reviewer")
-    att_key = _resolve_bundle_key(bundle, att_p.get("attester_key_id", ""), "SourceAttester")
-
-    if (
-        issuer_key["actor_id"] != g.get("issuer_id")
-        or reviewer_key["actor_id"] != g.get("reviewer_id")
-        or att_key["actor_id"] != att_p.get("attester_id")
-    ):
-        raise ValueError("CANONICAL_KEY_ACTOR_MISMATCH")
-    if (
-        issuer_key["key_id"] == reviewer_key["key_id"]
-        or issuer_key["public_key_hex"] == reviewer_key["public_key_hex"]
-        or issuer_key["actor_id"].lower() == reviewer_key["actor_id"].lower()
-    ):
-        raise ValueError("CANONICAL_ISSUER_REVIEWER_SEPARATION_VIOLATED")
-    author_l = str(g.get("author_id", "")).lower()
-    if not author_l or reviewer_key["actor_id"].lower() == author_l or issuer_key["actor_id"].lower() == author_l or att_key["actor_id"].lower() == author_l:
-        raise ValueError("CANONICAL_SELF_APPROVAL_DETECTED")
-    if g.get("grant_ref") in set(bundle.get("revoked_grants") or []) or g.get("nonce") in set(bundle.get("revoked_nonces") or []):
-        raise ValueError(f"CANONICAL_GRANT_REVOKED: {rec.get('id')}")
-
-    if not verify_domain_payload_ed25519(DOMAIN_TAGS["GRANT"], g, cert.get("issuer_signature", ""), issuer_key["public_key_hex"]):
-        raise ValueError(f"CANONICAL_ISSUER_SIGNATURE_INVALID: {rec.get('id')}")
-    if not verify_domain_payload_ed25519(DOMAIN_TAGS["GRANT"], g, cert.get("reviewer_signature", ""), reviewer_key["public_key_hex"]):
-        raise ValueError(f"CANONICAL_REVIEWER_SIGNATURE_INVALID: {rec.get('id')}")
-    if not verify_domain_payload_ed25519(DOMAIN_TAGS["ATTESTATION"], att_p, att.get("attester_signature", ""), att_key["public_key_hex"]):
-        raise ValueError(f"CANONICAL_ATTESTATION_SIGNATURE_INVALID: {rec.get('id')}")
-
-    src = rec.get("source") or {}
-    derived_url = _expected_deterministic_source_url(rec["repository"], src.get("issue"), src.get("comment"))
-    if src.get("url") != derived_url:
-        raise ValueError(f"CANONICAL_SOURCE_URL_TAMPERED: {rec.get('id')}")
-    if rec.get("base_sha_at_promotion") != g.get("expected_base_sha"):
-        raise ValueError(f"CANONICAL_BASE_SHA_PROVENANCE_MISMATCH: {rec.get('id')}")
-    if rec.get("target_subdir") != g.get("target_subdir"):
-        raise ValueError(f"CANONICAL_TARGET_SUBDIR_MISMATCH: {rec.get('id')}")
-    if g.get("approved_at") and rec.get("promoted_at") != g.get("approved_at"):
-        raise ValueError(f"CANONICAL_PROMOTED_AT_MISMATCH: {rec.get('id')}")
-
-    expected_body_sha = sha256_text(canonical_json({
-        "id": rec["id"],
-        "repository": rec["repository"],
-        "target_subdir": rec["target_subdir"],
-        "subject_key": rec["subject_key"],
-        "base_sha_at_promotion": rec["base_sha_at_promotion"],
-        "branch_at_promotion": rec["branch_at_promotion"],
-        "candidate_sha": rec["candidate_sha"],
-        "candidate_payload_sha256": rec["candidate_payload_sha256"],
-        "source": {
-            "repository": src.get("repository"),
-            "issue": src.get("issue"),
-            "comment": src.get("comment"),
-            "updated_at": src.get("updated_at"),
-            "url": derived_url,
-        },
-        "supersedes_id": rec["supersedes_id"],
-        "supersedes_record_sha256": rec["supersedes_record_sha256"],
-        "prev_lineage_head_sha256": rec["prev_lineage_head_sha256"],
-        "records": rec["records"],
-    }))
-    if (
-        g.get("record_id") != rec["id"]
-        or g.get("record_body_sha256") != expected_body_sha
-        or g.get("candidate_sha") != rec["candidate_sha"]
-        or g.get("payload_sha256") != rec["candidate_payload_sha256"]
-        or g.get("candidate_payload_sha256") != rec["candidate_payload_sha256"]
-        or g.get("prev_lineage_head_sha256") != rec["prev_lineage_head_sha256"]
-    ):
-        raise ValueError(f"CANONICAL_RECORD_PAYLOAD_MISMATCH: {rec.get('id')}")
-
-    if (
-        att_p.get("candidate_sha") != rec["candidate_sha"]
-        or att_p.get("payload_sha256") != rec["candidate_payload_sha256"]
-        or str(att_p.get("repository", "")).lower() != expected_repo
-        or str(att_p.get("issue", "")) != str(src.get("issue", ""))
-        or str(att_p.get("comment", "")) != str(src.get("comment", ""))
-        or str(att_p.get("source_updated_at", "")) != str(src.get("updated_at", ""))
-    ):
-        raise ValueError(f"CANONICAL_ATTESTATION_BINDING_MISMATCH: {rec.get('id')}")
-
-    return rec["id"] in set(bundle.get("revoked_records") or [])
 
 
 class EpisodicIndex:
@@ -749,8 +373,10 @@ class EpisodicIndex:
         repo_root: Path,
         repository: str,
         *,
-        root_trust_anchor_path: Path,
-        trust_bundle_path: Path,
+        root_trust_anchor_path: Path | None = None,
+        trust_bundle_path: Path | None = None,
+        authority_verifier: MemoryAuthorityVerifier | None = None,
+        allowed_repositories: list[str] | set[str] | tuple[str, ...] | None = None,
         freshness_reference_path: Path | None = None,
         state_dir: Path | None = None,
         allow_fixture_trust: bool = False,
@@ -758,98 +384,44 @@ class EpisodicIndex:
         commit_ref: str = "HEAD",
         target_subdir: str = "memory",
     ) -> dict[str, Any]:
-        """Mandatory V3 Root-anchored Ed25519 verified rebuild directly from committed Git objects."""
-        if not root_trust_anchor_path or not trust_bundle_path:
-            raise ValueError("TRUST_BUNDLE_UNAVAILABLE")
-        effective_state_dir = Path(state_dir) if state_dir is not None else self.db_path.parent
-        bundle = _verify_public_trust_bundle_v3(
-            Path(root_trust_anchor_path),
-            Path(trust_bundle_path),
-            state_dir=effective_state_dir,
-            freshness_reference_path=freshness_reference_path,
-            allow_fixture_trust=allow_fixture_trust,
-            require_operational_authority=require_operational_authority,
-        )
+        """Mandatory V3 Root-anchored Ed25519 verified rebuild via unified MemoryAuthorityVerifier."""
+        repo_l = (repository or "").lower()
+        if not REPO_RE.fullmatch(repo_l):
+            raise ValueError(f"INVALID_REPOSITORY: {repository!r}")
+        if allowed_repositories is not None:
+            allowed_set = {str(r).lower() for r in allowed_repositories}
+            if repo_l not in allowed_set:
+                raise ValueError("REPOSITORY_NOT_ALLOWED")
 
-        root = _assert_no_symlink_components(Path(repo_root))
-        repo_l = repository.lower()
-        bindings = [b for b in (bundle.get("repo_bindings") or []) if b.get("revoked") is not True and str(b.get("repository", "")).lower() == repo_l]
-        if len(bindings) != 1:
-            raise ValueError(f"REPO_WORKTREE_BINDING_MISSING_OR_AMBIGUOUS: {repo_l}")
-        binding = bindings[0]
-        bound_root = _assert_no_symlink_components(Path(binding["repo_root"]))
-        if os.name == "nt":
-            if str(bound_root).lower() != str(root).lower():
-                raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
-        else:
-            if str(bound_root) != str(root):
-                raise ValueError("REPO_WORKTREE_BINDING_MISMATCH")
+        verifier = authority_verifier
+        if verifier is None:
+            if not root_trust_anchor_path or not trust_bundle_path:
+                raise ValueError("TRUST_BUNDLE_UNAVAILABLE")
+            effective_state_dir = Path(state_dir) if state_dir is not None else self.db_path.parent
+            verifier = MemoryAuthorityVerifier(
+                root_trust_anchor_path=Path(root_trust_anchor_path),
+                trust_bundle_path=Path(trust_bundle_path),
+                state_dir=effective_state_dir,
+                freshness_reference_path=Path(freshness_reference_path) if freshness_reference_path is not None else None,
+                allow_fixture_trust=allow_fixture_trust,
+                require_operational_authority=require_operational_authority,
+            )
 
-        # CR-07 & IV-NX-05: Complete worktree + Git metadata custody (.git, config + digest, refs, objects, hooks, HEAD)
-        st = os.stat(root, follow_symlinks=False)
-        git_dir = _assert_no_symlink_components(root / ".git")
-        gd_st = os.stat(git_dir, follow_symlinks=False)
-        cfg_path = _assert_no_symlink_components(git_dir / "config")
-        refs_path = _assert_no_symlink_components(git_dir / "refs")
-        obj_path = _assert_no_symlink_components(git_dir / "objects")
-        head_path = _assert_no_symlink_components(git_dir / "HEAD")
-        hooks_path = git_dir / "hooks"
-        cfg_st = os.stat(cfg_path, follow_symlinks=False)
-        refs_st = os.stat(refs_path, follow_symlinks=False)
-        obj_st = os.stat(obj_path, follow_symlinks=False)
-        head_st = os.stat(head_path, follow_symlinks=False)
-        if not stat.S_ISREG(cfg_st.st_mode) or cfg_st.st_nlink != 1:
-            raise ValueError("GIT_CONFIG_CUSTODY_INVALID")
-        if not stat.S_ISDIR(refs_st.st_mode) or not stat.S_ISDIR(obj_st.st_mode) or not stat.S_ISREG(head_st.st_mode):
-            raise ValueError("GIT_METADATA_CUSTODY_INVALID")
-        cfg_bytes = cfg_path.read_bytes()
-        cfg_raw = cfg_bytes.decode("utf-8", errors="replace")
-        if DANGEROUS_GIT_CONFIG_RE.search(cfg_raw):
-            raise ValueError("GIT_CONFIG_DANGEROUS_DIRECTIVE_DENIED")
-        cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
-
-        hooks_ino: str | None = None
-        if hooks_path.exists() or hooks_path.is_symlink():
-            _assert_no_symlink_components(hooks_path)
-            hst = os.stat(hooks_path, follow_symlinks=False)
-            if not stat.S_ISDIR(hst.st_mode):
-                raise ValueError("GIT_HOOKS_CUSTODY_INVALID")
-            for entry_h in hooks_path.iterdir():
-                if not entry_h.name.endswith(".sample"):
-                    raise ValueError(f"LOCAL_REPOSITORY_HOOKS_UNQUALIFIED: {entry_h.name}")
-            hooks_ino = str(hst.st_ino)
-
-        checks = [
-            ("expected_dev", str(st.st_dev), "REPO_CUSTODY_DEVICE_MISMATCH"),
-            ("expected_ino", str(st.st_ino), "REPO_CUSTODY_INODE_MISMATCH"),
-            ("expected_git_dir_ino", str(gd_st.st_ino), "REPO_GIT_DIR_CUSTODY_MISMATCH"),
-            ("expected_config_ino", str(cfg_st.st_ino), "GIT_CONFIG_CUSTODY_MISMATCH"),
-            ("expected_refs_ino", str(refs_st.st_ino), "GIT_REFS_CUSTODY_MISMATCH"),
-            ("expected_objects_ino", str(obj_st.st_ino), "GIT_OBJECTS_CUSTODY_MISMATCH"),
-        ]
-        for key, actual, err_code in checks:
-            if os.name != "nt" and binding.get(key) is None:
-                raise ValueError(f"POSIX_GIT_METADATA_CUSTODY_REQUIRED: {key}")
-            if binding.get(key) is not None and str(binding[key]) != actual:
-                raise ValueError(err_code)
-        if binding.get("expected_config_sha256") is not None and binding["expected_config_sha256"] != cfg_sha256:
-            raise ValueError("GIT_CONFIG_DIGEST_CUSTODY_MISMATCH")
-        if binding.get("expected_hooks_ino") is not None and hooks_ino != str(binding["expected_hooks_ino"]):
-            raise ValueError("GIT_HOOKS_CUSTODY_MISMATCH")
+        bound = verifier.resolve_bound_worktree(Path(repo_root), repo_l)
+        bundle = bound["bundle"]
+        root = Path(bound["repo_root"])
+        ledger = verifier.replay_ledger
 
         ok_h, commit_sha = _git_run(root, "rev-parse", "--verify", f"{commit_ref}^{{commit}}")
         commit_sha = commit_sha.strip()
         if not ok_h or not SHA_RE.fullmatch(commit_sha):
             raise ValueError("GIT_COMMIT_UNRESOLVED")
 
-        raw_cp = ((bundle.get("lineage_checkpoints") or {}).get(repo_l) or {}).get(target_subdir)
-        prefix_seq = None
-        prefix_head = None
-        if isinstance(raw_cp, dict):
-            prefix_seq = raw_cp.get("prefix_seq") if type(raw_cp.get("prefix_seq")) is int else raw_cp.get("expected_record_count")
-            prefix_head = raw_cp.get("prefix_head_sha256") or raw_cp.get("expected_lineage_head_sha256")
+        checkpoint = verifier.get_lineage_checkpoint(bundle, repo_l, target_subdir)
+        prefix_seq = checkpoint["prefix_seq"] if checkpoint else None
+        prefix_head = checkpoint["prefix_head_sha256"] if checkpoint else None
+        ext_floor = verifier.get_external_freshness_lineage_floor(bundle, repo_l, target_subdir)
 
-        ledger = ReplayLedger(effective_state_dir)
         ok_idx, idx_raw = _git_run(root, "cat-file", "-p", f"{commit_sha}:{target_subdir}/INDEX.json")
         ok_ls, ls_out = _git_run(root, "ls-tree", "-r", "--name-only", commit_sha, "--", f"{target_subdir}/records")
         committed_files = sorted(p.strip() for p in ls_out.splitlines() if p.strip().endswith(".json")) if ok_ls else []
@@ -858,10 +430,8 @@ class EpisodicIndex:
                 raise ValueError("INDEX_MISSING_WITH_UNINDEXED_RECORDS")
             if prefix_seq is not None and (prefix_seq > 0 or (prefix_head and prefix_head != GENESIS_LINEAGE_SHA256)):
                 raise ValueError("CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION")
-            ext_fresh_empty = bundle.get("_external_freshness") or {}
-            ext_floor_empty = ((ext_fresh_empty.get("lineage_floors") or {}).get(repo_l) or {}).get(target_subdir)
-            if isinstance(ext_floor_empty, dict) and type(ext_floor_empty.get("min_seq")) is int:
-                if ext_floor_empty["min_seq"] > 0 or ext_floor_empty.get("min_head_sha256") != GENESIS_LINEAGE_SHA256:
+            if ext_floor is not None:
+                if ext_floor["min_seq"] > 0 or ext_floor["min_head_sha256"] != GENESIS_LINEAGE_SHA256:
                     raise ValueError("EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION")
             floor_res = ledger.verify_and_advance_lineage_floor(repo_l, target_subdir, 0, GENESIS_LINEAGE_SHA256, {0: GENESIS_LINEAGE_SHA256}.get)
             self.reset()
@@ -917,11 +487,12 @@ class EpisodicIndex:
                     raise ValueError("SUPERSESSION_LINEAGE_TAMPERED")
                 superseded_by[rec["supersedes_id"]] = rec["id"]
 
-            is_revoked = _verify_record_ed25519(bundle, rec, expected_repo=repo_l, expected_subdir=target_subdir)
+            is_revoked = verifier.verify_canonical_record_certificate(
+                bundle, rec, expected_repo=repo_l, expected_subdir=target_subdir
+            )
             if is_revoked:
                 revoked_ids.add(rec["id"])
 
-            # IV-NX-03: Monotonic Git commit ancestry for each promotion base SHA
             base_sha = rec.get("base_sha_at_promotion")
             if not isinstance(base_sha, str) or not SHA_RE.fullmatch(base_sha):
                 raise ValueError(f"CANONICAL_BASE_SHA_INVALID: {rec['id']}")
@@ -949,21 +520,16 @@ class EpisodicIndex:
         if manifest.get("lineage_head_sha256") != running_head:
             raise ValueError("INDEX_FINAL_LINEAGE_HEAD_MISMATCH")
 
-        # IV-NX-03: Authenticated Prefix Checkpoint (never breaks post-promotion reads!)
         if prefix_seq is not None:
             if len(ordered_recs) < prefix_seq:
                 raise ValueError(f"CANONICAL_LINEAGE_OMISSION_OR_TRUNCATION: observed={len(ordered_recs)} prefix_seq={prefix_seq}")
             if prefix_head and hash_by_seq.get(prefix_seq) != prefix_head:
                 raise ValueError("CANONICAL_LINEAGE_PREFIX_CHECKPOINT_MISMATCH")
 
-        # V-NX-02 / V-NX-06: External Freshness Reference lineage floor (defends fresh hosts!)
-        ext_fresh = bundle.get("_external_freshness") or {}
-        ext_floor = ((ext_fresh.get("lineage_floors") or {}).get(repo_l) or {}).get(target_subdir)
-        if isinstance(ext_floor, dict) and type(ext_floor.get("min_seq")) is int:
-            if len(ordered_recs) < ext_floor["min_seq"] or hash_by_seq.get(ext_floor["min_seq"]) != ext_floor.get("min_head_sha256"):
+        if ext_floor is not None:
+            if len(ordered_recs) < ext_floor["min_seq"] or hash_by_seq.get(ext_floor["min_seq"]) != ext_floor["min_head_sha256"]:
                 raise ValueError("EXTERNAL_FRESHNESS_LINEAGE_ROLLBACK_OR_OMISSION")
 
-        # IV-NX-03: Local monotonic lineage floor prevents trailing rollback on observed hosts
         floor_res = ledger.verify_and_advance_lineage_floor(repo_l, target_subdir, len(ordered_recs), running_head, hash_by_seq.get)
 
         self.reset()

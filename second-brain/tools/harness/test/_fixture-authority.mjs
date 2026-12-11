@@ -54,32 +54,17 @@ export function buildRepoBindingCustody(repository, repoDir) {
   };
 }
 
-export function signTrustBundleFixture(bundlePayload, rootKp, { includeFreshnessCheckpoint = true } = {}) {
-  const env = {
+export function signTrustBundleFixture(bundlePayload, rootKp) {
+  return {
     root_public_key_hex: rootKp.publicKeyHex,
     payload: bundlePayload,
     root_signature: signDomainPayloadFixture(DOMAIN_TAGS.TRUST_BUNDLE, bundlePayload, rootKp.privateKey),
   };
-  if (includeFreshnessCheckpoint) {
-    const now = Date.now();
-    const cpPayload = {
-      version: 3,
-      policy_epoch: bundlePayload.policy_epoch,
-      policy_digest_sha256: sha256(canonicalSerialize(bundlePayload)),
-      revocation_list_sha256: computeRevocationListHash(bundlePayload),
-      issued_at: now - 2_000,
-      expires_at: now + 3_600_000,
-    };
-    env.freshness_checkpoint = {
-      payload: cpPayload,
-      root_signature: signDomainPayloadFixture(DOMAIN_TAGS.FRESHNESS_CHECKPOINT, cpPayload, rootKp.privateKey),
-    };
-  }
-  return env;
 }
 
 export function signFreshnessReferenceFixture(bundlePayload, rootKp, overrides = {}) {
   const now = Date.now();
+  const includeWatermark = !Object.prototype.hasOwnProperty.call(overrides, 'grant_issued_not_before_ms') || overrides.grant_issued_not_before_ms !== null;
   const payload = {
     version: 3,
     issued_at: overrides.issued_at ?? (now - 2_000),
@@ -87,7 +72,7 @@ export function signFreshnessReferenceFixture(bundlePayload, rootKp, overrides =
     policy_epoch: overrides.policy_epoch ?? bundlePayload.policy_epoch,
     policy_digest_sha256: overrides.policy_digest_sha256 ?? sha256(canonicalSerialize(bundlePayload)),
     revocation_list_sha256: overrides.revocation_list_sha256 ?? computeRevocationListHash(bundlePayload),
-    ...(overrides.grant_issued_not_before_ms !== undefined ? { grant_issued_not_before_ms: overrides.grant_issued_not_before_ms } : {}),
+    ...(includeWatermark ? { grant_issued_not_before_ms: overrides.grant_issued_not_before_ms ?? (now - 3_600_000) } : {}),
     ...(overrides.lineage_floors ? { lineage_floors: overrides.lineage_floors } : {}),
     ...(overrides.constitutional_pins ? { constitutional_pins: overrides.constitutional_pins } : {}),
   };

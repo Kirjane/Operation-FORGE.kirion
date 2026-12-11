@@ -100,6 +100,11 @@ jobs:
           grep -Eq '^# todo 0$' "$OUT"
           grep -Eq '^# fail 0$' "$OUT"
 
+      - name: Operational Condition Proof — Multi-UID Linux OS isolation (Node + Python)
+        run: |
+          chmod a+rx "$PWD" "$(dirname "$PWD")" "$(dirname "$(dirname "$PWD")")" || true
+          bash tools/verify-operational-deployment.sh
+
       - name: Build complete offline exact-tree qualification package (IV-NX-08)
         run: |
           PKG="${{ runner.temp }}/qualification-package"
@@ -282,6 +287,14 @@ jobs:
           echo "=== Extracting verified offline MCP node_modules for Gate 7 ==="
           tar -xzf "$MCP_TAR" -C "$WORKDIR/forge/second-brain/tools/harness/mcp"
           run_node_gate "Gate 7: Live MCP stdio adversarial transport proof" "second-brain/tools/harness/test/mcp-transport-proof.mjs"
+
+          if [ "$(id -u)" -eq 0 ] || (command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null); then
+            echo "=== Operational Condition Proof: Multi-UID Linux OS isolation (Node + Python) ==="
+            chmod a+rX "$WORKDIR" "$WORKDIR/pydeps" "$WORKDIR/forge"
+            bash tools/verify-operational-deployment.sh
+          else
+            echo "OPERATIONAL_MULTI_UID_SKIPPED_NO_PRIVILEGE_TO_CREATE_OS_USERS"
+          fi
 
           echo "ALL_7_GATES_PASSED_OFFLINE_ZERO_SKIP=true"
           EOS

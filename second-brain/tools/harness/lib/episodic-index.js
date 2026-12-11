@@ -211,6 +211,8 @@ function rebuildFromGitMemory(repoRoot, {
     records_indexed: Object.keys(fresh.documents).length,
     signatures_verified: true,
     trust_mode: loaded.trust_mode,
+    revocation_verification_scope: loaded.revocation_verification_scope,
+    trust_assessment: loaded.trust_assessment,
     index_path: indexPath,
   };
 }

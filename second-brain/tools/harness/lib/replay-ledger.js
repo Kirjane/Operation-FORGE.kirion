@@ -21,19 +21,165 @@ const REQUIRED_TABLES = ['ledger_meta', 'policy_revisions', 'consumed_nonces', '
 const SCHEMA_VERSION = '4';
 const GENESIS_HEAD = '0'.repeat(64);
 
+function assertNoSymlinkStateDir(dirPath) {
+  const resolved = path.resolve(dirPath);
+  const parsed = path.parse(resolved);
+  const rel = resolved.slice(parsed.root.length);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = parsed.root;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (!fs.existsSync(cur)) {
+      try {
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: symlink ${cur}`);
+        }
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') throw err;
+      }
+      break;
+    }
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: symlink ${cur}`);
+    }
+    const real = fs.realpathSync(cur);
+    const eq = process.platform === 'win32'
+      ? real.toLowerCase() === cur.toLowerCase()
+      : real === cur;
+    if (!eq) {
+      throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: path alias ${cur}`);
+    }
+  }
+  return resolved;
+}
+
 function assertNotSymlinkOrHardlink(filePath) {
-  if (!fs.existsSync(filePath)) return;
-  const st = fs.lstatSync(filePath);
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
   if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
     throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: ${filePath}`);
   }
 }
 
+function assertSqliteSidecarsSafe(baseDbPath) {
+  assertNotSymlinkOrHardlink(baseDbPath);
+  assertNotSymlinkOrHardlink(`${baseDbPath}-wal`);
+  assertNotSymlinkOrHardlink(`${baseDbPath}-shm`);
+  assertNotSymlinkOrHardlink(`${baseDbPath}-journal`);
+}
+
+function verifyOperationalStateCustody(stateDirectory, { requireIsolatedState = false } = {}) {
+  const dir = assertNoSymlinkStateDir(stateDirectory);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirSt = fs.lstatSync(dir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error(`REPLAY_LEDGER_CUSTODY_INVALID: ${dir}`);
+  }
+  const dbPath = path.join(dir, LEDGER_FILENAME);
+  assertSqliteSidecarsSafe(dbPath);
+  for (const name of fs.readdirSync(dir)) {
+    if (name.startsWith('op-lock-') && name.endsWith('.sqlite')) {
+      assertSqliteSidecarsSafe(path.join(dir, name));
+    }
+  }
+
+  if (process.platform === 'win32' || typeof process.geteuid !== 'function') {
+    const res = {
+      status: 'FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL',
+      isolated: false,
+      detail: 'non_posix_platform',
+    };
+    if (requireIsolatedState) {
+      throw new Error(`OPERATIONAL_STATE_CUSTODY_UNSATISFIED: ${res.detail}`);
+    }
+    return res;
+  }
+
+  const euid = process.geteuid();
+  const uid = typeof process.getuid === 'function' ? process.getuid() : euid;
+  if (euid === 0 || uid === 0) {
+    const res = {
+      status: 'FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL',
+      isolated: false,
+      detail: 'executor_running_as_root_uid_0',
+    };
+    if (requireIsolatedState) {
+      throw new Error(`OPERATIONAL_STATE_CUSTODY_UNSATISFIED: ${res.detail}`);
+    }
+    return res;
+  }
+
+  if (dirSt.uid !== euid || (dirSt.mode & 0o077) !== 0) {
+    const detail = `state_dir_mode_or_owner_violation:${dir}:uid=${dirSt.uid}:euid=${euid}:mode=${(dirSt.mode & 0o777).toString(8)}`;
+    if (requireIsolatedState) {
+      throw new Error(`OPERATIONAL_STATE_CUSTODY_UNSATISFIED: ${detail}`);
+    }
+    return { status: 'FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL', isolated: false, detail };
+  }
+
+  const stateFiles = [
+    dbPath,
+    `${dbPath}-wal`,
+    `${dbPath}-shm`,
+    `${dbPath}-journal`,
+  ];
+  for (const name of fs.readdirSync(dir)) {
+    if (name.startsWith('op-lock-') && (name.endsWith('.sqlite') || name.endsWith('.sqlite-journal') || name.endsWith('.sqlite-wal') || name.endsWith('.sqlite-shm'))) {
+      stateFiles.push(path.join(dir, name));
+    }
+  }
+  for (const fp of stateFiles) {
+    let st;
+    try {
+      st = fs.lstatSync(fp);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.uid !== euid || (st.mode & 0o077) !== 0) {
+      const detail = `state_file_mode_or_owner_violation:${fp}:uid=${st.uid}:euid=${euid}:mode=${(st.mode & 0o777).toString(8)}`;
+      if (requireIsolatedState) {
+        throw new Error(`OPERATIONAL_STATE_CUSTODY_UNSATISFIED: ${detail}`);
+      }
+      return { status: 'FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL', isolated: false, detail };
+    }
+  }
+
+  const parsed = path.parse(dir);
+  const parentRel = path.dirname(dir).slice(parsed.root.length);
+  const parts = parentRel.split(path.sep).filter(Boolean);
+  let cur = parsed.root;
+  const ancestors = [parsed.root];
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    ancestors.push(cur);
+  }
+  for (const anc of ancestors) {
+    const st = fs.lstatSync(anc);
+    if (st.isSymbolicLink() || (st.mode & 0o022) !== 0 || (st.uid !== 0 && st.uid !== euid)) {
+      const detail = `unsafe_state_ancestor:${anc}:uid=${st.uid}:mode=${(st.mode & 0o777).toString(8)}`;
+      if (requireIsolatedState) {
+        throw new Error(`OPERATIONAL_STATE_CUSTODY_UNSATISFIED: ${detail}`);
+      }
+      return { status: 'FIXTURE_SHARED_STATE_DIR_NON_OPERATIONAL', isolated: false, detail };
+    }
+  }
+
+  return { status: 'EXCLUSIVE_UID_PROTECTED_STATE_DIR', isolated: true, detail: null };
+}
+
 function openReplayLedgerDb(stateDirectory) {
-  const dir = path.resolve(stateDirectory);
+  const dir = assertNoSymlinkStateDir(stateDirectory);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dbPath = path.join(dir, LEDGER_FILENAME);
-  assertNotSymlinkOrHardlink(dbPath);
+  assertSqliteSidecarsSafe(dbPath);
   const existed = fs.existsSync(dbPath);
   const existingSize = existed ? fs.statSync(dbPath).size : 0;
 
@@ -112,7 +258,9 @@ function openReplayLedgerDb(stateDirectory) {
     db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
     db.prepare("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('durability_boundary', ?)").run('PROCESS_CRASH_ATOMIC_NOT_POWER_LOSS_GUARANTEED');
     if (process.platform !== 'win32') {
-      try { fs.chmodSync(dbPath, 0o600); } catch {}
+      for (const fp of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { if (fs.existsSync(fp)) fs.chmodSync(fp, 0o600); } catch {}
+      }
     }
     return { db, dbPath };
   } catch (err) {
@@ -281,11 +429,11 @@ function createReplayLedger(stateDirectory) {
   // Eliminates PID-reuse and user-space stale-lock reclamation completely: the OS kernel (fcntl/LockFileEx)
   // releases the lock instantaneously upon SIGKILL/process exit.
   function acquireKernelExclusiveRepoLock(repoKey) {
-    const dir = resolvedDir;
+    const dir = assertNoSymlinkStateDir(resolvedDir);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const slug = crypto.createHash('sha256').update(String(repoKey)).digest('hex').slice(0, 16);
     const lockDbPath = path.join(dir, `op-lock-${slug}.sqlite`);
-    assertNotSymlinkOrHardlink(lockDbPath);
+    assertSqliteSidecarsSafe(lockDbPath);
 
     let lockDb;
     try {
@@ -383,6 +531,8 @@ function createReplayLedger(stateDirectory) {
 
   return Object.freeze({
     dbPath: path.join(resolvedDir, LEDGER_FILENAME),
+    stateDirectory: resolvedDir,
+    verifyStateCustody: opts => verifyOperationalStateCustody(resolvedDir, opts),
     verifyAndRecordPolicyRevision,
     hasConsumedNonce,
     consumeNonce,
@@ -396,5 +546,6 @@ function createReplayLedger(stateDirectory) {
 
 module.exports = {
   LEDGER_FILENAME,
+  verifyOperationalStateCustody,
   createReplayLedger,
 };

@@ -46,10 +46,10 @@ For an Internet-facing production deployment, terminate TLS and use a proper OAu
 From this directory:
 
 ```text
-npm install
+npm ci --ignore-scripts
 ```
 
-The package pins the MCP v2 server/node adapters and Zod. MCP v2 implements protocol revision `2026-07-28`.
+The package pins the MCP v2 server/node adapters and Zod via committed `package-lock.json`. MCP v2 implements protocol revision `2026-07-28`. All governed signed authority envelopes (`author_signature_envelope_json`, `grant_envelope_json`, `attestation_envelope_json`, `recovery_grant_envelope_json`, `mission_envelope_json`) MUST be supplied exclusively as strict raw serialized JSON strings (pre-parsed JSON-RPC object inputs are rejected so transport `JSON.parse()` cannot normalize `1.0`/`1e2` or drop duplicate keys) and are validated against the strict integer-only canonical JSON contract.
 
 ## Run locally over stdio
 
@@ -136,8 +136,41 @@ The server rejects:
 - `second_brain_session_advance`
 - `second_brain_session_refresh_target`
 - `second_brain_learning_candidate`
+- `second_brain_handback_capture`
+- `second_brain_memory_recall`
+- `second_brain_memory_reconstruct`
+- `second_brain_memory_promote`
+- `second_brain_memory_recover`
+- `second_brain_experience_distill`
+- `second_brain_skill_propose`
+- `second_brain_context_compact`
 
 There is intentionally no MCP `reset_session` tool. Resetting an authoritative lifecycle is an operator action, not an agent convenience.
+
+## On-demand client registration (no persistent daemon required)
+
+Register over local stdio in any compatible MCP host (Antigravity, Codex, Claude/MCP clients) without running a persistent Hermes process or dedicated server:
+
+```json
+{
+  "mcpServers": {
+    "forge-second-brain": {
+      "command": "node",
+      "args": ["second-brain/tools/harness/mcp/server.mjs", "--stdio"],
+      "env": {
+        "PSB_HARNESS_SESSION_KEY": "<high-entropy-secret>",
+        "PSB_MEMORY_ALLOWED_REPOSITORIES": "Kirjane/Operation-FORGE.kirion",
+        "PSB_HARNESS_ALLOWED_REPO_ROOTS": "<absolute-allowed-repo-root>",
+        "PSB_ROOT_TRUST_ANCHOR_FILE": "<path-to-protected-0600-root-trust-anchor.json>",
+        "PSB_TRUST_BUNDLE_FILE": "<path-to-root-signed-public-trust-bundle.json>",
+        "PSB_REQUIRE_OPERATIONAL_AUTHORITY": "1"
+      }
+    }
+  }
+}
+```
+
+Limits of host support: MCP cannot read private host chat histories directly; hosts submit only authorized handback or session summaries via tool calls. The MCP verifier holds **public keys only** (zero private signing keys or launcher-provided actor identity env vars). Promotion (`second_brain_memory_promote`), transaction-scoped recovery (`second_brain_memory_recover`), canonical recall (`second_brain_memory_recall` with `rebuild_from_git`), and authoritative fresh-session reconstruction (`second_brain_memory_reconstruct`) fail closed unless the protected Root Trust Anchor (`PSB_ROOT_TRUST_ANCHOR_FILE`, owner-only mode on POSIX) and Root-signed public trust bundle (`PSB_TRUST_BUNDLE_FILE`) verify anchored Root fingerprints, minimum policy epoch, Ed25519 issuer/reviewer/attester separation, complete Git metadata custody, terminal lineage checkpoints, and non-protected branch state. Operational activation remains on HOLD until Technical Authority provisions external out-of-band Ed25519 keys.
 
 ## ChatGPT integration boundary
 
@@ -148,3 +181,9 @@ The server is transport-compatible infrastructure; ChatGPT plan/workspace eligib
 ## Current verification status
 
 Source is on the isolated harness runtime branch. Do not call the MCP adapter proven until dependencies install, syntax checks run, the MCP Inspector can list/call the tools, lifecycle adversarial tests execute, and a real target repository is driven through the full state machine.
+
+## Issue-backed handback capture (Issue #42, initial candidate)
+
+Set `PSB_MEMORY_ALLOWED_REPOSITORIES` to a comma-separated exact repository allowlist (e.g. `Owner/Project`); empty means deny. After posting a worker handback to an issue, call `second_brain_handback_capture` with the repository, issue and comment IDs as strings, the comment's UTC update timestamp (seconds), the exact candidate SHA, and 1–16 bounded DECISION/FAILURE/SUPERSESSION/NEXT_ACTION records. Never submit credentials or sensitive raw logs. The tool stores review-only JSON under the session state directory's `handback-candidates` subdirectory. Repeat capture is idempotent for identical source revision and payload; conflicting payloads for that revision fail. Edited comments are separate candidates. All claims and pointers are reported/unverified; the tool does not fetch GitHub, verify source authority, publish to Git, change doctrine, or inject pending memory into bootstrap. The operator must verify against GitHub/Git/runtime before authorizing canonical repository memory promotion. Capture failures must be surfaced in handback. Existing workers are not yet wired to call this tool automatically; promotion, retrieval and end-to-end activation remain open under #42.
+
+Focused fixture tests: `node --test second-brain/tools/harness/test/handback-memory.mjs` from the Forge repository root. Full MCP transport proof is separate.

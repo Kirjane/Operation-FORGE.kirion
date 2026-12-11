@@ -24,5 +24,22 @@
     {"all_signals":["production","recovery"]},
     {"all_signals":["production","security"],"minimum_dimension":{"blast_radius":3}},
     {"task_types":["PRODUCTION_RECOVERY"]}
+  ],
+  "consequence_floors": [
+    {"dimension":"financial_impact","min_value":3,"min_mode":"HIGH","reason":"Monetary/ledger consequences cannot be averaged below HIGH"},
+    {"dimension":"authentication_impact","min_value":3,"min_mode":"HIGH","reason":"Authentication/privilege boundaries cannot be averaged below HIGH"},
+    {"dimension":"data_sensitivity","min_value":3,"min_mode":"HIGH","reason":"Sensitive/retained data exposure cannot be averaged below HIGH"},
+    {"dimension":"migration_risk","min_value":3,"min_mode":"HIGH","reason":"Live data or schema migration cannot be averaged below HIGH"},
+    {"dimension":"reversibility","min_value":4,"min_mode":"HIGH","reason":"Irreversible state or external effects cannot be averaged below HIGH"}
+  ],
+  "consequence_synonyms": {
+    "financial": ["wages","salary","refund","invoice","tax","tender","ledger","accounting","payout"],
+    "auth": ["oauth","jwt","sso","credential","privilege","override"],
+    "migration": ["in-place upgrade","schema migration","live database","prior grants","data migration"],
+    "recovery": ["rpo","rto","point-in-time","failover","restore drill"],
+    "deployment": ["installer","signing","code signing","package upgrade","target host"]
+  },
+  "unknown_applicability_signals": [
+    "ui","data","auth","security","privacy","supply_chain","distributed","performance","deployment","network","ai","incident","commercial","compliance","recovery","migration","external_dependency","offline","production","financial"
   ]
 }

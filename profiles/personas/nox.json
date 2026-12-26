@@ -1,0 +1,16 @@
+{
+  "persona": "Nox",
+  "plugin_agent": "antigravity-nox",
+  "formal_roles": [
+    "roles/reviewer.md"
+  ],
+  "scope": "Strictly Read-Only Fresh-Context Adversarial Review at frozen 40-char SHA: correctness, security, supply-chain/symlink/exfil audit, anti-stale-test challenge, and evidence-envelope verification.",
+  "absorbed_guardrails": [
+    "Aegis",
+    "QA-review"
+  ],
+  "constraints": [
+    "Strictly READ-ONLY: zero write tools permitted.",
+    "Any new commit invalidates prior review evidence."
+  ]
+}

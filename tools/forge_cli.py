@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""Zero-dependency pure-stdlib KIRION Forge CLI (authority, diff fencing, evidence, plugin, schema, redaction)."""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SECRET_PATTERNS_PATH = ROOT / "security" / "secret-patterns.json"
+PLUGIN_DIR = ROOT / "integrations" / "antigravity" / "plugins" / "kirion-forge"
+SKILLS_DIR = ROOT / ".agents" / "skills"
+FRONTEND_ACTIVATION_PATH = ROOT / "standards" / "frontend" / "activation.json"
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+PROTECTED_BRANCHES = frozenset({"main", "master", "production", "release"})
+EXPECTED_PERSONAS = frozenset({
+    "antigravity-maintainer",
+    "antigravity-lucien",
+    "antigravity-jane",
+    "antigravity-iris",
+    "antigravity-nox",
+})
+ALLOWED_PLUGIN_KEYS = frozenset({
+    "name", "description", "logo", "suggestedPrompts",
+    "displayName", "version", "author", "homepage", "repository", "disabled",
+})
+UI_EXTENSIONS = frozenset({".tsx", ".jsx", ".vue", ".svelte", ".blade.php", ".cshtml", ".razor", ".html", ".css"})
+TEST_SKIP_RE = re.compile(
+    r"(?:\bSkip\s*=|\[Fact\s*\([^)]*Skip|\[Theory\s*\([^)]*Skip|markTestSkipped\s*\(|\.(?:skip|only)\s*\(|\bx(?:it|describe|test)\s*\(|@unittest\.skip)",
+    re.IGNORECASE,
+)
+
+
+def is_valid_git_sha(sha: str) -> bool:
+    return isinstance(sha, str) and bool(SHA40_RE.match(sha)) and sha != "0" * 40
+
+
+def normalize_rel_path(path: str) -> str:
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    norm = posixpath.normpath(cleaned) if cleaned else ""
+    if norm in ("", ".") or norm.startswith("../") or norm == ".." or norm.startswith("/"):
+        raise ValueError(f"Unsafe relative path: {path!r}")
+    return norm
+
+
+def load_secret_patterns(patterns_file: Path = SECRET_PATTERNS_PATH) -> list[tuple[str, re.Pattern[str]]]:
+    data = json.loads(patterns_file.read_text(encoding="utf-8"))
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for entry in data.get("patterns", []):
+        flags = re.IGNORECASE if "i" in str(entry.get("flags", "")).lower() else 0
+        compiled.append((str(entry["id"]), re.compile(entry["regex"], flags)))
+    return compiled
+
+
+def redact_secrets(text: str, patterns_file: Path = SECRET_PATTERNS_PATH) -> tuple[str, list[str]]:
+    found: list[str] = []
+    out = text
+    for pid, rx in load_secret_patterns(patterns_file):
+        if rx.search(out):
+            found.append(pid)
+            out = rx.sub(f"[REDACTED:{pid}]", out)
+    return out, sorted(set(found))
+
+
+def _git(repo_root: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc.stdout
+
+
+def verify_git_authority(repo_root: Path = ROOT, probe_github: bool = False) -> dict[str, Any]:
+    head = _git(repo_root, "rev-parse", "HEAD").strip()
+    tree = _git(repo_root, "rev-parse", "HEAD^{tree}").strip()
+    branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    status_lines = [ln for ln in _git(repo_root, "status", "--porcelain").splitlines() if ln.strip()]
+    remotes = [ln.strip() for ln in _git(repo_root, "remote", "-v").splitlines() if "(fetch)" in ln]
+    result: dict[str, Any] = {
+        "status": "OBSERVED",
+        "repo_root": str(repo_root.resolve()),
+        "branch": branch,
+        "protected_branch": branch.lower() in PROTECTED_BRANCHES,
+        "head_sha": head,
+        "tree_sha": tree,
+        "clean": len(status_lines) == 0,
+        "dirty_count": len(status_lines),
+        "remotes": remotes,
+    }
+    if probe_github:
+        try:
+            proc = subprocess.run(["gh", "api", "user", "--jq", ".login"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+            result["github_actor"] = proc.stdout.strip() if proc.returncode == 0 else f"UNVERIFIED ({proc.stderr.strip()})"
+        except OSError as exc:
+            result["github_actor"] = f"UNAVAILABLE ({exc})"
+    return result
+
+
+def parse_git_raw_z_diff(raw_z: str) -> tuple[list[dict[str, str]], list[str]]:
+    """Parse `git diff --raw -z --no-renames` and flag symlinks (120000) or gitlinks (160000)."""
+    entries: list[dict[str, str]] = []
+    forbidden: list[str] = []
+    tokens = raw_z.split("\x00")
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        if not meta:
+            i += 1
+            continue
+        if not meta.startswith(":"):
+            i += 1
+            continue
+        parts = meta[1:].split()
+        if len(parts) < 5 or i + 1 >= len(tokens):
+            break
+        old_mode, new_mode, old_sha, new_sha, status = parts[:5]
+        path = tokens[i + 1]
+        i += 2
+        norm = normalize_rel_path(path)
+        entries.append({"path": norm, "old_mode": old_mode, "new_mode": new_mode, "status": status})
+        if new_mode == "120000" or old_mode == "120000":
+            forbidden.append(f"SYMLINK_FORBIDDEN:{norm}")
+        if new_mode == "160000" or old_mode == "160000":
+            forbidden.append(f"GITLINK_FORBIDDEN:{norm}")
+    return entries, forbidden
+
+
+def _matches_allowlist(path: str, patterns: list[str]) -> bool:
+    for pat in patterns:
+        p = pat.replace("\\", "/").strip()
+        if p.endswith("/**"):
+            prefix = p[:-3].rstrip("/")
+            if path == prefix or path.startswith(prefix + "/"):
+                return True
+        elif p.endswith("/"):
+            if path.startswith(p):
+                return True
+        elif fnmatch.fnmatch(path, p) or path == p:
+            return True
+    return False
+
+
+def _is_test_path(path: str) -> bool:
+    low = path.lower()
+    base = posixpath.basename(low)
+    return (
+        "/tests/" in f"/{low}"
+        or "/test/" in f"/{low}"
+        or "/e2e/" in f"/{low}"
+        or ".tests/" in low
+        or base.startswith("test_")
+        or ".test." in base
+        or ".spec." in base
+        or base.endswith("tests.cs")
+        or base.endswith("test.php")
+    )
+
+
+def _is_ui_path(path: str) -> bool:
+    low = path.lower()
+    return any(low.endswith(ext) for ext in UI_EXTENSIONS)
+
+
+def check_diff(
+    repo_root: Path,
+    base_sha: str,
+    head_ref: str = "HEAD",
+    allow: list[str] | None = None,
+    risk: str = "MEDIUM",
+    patterns_file: Path = SECRET_PATTERNS_PATH,
+) -> dict[str, Any]:
+    resolved_base = _git(repo_root, "rev-parse", "--verify", f"{base_sha}^{{commit}}").strip()
+    resolved_head = _git(repo_root, "rev-parse", "--verify", f"{head_ref}^{{commit}}").strip()
+    if not is_valid_git_sha(resolved_base) or not is_valid_git_sha(resolved_head):
+        raise ValueError("Invalid base or head SHA.")
+
+    # Ancestry check
+    anc = subprocess.run(["git", "-C", str(repo_root), "merge-base", "--is-ancestor", resolved_base, resolved_head])
+    if anc.returncode != 0:
+        return {"status": "FAIL", "violations": ["NON_ANCESTOR_BASE"], "base_sha": resolved_base, "head_sha": resolved_head}
+
+    raw_z = _git(repo_root, "diff", "--raw", "-z", "--no-renames", resolved_base, resolved_head)
+    entries, forbidden = parse_git_raw_z_diff(raw_z)
+    violations: list[str] = list(forbidden)
+    warnings: list[str] = []
+
+    changed_paths = [e["path"] for e in entries]
+    if allow:
+        for p in changed_paths:
+            if not _matches_allowlist(p, allow):
+                violations.append(f"OUT_OF_LEASE_PATH:{p}")
+
+    # Inspect added lines for secrets and newly introduced test skips
+    patch = _git(repo_root, "diff", "-U0", "--no-renames", resolved_base, resolved_head)
+    current_file = ""
+    secret_patterns = load_secret_patterns(patterns_file)
+    for line in patch.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        added = line[1:]
+        # Skip scanning pattern definition file itself
+        if current_file != "security/secret-patterns.json":
+            for pid, rx in secret_patterns:
+                if rx.search(added):
+                    violations.append(f"SECRET_DETECTED:{pid}:{current_file}")
+        if _is_test_path(current_file) and TEST_SKIP_RE.search(added):
+            violations.append(f"TEST_SKIP_INTRODUCED:{current_file}")
+
+    # Proportional test diff check for MEDIUM/HIGH/CRITICAL
+    code_exts = (".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".cs", ".php", ".vue", ".svelte")
+    prod_code = [p for p in changed_paths if p.lower().endswith(code_exts) and not _is_test_path(p)]
+    test_changes = [p for p in changed_paths if _is_test_path(p)]
+    if risk.upper() in ("MEDIUM", "HIGH", "CRITICAL") and prod_code and not test_changes:
+        msg = f"PROD_DIFF_WITHOUT_TEST_DIFF: {len(prod_code)} prod code file(s) changed with 0 test files"
+        if risk.upper() in ("HIGH", "CRITICAL"):
+            violations.append(msg)
+        else:
+            warnings.append(msg)
+
+    # Unmounted newly added UI component check
+    new_ui_components = [
+        e["path"] for e in entries
+        if e["status"] == "A" and _is_ui_path(e["path"]) and not _is_test_path(e["path"])
+        and e["path"].lower().endswith((".tsx", ".jsx", ".vue", ".svelte"))
+    ]
+    for ui_path in new_ui_components:
+        stem = Path(ui_path).stem
+        if stem.lower() in ("index", "main", "app"):
+            continue
+        grep = subprocess.run(
+            ["git", "-C", str(repo_root), "grep", "-l", stem, resolved_head],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        refs = [ln.split(":", 1)[1] for ln in grep.stdout.splitlines() if ":" in ln and ln.split(":", 1)[1] != ui_path]
+        if not refs:
+            warnings.append(f"UNMOUNTED_UI_COMPONENT:{ui_path}")
+
+    return {
+        "status": "PASS" if not violations else "FAIL",
+        "base_sha": resolved_base,
+        "head_sha": resolved_head,
+        "risk": risk.upper(),
+        "changed_count": len(changed_paths),
+        "changed_paths": changed_paths,
+        "violations": sorted(set(violations)),
+        "warnings": sorted(set(warnings)),
+    }
+
+
+def compute_pack_digest(skills: list[str], domains: list[str] | None = None, repo_root: Path = ROOT) -> dict[str, Any]:
+    files: list[str] = []
+    for slug in sorted(set(s.strip() for s in skills if s.strip())):
+        rel = f".agents/skills/{slug}/SKILL.md"
+        if not (repo_root / rel).is_file():
+            raise FileNotFoundError(f"Unknown skill slug: {slug!r} ({rel})")
+        files.append(rel)
+
+    act_path = repo_root / "standards" / "frontend" / "activation.json"
+    if domains:
+        act = json.loads(act_path.read_text(encoding="utf-8"))
+        dom_map = act.get("domains", {})
+        files.append("standards/frontend/activation.json")
+        # Include mandatory entrypoint if declared
+        entry = act.get("mandatory_entrypoint") or act.get("entrypoint")
+        if isinstance(entry, str) and (repo_root / entry).is_file():
+            files.append(entry)
+        for d in sorted(set(x.strip() for x in domains if x.strip())):
+            if d not in dom_map:
+                raise ValueError(f"Unknown frontend standard domain: {d!r}")
+            spec = dom_map[d]
+            paths = spec if isinstance(spec, list) else (spec.get("files") or spec.get("documents") or [])
+            for rel in paths:
+                if not (repo_root / rel).is_file():
+                    raise FileNotFoundError(f"Missing frontend standard file: {rel}")
+                files.append(rel)
+
+    ordered = sorted(set(files))
+    h = hashlib.sha256()
+    for rel in ordered:
+        h.update(rel.encode("utf-8") + b"\x00")
+        h.update((repo_root / rel).read_bytes() + b"\x00")
+    return {"status": "COMPUTED", "files": ordered, "pack_sha256": h.hexdigest()}
+
+
+def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    for key in ("candidate_sha", "base_sha"):
+        if not is_valid_git_sha(receipt.get(key, "")):
+            errors.append(f"Invalid or missing 40-char {key}")
+    if receipt.get("candidate_sha") == receipt.get("base_sha") and is_valid_git_sha(receipt.get("candidate_sha", "")):
+        errors.append("candidate_sha equals base_sha")
+
+    skills_read = receipt.get("skills_read")
+    if not isinstance(skills_read, list) or not skills_read or not all(isinstance(s, str) and s.strip() for s in skills_read):
+        errors.append("skills_read must be a non-empty list of skill slugs")
+
+    if not isinstance(receipt.get("standard_domains_read"), list):
+        errors.append("standard_domains_read must be a list")
+
+    pack = str(receipt.get("pack_sha256") or "")
+    if pack != "NOT_RUN" and not re.fullmatch(r"[0-9a-f]{64}", pack):
+        errors.append("pack_sha256 must be a 64-hex SHA-256 or 'NOT_RUN'")
+
+    tier = str(receipt.get("evidence_tier") or "")
+    valid_tiers = {"SOURCE", "MOCKED_UI", "TESTED", "DIST_PREVIEW_E2E", "INTEGRATED_HOST", "RELEASE_ENTITLED", "PHYSICAL"}
+    if tier not in valid_tiers:
+        errors.append(f"Invalid evidence_tier: {tier!r}")
+
+    checks = receipt.get("checks")
+    if not isinstance(checks, list) or not checks:
+        errors.append("checks must be a non-empty list")
+    else:
+        for i, chk in enumerate(checks):
+            if not isinstance(chk, dict) or chk.get("status") not in ("PASS", "FAIL", "NOT_RUN"):
+                errors.append(f"checks[{i}] must specify status PASS|FAIL|NOT_RUN")
+            elif chk.get("status") == "FAIL":
+                errors.append(f"checks[{i}] ({chk.get('name', '?')}) reported FAIL")
+
+    profile = str(receipt.get("profile") or "")
+    if profile == "frontend_web" or receipt.get("ui_touched") is True:
+        if "evidence" not in (receipt.get("standard_domains_read") or []):
+            errors.append("frontend_web requires 'evidence' in standard_domains_read")
+        ui_art = receipt.get("ui_artifacts") or {}
+        desktop = ui_art.get("desktop") if isinstance(ui_art, dict) else []
+        mobile = ui_art.get("mobile") if isinstance(ui_art, dict) else []
+        if tier in ("SOURCE", "MOCKED_UI"):
+            errors.append(f"UI acceptance cannot be claimed at tier {tier}")
+        if not desktop or not mobile:
+            warnings.append("MISSING_UI_SCREENSHOTS_DOWNGRADED_TO_NOT_RUN")
+            if tier in ("DIST_PREVIEW_E2E", "INTEGRATED_HOST", "RELEASE_ENTITLED", "PHYSICAL"):
+                errors.append("UI evidence tier >= DIST_PREVIEW_E2E requires non-empty ui_artifacts.desktop and ui_artifacts.mobile")
+
+    if receipt.get("migrations_or_installer_touched") is True:
+        proof = receipt.get("persistent_upgrade_proof")
+        if not isinstance(proof, dict) or proof.get("status") not in ("PASS", "NOT_RUN"):
+            errors.append("migrations_or_installer_touched requires persistent_upgrade_proof with status PASS or NOT_RUN")
+        elif proof.get("status") == "NOT_RUN" and tier in ("INTEGRATED_HOST", "RELEASE_ENTITLED", "PHYSICAL"):
+            errors.append("Cannot claim INTEGRATED_HOST+ acceptance while persistent_upgrade_proof is NOT_RUN")
+
+    if receipt.get("lesson_closeout") not in ("PENDING_PR", "NO_LESSON_EXTRACTED", "MERGED"):
+        errors.append("lesson_closeout must be PENDING_PR, NO_LESSON_EXTRACTED, or MERGED")
+
+    return {"status": "PASS" if not errors else "FAIL", "errors": errors, "warnings": warnings}
+
+
+def verify_plugin_package(plugin_dir: Path = PLUGIN_DIR, repo_root: Path = ROOT) -> dict[str, Any]:
+    errors: list[str] = []
+    manifest_path = plugin_dir / "plugin.json"
+    if not manifest_path.is_file():
+        return {"status": "FAIL", "errors": [f"Missing {manifest_path}"]}
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    unknown = set(manifest.keys()) - ALLOWED_PLUGIN_KEYS
+    if unknown:
+        errors.append(f"Unknown plugin.json keys: {sorted(unknown)}")
+    if manifest.get("name") != "kirion-forge":
+        errors.append(f"Unexpected plugin name: {manifest.get('name')!r}")
+    if "Kirch-Nairu" in json.dumps(manifest):
+        errors.append("Stale Kirch-Nairu reference in plugin.json")
+
+    logo_rel = manifest.get("logo")
+    if not logo_rel or not (plugin_dir / logo_rel).is_file():
+        errors.append(f"Missing plugin logo: {logo_rel!r}")
+
+    rules_path = plugin_dir / "rules" / "AGENTS.md"
+    if not rules_path.is_file():
+        errors.append("Missing rules/AGENTS.md")
+    else:
+        rb = rules_path.read_bytes()
+        if len(rb) > 24000:
+            errors.append(f"rules/AGENTS.md exceeds 24000 bytes ({len(rb)})")
+        if rb.decode("utf-8").lstrip().startswith("---"):
+            errors.append("rules/AGENTS.md must not have YAML frontmatter")
+
+    hooks_path = plugin_dir / "hooks.json"
+    if not hooks_path.is_file():
+        errors.append("Missing hooks.json")
+    else:
+        hd = json.loads(hooks_path.read_text(encoding="utf-8"))
+        gate = hd.get("kirion-forge-safety-gate")
+        if not isinstance(gate, dict) or gate.get("enabled") is not True:
+            errors.append("hooks.json missing enabled kirion-forge-safety-gate")
+        else:
+            if "PostToolUse" in gate:
+                errors.append("Dead PostToolUse no-op hook must remain removed from hooks.json")
+            pre = gate.get("PreToolUse") or []
+            if not pre:
+                errors.append("hooks.json PreToolUse must be non-empty")
+            else:
+                matcher = str(pre[0].get("matcher", ""))
+                for req_tool in ("run_command", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"):
+                    if req_tool not in matcher:
+                        errors.append(f"hooks.json PreToolUse matcher missing {req_tool}")
+
+    if not (plugin_dir / "hooks" / "forge_guard.py").is_file():
+        errors.append("Missing hooks/forge_guard.py")
+
+    if (plugin_dir / "skills").exists():
+        errors.append("Duplicate nested plugins/kirion-forge/skills/ must not exist; all 32 skills live flat in .agents/skills/")
+
+    agents = {p.stem for p in (plugin_dir / "agents").glob("*.md")} if (plugin_dir / "agents").is_dir() else set()
+    if agents != EXPECTED_PERSONAS:
+        errors.append(f"Expected 5 personas {sorted(EXPECTED_PERSONAS)}, found {sorted(agents)}")
+
+    h = hashlib.sha256()
+    for f in sorted(p for p in plugin_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        rel = f.relative_to(plugin_dir).as_posix()
+        h.update(rel.encode("utf-8") + b"\x00" + f.read_bytes() + b"\x00")
+
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "plugin_name": manifest.get("name"),
+        "personas": sorted(agents),
+        "package_sha256": h.hexdigest(),
+        "errors": errors,
+    }
+
+
+def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    """Minimal pure-stdlib JSON Schema validator supporting common Draft 2020-12 keywords."""
+    errors: list[str] = []
+    if not isinstance(schema, dict):
+        return errors
+
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        types = expected_type if isinstance(expected_type, list) else [expected_type]
+        type_ok = False
+        for t in types:
+            if t == "null" and instance is None:
+                type_ok = True
+            elif t == "boolean" and isinstance(instance, bool):
+                type_ok = True
+            elif t == "integer" and isinstance(instance, int) and not isinstance(instance, bool):
+                type_ok = True
+            elif t == "number" and isinstance(instance, (int, float)) and not isinstance(instance, bool):
+                type_ok = True
+            elif t == "string" and isinstance(instance, str):
+                type_ok = True
+            elif t == "array" and isinstance(instance, list):
+                type_ok = True
+            elif t == "object" and isinstance(instance, dict):
+                type_ok = True
+        if not type_ok:
+            errors.append(f"{path}: expected type {expected_type}, got {type(instance).__name__}")
+            return errors
+
+    if "const" in schema and instance != schema["const"]:
+        errors.append(f"{path}: expected const {schema['const']!r}")
+    if "enum" in schema and instance not in schema["enum"]:
+        errors.append(f"{path}: value {instance!r} not in enum {schema['enum']!r}")
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            errors.append(f"{path}: length {len(instance)} < minLength {schema['minLength']}")
+        if "pattern" in schema and not re.search(schema["pattern"], instance):
+            errors.append(f"{path}: string does not match pattern {schema['pattern']!r}")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
+        if "maximum" in schema and instance > schema["maximum"]:
+            errors.append(f"{path}: {instance} > maximum {schema['maximum']}")
+
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            errors.append(f"{path}: items {len(instance)} < minItems {schema['minItems']}")
+        if isinstance(schema.get("items"), dict):
+            for idx, item in enumerate(instance):
+                errors.extend(validate_against_schema(item, schema["items"], f"{path}[{idx}]"))
+
+    if isinstance(instance, dict):
+        for req in schema.get("required", []):
+            if req not in instance:
+                errors.append(f"{path}: missing required property {req!r}")
+        props = schema.get("properties", {})
+        addl = schema.get("additionalProperties", True)
+        for k, v in instance.items():
+            if k in props:
+                errors.extend(validate_against_schema(v, props[k], f"{path}.{k}"))
+            elif addl is False:
+                errors.append(f"{path}: unexpected additional property {k!r}")
+            elif isinstance(addl, dict):
+                errors.extend(validate_against_schema(v, addl, f"{path}.{k}"))
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="KIRION Forge pure-stdlib engineering CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_auth = sub.add_parser("authority", help="Inspect observed Git authority state")
+    p_auth.add_argument("--repo", type=Path, default=ROOT)
+    p_auth.add_argument("--probe-github", action="store_true")
+
+    p_diff = sub.add_parser("check-diff", help="Enforce ancestry, path leases, symlink/secret/stale-test gates")
+    p_diff.add_argument("--repo", type=Path, default=ROOT)
+    p_diff.add_argument("--base", required=True)
+    p_diff.add_argument("--head", default="HEAD")
+    p_diff.add_argument("--allow", nargs="*", default=None)
+    p_diff.add_argument("--risk", default="MEDIUM")
+
+    p_ev = sub.add_parser("verify-evidence", help="Validate shared PR Evidence Receipt JSON")
+    p_ev.add_argument("receipt", type=Path)
+
+    p_pack = sub.add_parser("pack-digest", help="Compute deterministic SHA-256 over loaded skills & frontend domains")
+    p_pack.add_argument("--skills", required=True, help="Comma-separated skill slugs")
+    p_pack.add_argument("--domains", default="", help="Optional comma-separated standards/frontend domains")
+    p_pack.add_argument("--repo", type=Path, default=ROOT)
+
+    p_plug = sub.add_parser("verify-plugin", help="Verify lean Antigravity plugin packaging")
+    p_plug.add_argument("--plugin-dir", type=Path, default=PLUGIN_DIR)
+
+    p_sch = sub.add_parser("validate-schema", help="Validate JSON instance against JSON Schema (pure stdlib)")
+    p_sch.add_argument("schema", type=Path)
+    p_sch.add_argument("instance", type=Path)
+
+    p_red = sub.add_parser("redact", help="Redact secrets using security/secret-patterns.json")
+    p_red.add_argument("file", type=Path, nargs="?")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "authority":
+        print(json.dumps(verify_git_authority(args.repo, probe_github=args.probe_github), indent=2))
+        return 0
+    if args.cmd == "check-diff":
+        res = check_diff(args.repo, args.base, args.head, allow=args.allow, risk=args.risk)
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
+    if args.cmd == "verify-evidence":
+        res = verify_evidence_receipt(json.loads(args.receipt.read_text(encoding="utf-8")))
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
+    if args.cmd == "pack-digest":
+        skills = [s.strip() for s in args.skills.split(",") if s.strip()]
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+        print(json.dumps(compute_pack_digest(skills, domains or None, args.repo), indent=2))
+        return 0
+    if args.cmd == "verify-plugin":
+        res = verify_plugin_package(args.plugin_dir)
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
+    if args.cmd == "validate-schema":
+        errs = validate_against_schema(
+            json.loads(args.instance.read_text(encoding="utf-8")),
+            json.loads(args.schema.read_text(encoding="utf-8")),
+        )
+        print(json.dumps({"status": "PASS" if not errs else "FAIL", "errors": errs}, indent=2))
+        return 0 if not errs else 1
+    if args.cmd == "redact":
+        raw = args.file.read_text(encoding="utf-8", errors="replace") if args.file else sys.stdin.read()
+        redacted, found = redact_secrets(raw)
+        sys.stdout.write(redacted)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

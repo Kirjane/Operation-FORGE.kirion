@@ -1,0 +1,16 @@
+{
+  "kirion-forge-safety-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py"
+          }
+        ]
+      }
+    ]
+  }
+}

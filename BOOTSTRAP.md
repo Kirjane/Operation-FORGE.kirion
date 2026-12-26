@@ -71,7 +71,7 @@ Every `MEDIUM` / `HIGH` / `CRITICAL` PR across Antigravity, ChatGPT, Codex, and 
 {
   "candidate_sha": "<40-char-sha>",
   "base_sha": "<40-char-sha>",
-  "profile": "csharp_aspnet | php_laravel | frontend_web | generic",
+  "profile": "csharp_aspnet | php_laravel | frontend_web | high_integrity | generic",
   "skills_read": ["kirion-core", "kirion-worker"],
   "standard_domains_read": [],
   "pack_sha256": "<sha256-from-forge_cli-pack-digest-or-NOT_RUN>",

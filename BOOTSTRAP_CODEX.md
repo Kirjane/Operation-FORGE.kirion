@@ -18,6 +18,6 @@ Thin host adapter for **OpenAI Codex** and **Claude Code** working in a local Gi
 
 1. Run `python tools/forge_cli.py authority` to observe exact repo, branch, and 40-char `HEAD` SHA.
 2. Triage via [protocols/project-inception.md](protocols/project-inception.md) (`LOW` / `MEDIUM` / `HIGH` / `CRITICAL`).
-3. Load only 1–3 skills from `.agents/skills/` (+ `standards/frontend/` if UI is touched).
+3. Load skills proportionally to risk from `.agents/skills/` per [BOOTSTRAP.md](BOOTSTRAP.md) (`LOW`: 1–2, `MEDIUM`: 2–4, `HIGH`/`CRITICAL`: all `required_skills` from matched `profiles/*.json` + `standards/frontend/` if UI is touched).
 4. Before PR/review: run `python tools/forge_cli.py check-diff --base <base-sha> --allow <owned-prefixes...>` and emit the shared PR Evidence Receipt from [BOOTSTRAP.md](BOOTSTRAP.md) validated via `python tools/forge_cli.py verify-evidence`.
 5. Never self-approve or merge; submit frozen exact-SHA candidate for fresh-context read-only `Nox` review and Engineer acceptance.

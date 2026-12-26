@@ -21,8 +21,8 @@
 ## Risk-Proportional Daily Golden Path
 
 - **`LOW`** *(small reversible fix, zero consequence floors)*: `AGENTS.md` + live `forge_guard.py` + exact 40-char SHA + real test output. Zero extra ceremony.
-- **`MEDIUM`** *(bounded feature / UI slice)*: 5-line PIO scope & oracle block + 1–3 skills from `.agents/skills/` (+ `standards/frontend/` if UI) + `tools/forge_cli.py check-diff` & `verify-evidence` + fresh-context `Nox` review + `Maintainer` lesson-or-`NO_LESSON_EXTRACTED` closeout.
-- **`HIGH` / `CRITICAL`** *(money, auth, migrations, persistent deploys, multi-surface)*: Second Brain `intake` + `bootstrap` (`<=32 KB`) + `Lucien` PIO Socratic discovery / ADR + Bounded Test Writer (`tests/**` lease via `forge_cli.py check-diff`) + UI/Persistent-Deploy/Anti-Stale-Test proof + read-only `Nox` review + Engineer merge + `.forge/*.md` update.
+- **`MEDIUM`** *(bounded feature / UI slice)*: 5-line PIO scope & oracle block + 2–4 applicable skills from `.agents/skills/` (+ `standards/frontend/` if UI) + `tools/forge_cli.py check-diff` & `verify-evidence` + fresh-context `Nox` review + `Maintainer` lesson-or-`NO_LESSON_EXTRACTED` closeout.
+- **`HIGH` / `CRITICAL`** *(money, auth, migrations, persistent deploys, multi-surface)*: Second Brain `intake` + `bootstrap` (`<=32 KB`, MCP or `node second-brain/tools/harness/cli.js`) + all `required_skills` from matched `profiles/*.json` + `Lucien` PIO Socratic discovery / ADR + Bounded Test Writer (`tests/**` lease via `forge_cli.py check-diff`) + UI/Persistent-Deploy/Anti-Stale-Test proof + read-only `Nox` review + Engineer merge + `.forge/*.md` update.
 
 ---
 

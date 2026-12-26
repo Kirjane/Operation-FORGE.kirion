@@ -24,5 +24,5 @@ This folder is the human-facing front door to **Operation FORGE.kirion (`v1.0.0-
 2. [../protocols/project-inception.md](../protocols/project-inception.md) (`Origin × Work Mode × Risk`).
 3. Active formal role in [../roles/](../roles/) + persona overlay in [../profiles/personas/](../profiles/personas/).
 4. Target project's exact Git state (`git rev-parse HEAD`) and `.forge/{AUTHORITY,STATE,DECISIONS,LESSONS}.md`.
-5. Only the 1–3 relevant skills from [../.agents/skills/](../.agents/skills/) (+ [../standards/frontend/](../standards/frontend/) if UI is touched).
+5. Risk-proportional skills from [../.agents/skills/](../.agents/skills/) per [../BOOTSTRAP.md](../BOOTSTRAP.md) (`LOW`: 1–2, `MEDIUM`: 2–4, `HIGH`/`CRITICAL`: all `required_skills` from matched `profiles/*.json` + [../standards/frontend/](../standards/frontend/) if UI is touched).
 6. Second Brain Node CLI/MCP (`second-brain/tools/harness/`) for `HIGH`/`CRITICAL` intake, 16–32 KB compaction, or ephemeral `.forge/` recall.

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -171,4 +171,25 @@ test('context.js buildIndex honors multi-segment ignored_directories like exampl
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('cli.js fails closed on missing subcommand and parses --help safely around value flags', () => {
+  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'cli.js');
+  const noArg = spawnSync(process.execPath, [cliPath], { encoding: 'utf8' });
+  assert.equal(noArg.status, 1);
+  assert.match(noArg.stderr, /Usage:/);
+
+  const topHelp = spawnSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
+  assert.equal(topHelp.status, 0);
+  assert.match(topHelp.stdout, /Commands:/);
+
+  const topicHelp = spawnSync(process.execPath, [cliPath, 'help', 'intake'], { encoding: 'utf8' });
+  assert.equal(topicHelp.status, 0);
+  assert.match(topicHelp.stdout, /--intent/);
+
+  const scanDashHelp = spawnSync(process.execPath, [cliPath, 'scan', '--text', '--help'], { encoding: 'utf8' });
+  assert.equal(scanDashHelp.status, 0);
+  const parsed = JSON.parse(scanDashHelp.stdout);
+  assert.equal(parsed.safe, true);
+  assert.equal(parsed.redacted_text, '--help');
 });

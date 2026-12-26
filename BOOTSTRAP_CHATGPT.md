@@ -10,7 +10,7 @@ Thin host adapter for ChatGPT conversations connected to GitHub. All canonical r
    - Target repository: `<owner/repo> @ <branch> (<40-char-sha>)`
 3. Emit the session handshake from [BOOTSTRAP.md](BOOTSTRAP.md), truthfully setting `live_guard_hook: unavailable` and any missing shell/runtime capability to `unavailable`.
 4. Route the task through [protocols/project-inception.md](protocols/project-inception.md) (`Origin × Work Mode × Risk`). Brownfield repos already nested under Forge do **not** require re-nesting.
-5. Fetch `kirion-core`, `kirion-dispatch`, `kirion-session-host`, plus 1–3 relevant specialists from flat `.agents/skills/<slug>/SKILL.md` at the pinned Forge SHA (and `standards/frontend/` domains when UI is touched). Never load `examples/empirical/` as active policy.
+5. Fetch `kirion-core`, `kirion-dispatch`, `kirion-session-host`, plus risk-proportional specialists per [BOOTSTRAP.md](BOOTSTRAP.md) (`LOW`: 1–2, `MEDIUM`: 2–4, `HIGH`/`CRITICAL`: all `required_skills` from matched `profiles/*.json`) from flat `.agents/skills/<slug>/SKILL.md` at the pinned Forge SHA (and `standards/frontend/` domains when UI is touched). Never load `examples/empirical/` as active policy.
 
 ## Execution & Evidence Parity
 

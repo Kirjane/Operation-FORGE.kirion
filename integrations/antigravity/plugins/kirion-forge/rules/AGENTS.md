@@ -6,7 +6,7 @@ This file is a thin native plugin pointer to the single canonical root constitut
 - Observable runtime and exact 40-character Git SHAs outrank memory and prose.
 - Route every task through `protocols/project-inception.md` (`Origin × Work Mode × Risk`).
 - Separate the 5 formal authority roles (`roles/`) from the 5 Kirion delivery personas (`Maintainer`, `Lucien`, `Jane`, `Iris`, `Nox`).
-- Load 1–3 relevant skills from flat `.agents/skills/<slug>/SKILL.md` (single `~/.gemini/config/skills.json` entry; zero nested duplicate plugin skills).
+- Load skills proportionally to risk from flat `.agents/skills/<slug>/SKILL.md` (`LOW`: 1–2, `MEDIUM`: 2–4, `HIGH`/`CRITICAL`: all `required_skills` from matched `profiles/*.json` per `BOOTSTRAP.md`; single `~/.gemini/config/skills.json` entry, zero nested duplicate plugin skills).
 - Never load `examples/empirical/` as active policy for unrelated repositories.
 - Configure `git config core.autocrlf false` on Windows worktrees.
 

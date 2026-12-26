@@ -5,7 +5,7 @@ const { scanAndRedact } = require('./threat-scanner');
 
 /**
  * Strictly EPHEMERAL, READ-ONLY BM25 recall over target repo's Git-tracked `.forge/`.
- * Seat 5 Guardrail: Zero `ingestEpisode` shadow state, zero persisted/committed DB.
+ * Ephemeral Memory Invariant: Zero `ingestEpisode` shadow state, zero persisted/committed DB.
  * Mechanically enforces EVIDENCE_CROSSWALK.md Rule 5 (`VERIFIED -> STALE` decay)
  * by comparing each record's `anchored_sha` and `anchored_paths` against live Git HEAD.
  */

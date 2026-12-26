@@ -36,13 +36,46 @@ const GENERAL_HELP = [
   'Run `cli.js <command> --help` for subcommand options.',
 ].join('\n');
 
+const VALUE_FLAGS = new Set([
+  '--intent', '--task', '--id', '--type', '--out',
+  '--evidence', '--stage', '--file', '--text',
+  '--input', '--max-bytes', '--repo', '--query', '--limit',
+]);
+
+function hasStandaloneHelp(argv) {
+  for (let i = 3; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') break;
+    if (token === '--help' || token === '-h') return true;
+    if (VALUE_FLAGS.has(token)) i += 1;
+  }
+  return false;
+}
+
 const cmd = process.argv[2];
 try {
-  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+  if (!cmd) {
+    process.stderr.write(GENERAL_HELP + '\n');
+    process.exit(1);
+  }
+  if (cmd === '--help' || cmd === '-h') {
     process.stdout.write(GENERAL_HELP + '\n');
     process.exit(0);
   }
-  if (SUBCOMMAND_HELP[cmd] && (has('--help') || has('-h'))) {
+  if (cmd === 'help') {
+    const topic = process.argv[3];
+    if (topic && SUBCOMMAND_HELP[topic]) {
+      process.stdout.write(SUBCOMMAND_HELP[topic] + '\n');
+      process.exit(0);
+    }
+    if (topic) {
+      process.stderr.write(`Unknown command: ${topic}\n${GENERAL_HELP}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(GENERAL_HELP + '\n');
+    process.exit(0);
+  }
+  if (SUBCOMMAND_HELP[cmd] && hasStandaloneHelp(process.argv)) {
     process.stdout.write(SUBCOMMAND_HELP[cmd] + '\n');
     process.exit(0);
   }

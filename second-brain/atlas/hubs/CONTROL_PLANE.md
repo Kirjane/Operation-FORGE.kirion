@@ -17,20 +17,20 @@ The control plane decides what may enter the system, what authority wins, and wh
 - [[second-brain/04_PROJECT_MEMORY_LEDGER]]
 
 ## Project factory
-- [[project-factory/00_PROJECT_INTAKE_PROTOCOL]]
-- [[project-factory/01_HYPOTHESIS_ENGINE]]
-- [[project-factory/02_FEATURE_STACKING_GUARD]]
-- [[project-factory/03_COST_FREE_DEVELOPMENT_DOCTRINE]]
-- [[project-factory/04_SALRYN_STANDARD_PARENT_REPO_PROTOCOL]]
-- [[project-factory/05_PHASE_GENERATION_PROTOCOL]]
-- [[project-factory/06_IMPLEMENTATION_SURFACE_MAP]]
-- [[project-factory/07_APPROVAL_GATE_PROTOCOL]]
-- [[project-factory/08_BLUNT_REVIEW_MODE]]
-- [[project-factory/09_SCOPE_PARKING_PROTOCOL]]
-- [[project-factory/10_PROJECT_CONSTITUTION_TEMPLATE]]
-- [[project-factory/11_PHASE_PLAN_TEMPLATE]]
-- [[project-factory/12_QUESTIONNAIRE_TEMPLATE]]
-- [[project-factory/13_GO_NO_GO_TEMPLATE]]
+- `../protocols/project-inception.md` (00_PROJECT_INTAKE_PROTOCOL)
+- `../protocols/project-inception.md` (01_HYPOTHESIS_ENGINE)
+- `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD)
+- `../protocols/project-inception.md` (03_COST_FREE_DEVELOPMENT_DOCTRINE)
+- `../protocols/project-inception.md` (04_SALRYN_STANDARD_PARENT_REPO_PROTOCOL)
+- `../protocols/project-inception.md` (05_PHASE_GENERATION_PROTOCOL)
+- `../protocols/project-inception.md` (06_IMPLEMENTATION_SURFACE_MAP)
+- `../protocols/project-inception.md` (07_APPROVAL_GATE_PROTOCOL)
+- `../protocols/project-inception.md` (08_BLUNT_REVIEW_MODE)
+- `../protocols/project-inception.md` (09_SCOPE_PARKING_PROTOCOL)
+- `../protocols/project-inception.md` (10_PROJECT_CONSTITUTION_TEMPLATE)
+- `../protocols/project-inception.md` (11_PHASE_PLAN_TEMPLATE)
+- `../protocols/project-inception.md` (12_QUESTIONNAIRE_TEMPLATE)
+- `../protocols/project-inception.md` (13_GO_NO_GO_TEMPLATE)
 
 ## Registries
 - [[registries/PROJECT_REGISTRY]]

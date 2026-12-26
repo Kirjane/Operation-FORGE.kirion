@@ -18,7 +18,7 @@ A system boundary starts with the problem that must be solved, not the technolog
 - [[mesh/governance/Scope Boundary]]
 - Non Goal
 - [[planning/ARCHITECTURE_PLANNING_HUB]]
-- [[project-factory/00_PROJECT_INTAKE_PROTOCOL]]
+- `../protocols/project-inception.md` (00_PROJECT_INTAKE_PROTOCOL)
 - FEATURE_INTAKE_TREE
 
 ## Graph neighborhood

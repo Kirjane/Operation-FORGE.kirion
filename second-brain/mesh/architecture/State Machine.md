@@ -16,7 +16,7 @@ Explicit states and transitions make workflows testable, auditable, and resistan
 ## Connections
 - [[mesh/architecture/Domain Boundaries]]
 - [[mesh/architecture/Interface Contract]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - Audit Trail
 - [[atlas/concepts/WORKFLOW_ENGINES]]
 - VERIFICATION_STRATEGY
@@ -27,4 +27,4 @@ Explicit states and transitions make workflows testable, auditable, and resistan
 - [[planning/ARCHITECTURE_PLANNING_HUB]]
 - [[mesh/architecture/Domain Boundaries]]
 - [[mesh/architecture/Interface Contract]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]

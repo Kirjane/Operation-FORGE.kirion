@@ -16,7 +16,7 @@ A scope boundary states what the current project, phase, or lane is allowed to s
 - [[mesh/architecture/Problem Boundary]]
 - [[mesh/governance/Non Goal]]
 - Scope Drift
-- [[project-factory/02_FEATURE_STACKING_GUARD]]
+- `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD)
 - [[registries/PARKED_SCOPE_LEDGER]]
 - FEATURE_INTAKE_TREE
 

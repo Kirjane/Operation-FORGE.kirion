@@ -39,7 +39,7 @@ Use [[knowledge/PATTERN_PROMOTION_PROTOCOL]].
 - team handoff
 - release assurance
 
-Related: [[knowledge/ANTI_PATTERN_LIBRARY]] · [[knowledge/LESSON_SYSTEM]] · [[atlas/hubs/SALRYN_SYSTEM]]
+Related: [[knowledge/ANTI_PATTERN_LIBRARY]] · [[knowledge/LESSON_SYSTEM]] · `../examples/empirical/` (SALRYN_SYSTEM, non-authoritative)
 
 ## Graph neighborhood
 

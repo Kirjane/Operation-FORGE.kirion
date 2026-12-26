@@ -17,4 +17,4 @@ State mutation is explicit, authorized, validated, transactional where required,
 
 ## Bridge corridor
 - [[mesh/data/Mutation Boundary]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]

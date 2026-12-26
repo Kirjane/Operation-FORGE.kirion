@@ -18,7 +18,7 @@ Scope drift occurs when an agent or developer begins solving adjacent problems o
 - Non Goal
 - Drift Detection
 - [[mesh/ai/Agent Authority Boundary]]
-- [[project-factory/02_FEATURE_STACKING_GUARD]]
+- `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD)
 - [[lane-automation/03_DRIFT_RECOVERY_PROTOCOL]]
 
 ## Graph neighborhood

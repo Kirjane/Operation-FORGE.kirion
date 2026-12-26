@@ -18,16 +18,16 @@ A mutation boundary defines which trusted path may change authoritative state an
 
 ## Connections
 - [[mesh/data/Authoritative Store]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/security/Authorization Boundary]]
 - Interface Contract
 - Audit Trail
 - Historical Snapshot
-- [[products/salryn/SALRYN_INVENTORY_MOVEMENT_DOCTRINE]]
+- `../examples/empirical/` (SALRYN_INVENTORY_MOVEMENT_DOCTRINE, non-authoritative)
 
 ## Graph neighborhood
 
 - [[planning/DATA_PLANNING_HUB]]
 - [[mesh/data/Authoritative Store]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/security/Authorization Boundary]]

@@ -45,7 +45,7 @@ For student/junior contributors, provide:
 - DELIVERY_PLANNING_HUB
 - Authorization Boundary
 - Interface Contract
-- [[evals/ui-without-backend-eval]]
+- `../evals/` (ui-without-backend-eval)
 
 ## Graph neighborhood
 

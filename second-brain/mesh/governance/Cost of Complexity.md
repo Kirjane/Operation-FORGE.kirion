@@ -21,7 +21,7 @@ Complexity costs development time, debugging surface, operational burden, cognit
 - Data Portability
 - Capacity Boundary
 - [[decision-engine/DECISION_ENGINE]]
-- [[project-factory/03_COST_FREE_DEVELOPMENT_DOCTRINE]]
+- `../protocols/project-inception.md` (03_COST_FREE_DEVELOPMENT_DOCTRINE)
 
 ## Graph neighborhood
 

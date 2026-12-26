@@ -8,6 +8,6 @@ tags: [concept/data, concept/integrity]
 
 Finalized business records should preserve the historical facts required to explain what happened, even when later configuration or catalog data changes.
 
-Repo anchor: [[products/salryn/SALRYN_RECEIPT_SNAPSHOT_DOCTRINE]]
+Repo anchor: `../examples/empirical/` (SALRYN_RECEIPT_SNAPSHOT_DOCTRINE, non-authoritative)
 
-Related: [[atlas/projects/SALRYN]] · [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/AUDITABILITY]] · [[atlas/concepts/DATABASE_AUTHORITY]]
+Related: `../examples/empirical/` (SALRYN, non-authoritative) · [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/AUDITABILITY]] · [[atlas/concepts/DATABASE_AUTHORITY]]

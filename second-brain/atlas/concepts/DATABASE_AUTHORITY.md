@@ -8,4 +8,4 @@ tags: [concept/data]
 
 The key question is which store owns truth and which mutations are allowed to change it. UI state, caches and generated artifacts do not silently become authority.
 
-Related: [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/IMMUTABLE_SNAPSHOTS]] · [[atlas/concepts/AUDITABILITY]] · [[atlas/projects/SALRYN]] · [[atlas/projects/TALIBON]]
+Related: [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/IMMUTABLE_SNAPSHOTS]] · [[atlas/concepts/AUDITABILITY]] · `../examples/empirical/` (SALRYN, non-authoritative) · `../examples/empirical/` (TALIBON, non-authoritative)

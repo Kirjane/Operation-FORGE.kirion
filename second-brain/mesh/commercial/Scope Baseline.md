@@ -16,5 +16,5 @@ A scope baseline captures the approved feature, quality, security, deployment, d
 - [[mesh/commercial/Exclusion Register]]
 
 ## Bridge corridor
-- [[mesh/planning/Scope Boundary]]
-- [[mesh/product/Change Request]]
+- [[mesh/governance/Scope Boundary]]
+- [[mesh/delivery/Change Request]]

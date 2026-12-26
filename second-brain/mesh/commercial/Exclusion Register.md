@@ -16,5 +16,5 @@ The exclusion register states capabilities, integrations, infrastructure, data w
 - [[mesh/commercial/Support Boundary]]
 
 ## Bridge corridor
-- [[mesh/planning/Non Goal]]
+- [[mesh/governance/Non Goal]]
 - [[mesh/product/Scope Tradeoff]]

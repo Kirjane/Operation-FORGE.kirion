@@ -17,7 +17,7 @@ Re-anchoring means discarding stale assumptions about source state and re-readin
 
 ## Connections
 - Agent Authority Boundary
-- [[mesh/governance/Drift Detection]]
+- [[mesh/cloud/Drift Detection]]
 - Source of Truth
 - 05_AUTHORITY_AND_TRUTH
 - [[lane-automation/04_REPO_TRUTH_REANCHOR_PROTOCOL]]
@@ -28,4 +28,4 @@ Re-anchoring means discarding stale assumptions about source state and re-readin
 - [[cognitive-os/hubs/AI_AUTOMATION_SECTOR]]
 - [[mesh/ai/Agent Handoff]]
 - [[mesh/ai/Verification Honesty]]
-- [[mesh/governance/Drift Detection]]
+- [[mesh/cloud/Drift Detection]]

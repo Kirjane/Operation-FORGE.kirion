@@ -16,8 +16,8 @@ Planning, repository editing, review, verification, and memory functions should 
 - [[atlas/hubs/AI_TOOLCHAIN]]
 - Agent Authority Boundary
 - [[mesh/ai/Agent Handoff]]
-- [[chatgpt/PROJECT_INSTRUCTIONS]]
-- [[codex/AGENTS]]
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CODEX.md`
 - 01_SYSTEM_MODEL
 
 ## Graph neighborhood

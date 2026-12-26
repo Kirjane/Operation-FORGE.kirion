@@ -13,7 +13,7 @@ Client code and browser state can improve experience but cannot establish server
 - [[mesh/frontend/Authorization UI Is Not Security]]
 - [[mesh/frontend/State Ownership]]
 - [[mesh/frontend/Form Validation]]
-- [[mesh/frontend/Sensitive Data Exposure]]
+- [[mesh/vulnerability/Sensitive Data Exposure]]
 
 ## Bridge corridor
 - [[mesh/security/Trust Boundary]]

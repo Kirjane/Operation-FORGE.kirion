@@ -20,5 +20,5 @@ A technical quote makes commercial assumptions explicit. A robust quote separate
 - [[mesh/delivery/Delivery Risk Premium]]
 
 ## Bridge corridor
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/decision/Tradeoff Surface]]

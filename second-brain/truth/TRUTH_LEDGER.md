@@ -39,7 +39,7 @@ Every important claim should be able to answer:
 
 > **How do we know?**
 
-Use [[templates-v2/TRUTH_CLAIM]].
+Use `../templates/` (TRUTH_CLAIM).
 
 ## Conflict handling
 

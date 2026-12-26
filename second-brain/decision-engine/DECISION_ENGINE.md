@@ -60,7 +60,7 @@ flowchart TD
 - [[decision-engine/WHAT_IF_ENGINE]]
 - [[decision-engine/CONTRADICTION_ENGINE]]
 - [[cognitive-os/06_CERTAINTY_AND_EVIDENCE]]
-- [[templates-v2/DECISION_FULL]]
+- `../templates/` (DECISION_FULL)
 
 ## Graph neighborhood
 
@@ -77,7 +77,7 @@ flowchart TD
 - [[cognitive-os/QUERY_ROUTER]]
 - [[mesh/governance/Change Trigger]]
 - [[mesh/governance/Cost of Complexity]]
-- [[mesh/governance/Drift Detection]]
+- [[mesh/cloud/Drift Detection]]
 - [[mesh/governance/Evidence Threshold]]
 - [[mesh/governance/Human Approval Gate]]
 - [[mesh/governance/Non Goal]]

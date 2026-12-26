@@ -16,5 +16,5 @@ Build caches can cross trust boundaries if keys, restore scopes, artifact identi
 - [[mesh/cicd/Build Reproducibility]]
 
 ## Bridge corridor
-- [[mesh/supply-chain/Build Reproducibility]]
+- [[mesh/cicd/Build Reproducibility]]
 - [[mesh/security/Supply Chain Risk]]

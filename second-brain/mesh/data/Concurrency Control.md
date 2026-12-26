@@ -11,7 +11,7 @@ Concurrency control defines how simultaneous operations preserve invariants. Str
 ## Local neighborhood
 - [[mesh/data/Data Architecture System]]
 - [[mesh/data/Data Integrity]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/data/Idempotent Mutation]]
 - [[mesh/data/Mutation Boundary]]
 

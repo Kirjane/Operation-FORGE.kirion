@@ -18,5 +18,5 @@ This family connects why software exists, what is in scope, what is commercially
 - [[mesh/corridors/DECISION_EVIDENCE_RISK_CORRIDOR]]
 
 ## Project exemplars
-- [[atlas/projects/packets/SALRYN/00_SALRYN_COGNITION]]
-- [[atlas/projects/packets/TALIBON/00_TALIBON_COGNITION]]
+- `../examples/empirical/` (00_SALRYN_COGNITION, non-authoritative)
+- `../examples/empirical/` (00_TALIBON_COGNITION, non-authoritative)

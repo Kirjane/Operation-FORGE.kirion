@@ -74,8 +74,8 @@ tags: [capability/map, engineering]
 → [[atlas/capabilities/DELIVERY_GOVERNANCE]]
 
 ## Project evidence map
-- [[atlas/projects/SALRYN]]
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
+- `../examples/empirical/` (TALIBON, non-authoritative)
 - [[atlas/projects/SCORYN]]
 - [[atlas/projects/HR_PAYROLL]]
 - [[atlas/projects/ARJAM]]

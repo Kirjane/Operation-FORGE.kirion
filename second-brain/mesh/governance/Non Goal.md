@@ -16,7 +16,7 @@ A non-goal is an explicit statement of what the current effort will not attempt.
 - [[mesh/governance/Scope Boundary]]
 - Problem Boundary
 - [[registries/PARKED_SCOPE_LEDGER]]
-- [[project-factory/09_SCOPE_PARKING_PROTOCOL]]
+- `../protocols/project-inception.md` (09_SCOPE_PARKING_PROTOCOL)
 - Scope Drift
 
 ## Graph neighborhood

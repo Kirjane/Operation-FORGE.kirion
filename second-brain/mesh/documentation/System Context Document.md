@@ -10,7 +10,7 @@ A system-context document explains users, external systems, authority boundaries
 
 ## Local neighborhood
 - [[mesh/documentation/Documentation Engineering System]]
-- [[mesh/documentation/Architecture Decision Record]]
+- [[mesh/architecture/Architecture Decision Record]]
 - [[mesh/documentation/Interface Documentation]]
 - [[mesh/documentation/Data Dictionary]]
 - [[mesh/documentation/Known Limitations]]

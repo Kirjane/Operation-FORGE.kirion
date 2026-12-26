@@ -11,7 +11,7 @@ Dependency locking records exact or controlled dependency resolution so the same
 ## Local neighborhood
 - [[mesh/supply-chain/Supply Chain Security System]]
 - [[mesh/supply-chain/SBOM]]
-- [[mesh/supply-chain/Build Reproducibility]]
+- [[mesh/cicd/Build Reproducibility]]
 - [[mesh/supply-chain/Third Party Risk Acceptance]]
 - [[mesh/supply-chain/Maintainer Risk]]
 

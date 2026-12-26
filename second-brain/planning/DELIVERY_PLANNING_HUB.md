@@ -54,7 +54,7 @@ Each meaningful lane should identify:
 
 - [[atlas/hubs/EXECUTION_SYSTEM]]
 - [[lane-automation/01_LANE_DEFINITION_TEMPLATE]]
-- [[project-factory/06_IMPLEMENTATION_SURFACE_MAP]]
+- `../protocols/project-inception.md` (06_IMPLEMENTATION_SURFACE_MAP)
 - RELEASE_GATE_MODEL
 - 02_ADAPTIVE_RIGOR
 

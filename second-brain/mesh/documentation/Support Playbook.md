@@ -11,7 +11,7 @@ A support playbook defines triage, evidence collection, identity verification, p
 ## Local neighborhood
 - [[mesh/documentation/Documentation Engineering System]]
 - [[mesh/documentation/Troubleshooting Guide]]
-- [[mesh/documentation/Operational Runbook]]
+- [[mesh/reliability/Operational Runbook]]
 - [[mesh/documentation/Recovery Procedure]]
 - [[mesh/documentation/Onboarding Guide]]
 

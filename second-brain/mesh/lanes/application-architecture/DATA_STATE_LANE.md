@@ -10,7 +10,7 @@ This lane identifies where authoritative state lives, who may mutate it, what tr
 
 ## District anchors
 - [[mesh/data/Authoritative Store]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/data/Mutation Boundary]]
 - [[mesh/database/Database Engineering System]]
 

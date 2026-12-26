@@ -12,7 +12,7 @@ Constraint inventory records budget, schedule, staffing, technology, hosting, po
 - [[mesh/product/Product Engineering System]]
 - [[mesh/product/Cost Constraint]]
 - [[mesh/product/Scope Tradeoff]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 - [[mesh/product/Operational Requirement]]
 
 ## Bridge corridor

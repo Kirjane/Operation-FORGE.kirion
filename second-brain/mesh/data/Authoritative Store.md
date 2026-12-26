@@ -25,7 +25,7 @@ The failure mode to design against is dual-write: two systems each accepting wri
 - [[mesh/architecture/Source of Truth]]
 - [[mesh/data/Mutation Boundary]]
 - Derived State
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - Backup Strategy
 - [[atlas/concepts/DATABASE_AUTHORITY]]
 - [[planning/DATA_PLANNING_HUB]]
@@ -35,4 +35,4 @@ The failure mode to design against is dual-write: two systems each accepting wri
 - [[planning/DATA_PLANNING_HUB]]
 - [[mesh/architecture/Source of Truth]]
 - [[mesh/data/Mutation Boundary]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]

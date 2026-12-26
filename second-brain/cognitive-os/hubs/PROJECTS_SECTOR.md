@@ -20,8 +20,8 @@ Projects are the outer evidence-bearing systems where architecture, security, da
 - ARCHITECTURE_SECTOR
 
 ## Project constellation
-- [[atlas/projects/SALRYN]]
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
+- `../examples/empirical/` (TALIBON, non-authoritative)
 - [[atlas/projects/HR_PAYROLL]]
 - [[atlas/projects/ARJAM]]
 - [[atlas/projects/SCORYN]]
@@ -40,6 +40,6 @@ Project nodes remain evidence-bearing context, not shortcuts around repository v
 - [[atlas/projects/KIRJANE_LABS]]
 - [[atlas/projects/PIGSTEP]]
 - [[atlas/projects/PROJECT_SECOND_BRAIN]]
-- [[atlas/projects/SALRYN]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
 - [[atlas/projects/SCORYN]]
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (TALIBON, non-authoritative)

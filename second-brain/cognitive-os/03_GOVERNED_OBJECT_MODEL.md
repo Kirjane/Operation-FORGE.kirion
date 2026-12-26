@@ -81,7 +81,7 @@ A low-risk object may use a quick template. A high-risk object uses the full tem
 - [[cognitive-os/04_RELATIONSHIP_VOCABULARY]]
 - [[cognitive-os/05_AUTHORITY_AND_TRUTH]]
 - [[cognitive-os/06_CERTAINTY_AND_EVIDENCE]]
-- [[templates-v2/README]]
+- `../templates/` (README)
 
 ## Graph neighborhood
 

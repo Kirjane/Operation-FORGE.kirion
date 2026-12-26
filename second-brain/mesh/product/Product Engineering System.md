@@ -16,7 +16,7 @@ This is where product engineering and delivery lanes meet decision-evidence lane
 
 ## Local neighborhood
 - [[mesh/product/Problem Statement]]
-- [[mesh/product/User Outcome]]
+- [[mesh/delivery/User Outcome]]
 - [[mesh/product/Business Rule]]
 - [[mesh/product/Requirement Traceability]]
 - [[mesh/product/Acceptance Model]]

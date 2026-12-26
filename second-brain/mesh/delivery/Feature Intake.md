@@ -17,4 +17,4 @@ Feature intake converts a request into a bounded engineering question before it 
 
 ## Bridge corridor
 - [[decision-engine/trees/FEATURE_INTAKE_TREE]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]

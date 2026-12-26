@@ -9,7 +9,7 @@ graph_nonvisual_relations:
 ---
 # Risk Register
 
-Risks are individual governed records using [[templates-v2/RISK_FULL]] or [[templates-v2/RISK_QUICK]].
+Risks are individual governed records using `../templates/` (RISK_FULL) or `../templates/` (RISK_QUICK).
 
 ## Lenses
 

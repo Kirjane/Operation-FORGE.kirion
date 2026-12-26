@@ -13,7 +13,7 @@ Context provenance records where important instructions, facts, files, retrieved
 - [[mesh/ai/Context Boundary]]
 - [[mesh/ai/Memory Authority]]
 - [[mesh/ai/Repo Reanchor]]
-- [[mesh/ai/Prompt Injection Boundary]]
+- [[mesh/security/Prompt Injection Boundary]]
 
 ## Bridge corridor
 - [[mesh/documentation/Source of Truth Rule]]

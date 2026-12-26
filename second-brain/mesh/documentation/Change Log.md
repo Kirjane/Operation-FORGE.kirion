@@ -11,7 +11,7 @@ A change log preserves significant system evolution with date/version, scope, ra
 ## Local neighborhood
 - [[mesh/documentation/Documentation Engineering System]]
 - [[mesh/documentation/Release Notes]]
-- [[mesh/documentation/Architecture Decision Record]]
+- [[mesh/architecture/Architecture Decision Record]]
 - [[mesh/documentation/Known Limitations]]
 - [[mesh/documentation/Documentation Freshness]]
 

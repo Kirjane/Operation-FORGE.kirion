@@ -54,7 +54,7 @@ graph_refinement_nonvisual_relations:
 - ARCHITECTURE_PLANNING_HUB
 - SECURITY_PLANNING_HUB
 - DATA_PLANNING_HUB
-- [[playbooks/PAYROLL_TEMPLATE/PAYROLL_PROJECT_TEMPLATE]]
+- `../examples/empirical/` (PAYROLL_PROJECT_TEMPLATE, non-authoritative)
 
 ## Graph neighborhood
 

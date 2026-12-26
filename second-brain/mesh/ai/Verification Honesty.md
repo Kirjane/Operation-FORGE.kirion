@@ -19,7 +19,7 @@ Verification honesty means an agent reports exactly what was executed, observed,
 - [[mesh/governance/Evidence Threshold]]
 - [[mesh/ai/Repo Reanchor]]
 - VERIFICATION_STRATEGY
-- [[evals/fake-verification-eval]]
+- `../evals/` (fake-verification-eval)
 - [[lane-automation/07_MANUAL_CHECK_BOUNDARY]]
 
 ## Graph neighborhood

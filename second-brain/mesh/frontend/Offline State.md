@@ -13,7 +13,7 @@ Offline-capable behavior defines which data can be cached, which actions can que
 - [[mesh/frontend/State Ownership]]
 - [[mesh/frontend/Loading and Empty States]]
 - [[mesh/frontend/Optimistic UI Safety]]
-- [[mesh/frontend/Sensitive Data Exposure]]
+- [[mesh/vulnerability/Sensitive Data Exposure]]
 
 ## Bridge corridor
 - [[mesh/data/Authoritative Store]]

@@ -18,5 +18,5 @@ This family covers structural decomposition, interfaces, client boundaries, auth
 - [[mesh/corridors/DATA_INTEGRITY_RECOVERY_CORRIDOR]]
 
 ## Project exemplars
-- [[atlas/projects/packets/SALRYN/03_ARCHITECTURE_DATA]]
-- [[atlas/projects/packets/TALIBON/03_ARCHITECTURE_WORKFLOW]]
+- `../examples/empirical/` (03_ARCHITECTURE_DATA, non-authoritative)
+- `../examples/empirical/` (03_ARCHITECTURE_WORKFLOW, non-authoritative)

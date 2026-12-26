@@ -10,7 +10,7 @@ A phase boundary defines entry conditions, owned outcomes, explicit exclusions, 
 
 ## Local neighborhood
 - [[mesh/planning/Planning System]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/planning/Delivery Sequencing]]
 - [[mesh/planning/Acceptance Criteria]]
 - [[mesh/planning/Dependency Map]]

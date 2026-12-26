@@ -29,7 +29,7 @@ Context is the part most often dropped. The same actor, action, and resource can
 - Interface Contract
 - [[mesh/data/Mutation Boundary]]
 - [[atlas/concepts/AUTHORIZATION_RBAC]]
-- [[products/salryn/SALRYN_PERMISSION_DOCTRINE]]
+- `../examples/empirical/` (SALRYN_PERMISSION_DOCTRINE, non-authoritative)
 
 ## Graph neighborhood
 

@@ -15,7 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BRAIN = ROOT / "second-brain"
-GUARD = ROOT / "integrations" / "antigravity" / "plugins" / "kirion-forge" / "hooks" / "forge_guard.py"
+PLUGIN_DIR = ROOT / "integrations" / "antigravity" / "plugins" / "kirion-forge"
+GUARD = PLUGIN_DIR / "hooks" / "forge_guard.py"
 MCP_MODULES = BRAIN / "tools" / "harness" / "mcp" / "node_modules"
 
 
@@ -31,17 +32,23 @@ def run(label: str, cmd: list[str], cwd: Path, results: list[dict]) -> bool:
 
 
 def check_hook_cross_os(results: list[dict]) -> bool:
-    print("\n=== Cross-OS PreToolUse hook syntax & invocation ===")
+    print("\n=== Cross-OS PreToolUse hook syntax & hooks.json plugin-root invocation ===")
     try:
         py_compile.compile(str(GUARD), doraise=True)
+        hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
+        cmd_str = hooks_cfg["kirion-forge-safety-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+        parts = cmd_str.split()
+        if parts and parts[0] in ("python", "python3"):
+            parts[0] = sys.executable
         proc = subprocess.run(
-            [sys.executable, str(GUARD)],
+            parts,
+            cwd=PLUGIN_DIR,
             input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force"}}}),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
         )
         out = json.loads(proc.stdout.strip())
-        ok = proc.returncode == 0 and out.get("decision") == "deny"
-        print(f"Hook smoke response: {out}")
+        ok = proc.returncode == 0 and out.get("decision") == "deny" and "./hooks/forge_guard.py" in cmd_str
+        print(f"hooks.json command ({cmd_str!r}) from plugin root -> {out}")
     except Exception as exc:
         print(f"Hook smoke error: {exc}")
         ok = False
@@ -60,7 +67,7 @@ def main() -> int:
         ("Antigravity lean plugin package", [sys.executable, "tools/forge_cli.py", "verify-plugin"], ROOT),
         ("Forge guard bypass & CLI unit tests", [sys.executable, "-m", "unittest", "tools.test_forge_guard", "tools.test_forge_cli", "-v"], ROOT),
         ("Second Brain core harness (Git-only + graduated PIO)", ["node", "tools/harness/test/run.js"], BRAIN),
-        ("Second Brain 6B memory, threat-scanner & Git staleness decay", ["node", "--test", "tools/harness/test/memory-6b.mjs"], BRAIN),
+        ("Second Brain ephemeral memory, threat-scanner & Git staleness decay", ["node", "--test", "tools/harness/test/ephemeral-memory.mjs"], BRAIN),
         ("Second Brain MCP server syntax", ["node", "--check", "tools/harness/mcp/server.mjs"], BRAIN),
     ]
 

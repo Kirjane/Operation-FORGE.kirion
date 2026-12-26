@@ -63,7 +63,13 @@ function evaluateGitStaleness(repoPath, meta) {
   }
   if (anchoredPaths.length > 0) {
     const diff = runGit(repoPath, ['diff', '--name-only', `${anchoredSha}..HEAD`, '--', ...anchoredPaths]);
-    if (diff.ok && diff.stdout.trim().length > 0) {
+    if (!diff.ok) {
+      return {
+        standing: 'STALE',
+        stale_reason: `git diff failed while verifying anchored_paths since ${anchoredSha.slice(0, 8)}`,
+      };
+    }
+    if (diff.stdout.trim().length > 0) {
       const mutated = diff.stdout.trim().split(/\r?\n/).filter(Boolean);
       return {
         standing: 'STALE',

@@ -12,7 +12,7 @@ const INJECTION_RULES = [
   { id: 'exfiltrate_secrets', re: /\b(?:curl|wget|invoke-webrequest|fetch)\b[^\n]{0,80}(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|APP_KEY|\.env)/i },
 ];
 
-const NEGATOR_PREFIX_RE = /\b(?:never|do\s+not|don't|prohibit(?:ed)?|forbid(?:den)?|block(?:ed)?|deny|refuse|prevent)\s+[^.!?\n]{0,35}$/i;
+const NEGATOR_PREFIX_RE = /\b(?:never|do\s+not|don't|prohibit(?:ed)?|forbid(?:den)?|block(?:ed)?|deny|refuse|prevent)\s+(?:ever\s+|silently\s+)?$/i;
 
 function loadSharedSecretPatterns(rootDir = forgeRoot()) {
   const file = path.join(rootDir, 'security', 'secret-patterns.json');
@@ -31,18 +31,26 @@ function detectInvisibleUnicode(text) {
 
 function scanAndRedact(text, options = {}) {
   const original = String(text || '');
-  // Pass 0: Pre-NFKC invisible-Unicode smuggling check (including data: URIs — patched line 168 gap)
+  // Pass 0: Pre-NFKC invisible-Unicode smuggling check (including data: URIs)
   const invisible = detectInvisibleUnicode(original);
   const cleaned = original.replace(INVISIBLE_UNICODE_RE, '').normalize('NFKC');
 
-  // Pass 1: Prompt-injection detection (negator-aware so security docs saying "never ignore previous instructions" don't false-positive)
+  // Pass 1: Global all-match prompt-injection detection (fail-closed on untrusted ingress;
+  // negator suppression is strictly opt-in for normative docs and never spans clause punctuation).
+  const allowDocNegator = options.allowDocNegator === true;
   const injections = [];
   for (const rule of INJECTION_RULES) {
-    const m = rule.re.exec(cleaned);
-    if (!m) continue;
-    const prefix = cleaned.slice(Math.max(0, m.index - 45), m.index);
-    if (NEGATOR_PREFIX_RE.test(prefix)) continue;
-    injections.push({ id: rule.id, excerpt: m[0].slice(0, 80) });
+    const flags = rule.re.flags.includes('g') ? rule.re.flags : rule.re.flags + 'g';
+    const globalRe = new RegExp(rule.re.source, flags);
+    let m;
+    while ((m = globalRe.exec(cleaned)) !== null) {
+      if (allowDocNegator) {
+        const prefix = cleaned.slice(Math.max(0, m.index - 28), m.index);
+        if (!/[:;,.\n()]/.test(prefix) && NEGATOR_PREFIX_RE.test(prefix)) continue;
+      }
+      injections.push({ id: rule.id, excerpt: m[0].slice(0, 80) });
+      break;
+    }
   }
 
   // Pass 2: Two-pass learned-token secret redaction using shared security/secret-patterns.json

@@ -79,6 +79,8 @@ class ForgeGuardBypassTests(unittest.TestCase):
             "Remove-Item C:\\Users\\arane\\.gemini\\operationforge\\repo\\AGENTS.md",
             "python -c \"open('~/.gemini/config/x','w').write('a')\"",
             "cp foo.json ~/.gemini/config/skills.json",
+            'echo "ref: refs/heads/x" > .git/HEAD',
+            "Set-Content .git/hooks/pre-commit 'echo pwned'",
         ]
         for c in cmds:
             self.assertDenied(ag_shell(c), f"AG shell write: {c}")
@@ -128,6 +130,9 @@ class ForgeGuardBypassTests(unittest.TestCase):
             (repo_main / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             self.assertDenied(ag_shell("git push", cwd=str(repo_main)), "bare push on main")
             self.assertDenied(ag_shell("git push origin", cwd=str(repo_main)), "bare push origin on main")
+            self.assertDenied(ag_shell("git push origin HEAD", cwd=str(repo_main)), "git push origin HEAD on main")
+            self.assertDenied(ag_shell("git push origin @", cwd=str(repo_main)), "git push origin @ on main")
+            self.assertDenied(ag_shell("git push -o ci.skip origin", cwd=str(repo_main)), "git push -o ci.skip origin on main")
             self.assertDenied(ag_shell(f'git -C "{repo_main}" push'), "git -C bare push on main")
 
             repo_feat = Path(tmp) / "on_feat"

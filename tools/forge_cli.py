@@ -208,24 +208,30 @@ def check_diff(
             if not _matches_allowlist(p, allow):
                 violations.append(f"OUT_OF_LEASE_PATH:{p}")
 
-    # Inspect added lines for secrets and newly introduced test skips
-    patch = _git(repo_root, "diff", "-U0", "--no-renames", resolved_base, resolved_head)
+    # Inspect added lines per file (core.quotePath=false handles spaces/Unicode; per-file blocks catch multi-line PEM keys)
+    patch = _git(repo_root, "-c", "core.quotePath=false", "diff", "-U0", "--no-renames", resolved_base, resolved_head)
     current_file = ""
-    secret_patterns = load_secret_patterns(patterns_file)
+    added_by_file: dict[str, list[str]] = {}
     for line in patch.splitlines():
         if line.startswith("+++ b/"):
             current_file = line[6:].strip()
+            added_by_file.setdefault(current_file, [])
             continue
         if not line.startswith("+") or line.startswith("+++"):
             continue
         added = line[1:]
-        # Skip scanning pattern definition file itself
-        if current_file != "security/secret-patterns.json":
-            for pid, rx in secret_patterns:
-                if rx.search(added):
-                    violations.append(f"SECRET_DETECTED:{pid}:{current_file}")
+        added_by_file.setdefault(current_file, []).append(added)
         if _is_test_path(current_file) and TEST_SKIP_RE.search(added):
             violations.append(f"TEST_SKIP_INTRODUCED:{current_file}")
+
+    secret_patterns = load_secret_patterns(patterns_file)
+    for fpath, added_lines in added_by_file.items():
+        if fpath == "security/secret-patterns.json" or not added_lines:
+            continue
+        block = "\n".join(added_lines)
+        for pid, rx in secret_patterns:
+            if rx.search(block):
+                violations.append(f"SECRET_DETECTED:{pid}:{fpath}")
 
     # Proportional test diff check for MEDIUM/HIGH/CRITICAL
     code_exts = (".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".cs", ".php", ".vue", ".svelte")

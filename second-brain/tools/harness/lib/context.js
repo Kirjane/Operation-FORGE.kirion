@@ -4,11 +4,12 @@ const { sha256 } = require('./io');
 
 const LINK_RE = /\[\[([^\]]+)\]\]/g;
 function rel(root,p){ return path.relative(root,p).split(path.sep).join('/'); }
-function walkMarkdown(root, ignored, out=[]) {
-  for (const ent of fs.readdirSync(root,{withFileTypes:true})) {
-    if (ignored.has(ent.name)) continue;
-    const full = path.join(root,ent.name);
-    if (ent.isDirectory()) walkMarkdown(full,ignored,out);
+function walkMarkdown(root, ignored, out = [], baseRoot = root) {
+  for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+    const full = path.join(root, ent.name);
+    const relPath = rel(baseRoot, full);
+    if (ignored.has(ent.name) || ignored.has(relPath)) continue;
+    if (ent.isDirectory()) walkMarkdown(full, ignored, out, baseRoot);
     else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) out.push(full);
   }
   return out;

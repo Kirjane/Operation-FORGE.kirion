@@ -100,8 +100,9 @@ class ForgeCliTests(unittest.TestCase):
             _git(repo, "commit", "-m", "base")
             base = _git(repo, "rev-parse", "HEAD")
 
-            # Introduce out-of-lease edit, secret leak, and skipped test
+            # Introduce out-of-lease edit, secret leak, multi-line PEM key in spaced filename, and skipped test
             (repo / "src" / "app.py").write_text("x = 2\ntoken = 'ghp_1234567890abcdefghij1234567890'\n", encoding="utf-8")
+            (repo / "src" / "my key.txt").write_text("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
             (repo / "tests" / "test_app.py").write_text("@unittest.skip('broken')\ndef test_x(): pass\n", encoding="utf-8")
             _git(repo, "add", "-A")
             _git(repo, "commit", "-m", "bad")
@@ -110,6 +111,7 @@ class ForgeCliTests(unittest.TestCase):
             self.assertEqual(res["status"], "FAIL")
             self.assertTrue(any("OUT_OF_LEASE_PATH:src/app.py" in v for v in res["violations"]))
             self.assertTrue(any("SECRET_DETECTED:github_pat_classic:src/app.py" in v for v in res["violations"]))
+            self.assertTrue(any("SECRET_DETECTED:pem_private_key:src/my key.txt" in v for v in res["violations"]))
             self.assertTrue(any("TEST_SKIP_INTRODUCED:tests/test_app.py" in v for v in res["violations"]))
 
 

@@ -7,7 +7,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py"
+            "command": "python ./hooks/forge_guard.py",
+            "timeout": 10
           }
         ]
       }

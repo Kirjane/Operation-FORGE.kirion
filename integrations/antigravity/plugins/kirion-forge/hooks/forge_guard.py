@@ -114,7 +114,10 @@ PROTECTED_PATH_PATTERNS = [
     (re.compile(r"(^|/)\.git(/|$)", re.IGNORECASE), "Direct writes inside .git metadata directory are prohibited."),
 ]
 
-SHELL_PROTECTED_TARGET_RE = re.compile(r"\.gemini[/\\](?:config|operationforge[/\\]repo)\b", re.IGNORECASE)
+SHELL_PROTECTED_TARGET_RE = re.compile(
+    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\])\.git(?:[/\\]|$|['\";&|]))",
+    re.IGNORECASE,
+)
 SHELL_MUTATING_VERB_RE = re.compile(
     r"(?:>>?|\b(?:set-content|add-content|out-file|tee-object|tee|cp|copy-item|mv|move-item|rm|remove-item|del|rmdir|new-item|ni|sed\s+-i|touch|truncate|chmod|chown|python(?:3)?\s+-c|node\s+-e)\b)",
     re.IGNORECASE,
@@ -177,19 +180,44 @@ def _read_git_head_branch(start_dir: Path) -> str | None:
     return None
 
 
+_PUSH_OPTS_WITH_VALUE = frozenset({"-o", "--push-option", "--receive-pack", "--exec", "--repo", "--signed", "--recurse-submodules", "--force-with-lease"})
+
+
+def _extract_push_positionals(rest: str) -> list[str]:
+    raw_tokens = [t.strip("\"'") for t in rest.split() if t.strip()]
+    pos: list[str] = []
+    skip_next = False
+    for tok in raw_tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _PUSH_OPTS_WITH_VALUE:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        pos.append(tok)
+    return pos
+
+
 def _is_bare_git_push_on_protected_branch(cmd: str, cwd: str | None) -> tuple[bool, str]:
     for match in GIT_PUSH_CMD_RE.finditer(cmd):
         rest = match.group("rest") or ""
-        tokens = [t.strip("\"'") for t in rest.split() if t.strip() and not t.startswith("-")]
-        # Bare push (`git push` or `git push origin`) pushes current HEAD branch
-        if len(tokens) <= 1:
+        tokens = _extract_push_positionals(rest)
+        refspecs = tokens[1:] if len(tokens) >= 2 else []
+        targets_head = any(
+            r.upper() in ("HEAD", "@") or r.upper().startswith(("HEAD:", "@:")) or r.upper().endswith((":HEAD", ":@"))
+            for r in refspecs
+        )
+        # Bare push (`git push`, `git push origin`, `git push -o ci.skip origin`) or explicit HEAD/@ refspec
+        if len(tokens) <= 1 or targets_head:
             push_dir = cwd or os.getcwd()
             c_match = GIT_C_DIR_RE.search(match.group(0))
             if c_match:
                 push_dir = c_match.group("dir").strip("\"'")
             branch = _read_git_head_branch(Path(push_dir))
             if branch is None or branch == "__DETACHED__" or branch.lower() in PROTECTED_BRANCHES:
-                return True, f"Bare git push denied on protected/unresolved branch ({branch or 'UNREADABLE'})."
+                return True, f"Protected-branch git push denied ({branch or 'UNREADABLE'})."
     return False, ""
 
 

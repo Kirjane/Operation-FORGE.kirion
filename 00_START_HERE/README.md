@@ -1,49 +1,28 @@
 # 00 — START HERE
 
-This folder is the human-facing front door to KIRION Forge.
+This folder is the human-facing front door to **Operation FORGE.kirion (`v1.0.0-supervised`)** across **Antigravity, ChatGPT, Codex, and Claude Code**.
 
-If you opened this repository and do not already have a Forge handoff, start here instead of reading the repository from top to bottom.
+## 1. Choose Your Host Entry
 
-## Fastest path
+- **Universal / Antigravity / Any Git-capable Agent:** Start with [../BOOTSTRAP.md](../BOOTSTRAP.md) and load the single intake router [../protocols/project-inception.md](../protocols/project-inception.md).
+- **Antigravity Native Plugin:** Uses `integrations/antigravity/plugins/kirion-forge/` (5 personas + hardened `PreToolUse` `forge_guard.py`) and the single flat skill directory `.agents/skills/` (configure `~/.gemini/config/skills.json` with one entry pointing to `.agents/skills`).
+- **ChatGPT (GitHub Connector):** Start with [../BOOTSTRAP_CHATGPT.md](../BOOTSTRAP_CHATGPT.md) or paste [COPY_PASTE_THIS_FIRST.md](COPY_PASTE_THIS_FIRST.md).
+- **Codex / Claude Code:** Start with [../BOOTSTRAP_CODEX.md](../BOOTSTRAP_CODEX.md) (Claude Code also consumes `hooks/forge_guard.py` directly via `PreToolUse`).
+- **Human Knowledge Workbench (Obsidian):** Open `second-brain/` directly in Obsidian (`00_SECOND_BRAIN_ATLAS.md` / `CENTRAL_BRAIN.md`). Zero copied skills; validated via `python second-brain/tools/brain_health.py --check`.
 
-### Starting a project, auditing an existing repository, or acting as Maintainer
+## 2. Copy-Paste Launchers
 
-Open:
+| Scenario | Launcher |
+| :--- | :--- |
+| Starting a project, triaging risk, auditing an existing repo, or acting as `Maintainer` | [COPY_PASTE_THIS_FIRST.md](COPY_PASTE_THIS_FIRST.md) |
+| Executing a bounded `Code Writer` handoff (`Jane` / `Iris` / Bounded Test Writer) | [CODE_WRITER_BOOTSTRAP_HANDOFF.md](CODE_WRITER_BOOTSTRAP_HANDOFF.md) |
+| Combining multiple accepted branches as `Integration Writer` (`Lucien`) | [INTEGRATION_WRITER_BOOTSTRAP_HANDOFF.md](INTEGRATION_WRITER_BOOTSTRAP_HANDOFF.md) |
 
-[`COPY_PASTE_THIS_FIRST.md`](COPY_PASTE_THIS_FIRST.md)
+## 3. Progressive Loading Order (Do Not Ingest the Whole Repo)
 
-Attach or provide access to the KIRION Forge repository and your target project, then copy the bootstrap handoff into a fresh AI conversation.
-
-### You already received a Code Writer handoff
-
-Open:
-
-[`CODE_WRITER_BOOTSTRAP_HANDOFF.md`](CODE_WRITER_BOOTSTRAP_HANDOFF.md)
-
-Attach or provide access to KIRION Forge, the target repository, and the Maintainer-issued handoff. Paste the launcher first, then the handoff.
-
-### You received an Integration Writer handoff
-
-Open:
-
-[`INTEGRATION_WRITER_BOOTSTRAP_HANDOFF.md`](INTEGRATION_WRITER_BOOTSTRAP_HANDOFF.md)
-
-Attach or provide access to KIRION Forge, the target repository, and the integration handoff.
-
-## Important
-
-These files are launchers, not a second copy of Forge doctrine.
-
-They deliberately stay small and instruct the agent to load the canonical repository sources:
-
-1. `BOOTSTRAP.md`
-2. `BOOTSTRAP_CHATGPT.md` when using ChatGPT
-3. `AGENTS.md`
-4. the active role contract
-5. current project authority and durable memory
-6. the current handoff
-7. only the protocols needed for the next decision
-
-Do **not** paste the entire Forge repository into the conversation as text. Attach/provide the repository and let the agent progressively load what it needs.
-
-The handoff is the first-line execution surface. The repository remains the durable source of doctrine, authority rules, memory structure, evidence rules, and operating protocols.
+1. [../AGENTS.md](../AGENTS.md) and your host bootstrap (`BOOTSTRAP*.md`).
+2. [../protocols/project-inception.md](../protocols/project-inception.md) (`Origin × Work Mode × Risk`).
+3. Active formal role in [../roles/](../roles/) + persona overlay in [../profiles/personas/](../profiles/personas/).
+4. Target project's exact Git state (`git rev-parse HEAD`) and `.forge/{AUTHORITY,STATE,DECISIONS,LESSONS}.md`.
+5. Only the 1–3 relevant skills from [../.agents/skills/](../.agents/skills/) (+ [../standards/frontend/](../standards/frontend/) if UI is touched).
+6. Second Brain Node CLI/MCP (`second-brain/tools/harness/`) for `HIGH`/`CRITICAL` intake, 16–32 KB compaction, or ephemeral `.forge/` recall.

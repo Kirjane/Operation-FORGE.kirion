@@ -1,56 +1,9 @@
-# KIRION Forge Architecture
+# Operation FORGE.kirion — Architecture
 
-## Architectural thesis
+## Control Plane vs. Cognition Plane (Zero Duplication)
 
-Forge is an engineering control system around AI agents rather than a monolithic autonomous developer.
-
-Its performance principle is [Decision Surface Compression](../doctrine/decision-surface-compression.md): move repeatable project-wide reasoning into durable structures while preserving local engineering judgment.
-
-## Major flow
-
-```text
-HUMAN TECHNICAL AUTHORITY
-          ↓
-      BOOTSTRAP
-          ↓
- ROLE + CAPABILITY + AUTHORITY
-          ↓
- PROJECT MEMORY + FORGE DOCTRINE
-          ↓
-       MAINTAINER
-          ↓
-    BOUNDED HANDOFF
-          ↓
-      CODE WRITER
-          ↓
- SANDBOX + CANDIDATE + EVIDENCE
-          ↓
- REVIEW / ACCEPTANCE
-          ↓
- INTEGRATION when required
-          ↓
- AUTHORIZED PROMOTION
-          ↓
- OBSERVATION + MEMORY RECONCILIATION
-```
-
-## Operational layers
-
-- `memory/` — lifecycle, reconciliation, compaction, continuity.
-- `git/` — exact authority, branch semantics, promotion, rollback, recovery.
-- `testing/` — risk-selected validation, failure taxonomy, evidence.
-- `sandbox/` — recoverable Sandbox Capsules and environment fingerprinting.
-- `security/` — instruction trust, destructive-action and secret boundaries.
-- `parallel/` — active work, ownership, dependency, collision, ordering.
-- `state-machine/` — legal lifecycle transitions.
-- `checklists/` — repeated reasoning compressed into answerable preflights/gates.
-- `schemas/` — machine-readable structural contracts.
-- `tools/` and CI — read-only structural conformance checks.
-
-## Progressive loading
-
-Subsystem READMEs state what to load, when, what is canonical, and what they depend on. Historical context remains cold unless a current decision needs it.
-
-## Maturity restriction
-
-Tooling may evaluate mechanical predicates, but it cannot self-declare Forge NEST-4. Accepted maturity remains Maintainer-controlled and evidence-based.
+- **Forge Control Plane (Python stdlib + Markdown):** Owns authority, 5 formal roles (`roles/`), live dual-host `PreToolUse` safety (`integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py`), Git/diff/evidence/plugin CLI (`tools/forge_cli.py`), repo/hygiene checks (`tools/forge_check.py`, `tools/entity_check.py`), and target-repo `.forge/*.md` operational memory.
+- **Second Brain Cognition Plane (Node.js + Single Obsidian Vault):** Owns task intake, graduated PIO consequence floors (`risk.js`/`route.js`), 16–32 KB obligation-locked compaction (`context-compactor.js`), prompt-injection/secret scanning (`threat-scanner.js`), strictly ephemeral read-only BM25 recall with Git `VERIFIED → STALE` staleness decay (`episodic-index.js`), 7-tool Git-only MCP + CLI parity, and the single deduplicated Obsidian workbench (`second-brain/`).
+- **Shared Security Contract:** `security/secret-patterns.json` is the single secret/credential regex source consumed by both Python (`tools/forge_cli.py`) and Node.js (`second-brain/tools/harness/lib/threat-scanner.js`).
+- **Host-Agnostic Craft Layer:** Flat `.agents/skills/<slug>/SKILL.md` (32 slugs + `catalog.json`), `standards/frontend/` (422-line E1–E2 standard), and root `profiles/` work identically across Antigravity, ChatGPT, Codex, and Claude Code with zero symlinks and zero duplicated plugin skill trees.
+- **Empirical Learning Firewall:** `examples/empirical/` stores real commercial product studies (Salryn, Talibon, playbooks) explicitly marked `NON_AUTHORITATIVE_REFERENCE` and excluded by default from Second Brain context and recall unless `include_empirical: true` is passed.

@@ -14,7 +14,10 @@ Do not ingest the entire repository. Establish role, codebase origin, work mode,
    - `Iris` (`roles/code-writer.md` — Sole Frontend & Design Engineering)
    - `Nox` (`roles/reviewer.md` **ONLY** — strictly read-only at frozen 40-char SHA)
 3. Route every task through the single intake protocol: [protocols/project-inception.md](protocols/project-inception.md) (`Origin × Work Mode × Risk`).
-4. Load 1–3 applicable skills from flat [.agents/skills/](.agents/skills/) (see `.agents/skills/catalog.json` and `profiles/*.json`).
+4. Load skills **proportionally to risk** from flat [.agents/skills/](.agents/skills/) (see `.agents/skills/catalog.json` and `profiles/*.json`):
+   - `LOW`: 1–2 applicable skills.
+   - `MEDIUM`: 2–4 applicable skills.
+   - `HIGH` / `CRITICAL`: load **all** `required_skills` declared by every matched profile in `profiles/*.json`, plus `kirion-api` and `kirion-security` whenever HTTP endpoints, authentication/authorization, or monetary/retained-state mutations are touched, and `kirion-test-engineering` whenever authoring or repairing automated tests.
 5. Never load [examples/empirical/](examples/empirical/) as active policy for unrelated projects.
 6. Verify repository, branch, exact 40-char SHA, ownership, stop conditions, and [semantic naming rule](AGENTS.md#semantic-naming-and-readability) before writing.
 7. Never claim build/test/runtime/deployment success without observed evidence (`E0`–`E7` in [EVIDENCE_CROSSWALK.md](EVIDENCE_CROSSWALK.md)); tool absence narrows claims to `NOT_RUN`.
@@ -44,7 +47,7 @@ branch: <branch>
 head_sha: <40-char-sha | UNKNOWN>
 origin_and_mode: <GREENFIELD | BROWNFIELD> / <DISCOVERY | IN_FLIGHT | MAINTENANCE | RECOVERY | PAUSED>
 risk_class: <LOW | MEDIUM | HIGH | CRITICAL>
-skills_loaded: [<1-3 slugs from .agents/skills/>]
+skills_loaded: [<risk-proportional slugs from .agents/skills/>]
 capabilities:
   git_write: <available | unavailable>
   shell: <available | unavailable>
@@ -62,7 +65,7 @@ next_protocol: <protocols/project-inception.md | protocols/writer-execution.md |
 
 ## Shared PR Evidence Receipt Schema (Cross-Host Parity)
 
-Every `MEDIUM` / `HIGH` / `CRITICAL` PR across Antigravity, ChatGPT, Codex, and Claude Code emits the same verifiable JSON receipt validated by `python tools/forge_cli.py verify-evidence`:
+Every `MEDIUM` / `HIGH` / `CRITICAL` PR across Antigravity, ChatGPT, Codex, and Claude Code emits the same verifiable JSON receipt validated by `python tools/forge_cli.py verify-evidence`. Write the receipt as an external/PR/CI artifact (e.g., `.tmp/evidence-receipt.json` ignored by Git or attached to the PR description) — never commit it inside the candidate commit whose `candidate_sha` it hashes:
 
 ```json
 {

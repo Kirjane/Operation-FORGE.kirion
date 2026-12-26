@@ -13,7 +13,7 @@ description: Use this skill for concurrency control, idempotency keys, optimisti
 ## 2. Concrete Workflow
 1. Require a caller-supplied or deterministic `idempotency_key` for every non-idempotent mutation (payment posting, reversal, PO approval, partial goods receipt, remote PR delivery).
 2. Enforce uniqueness on `(tenant_id, idempotency_key)` in the database inside the same ACID transaction as the state transition.
-3. Acquire locks in deterministic primary-key order (`ORDER BY id ASC`) or use `BEGIN IMMEDIATE` (SQLite WAL) / `SELECT ... FOR UPDATE` (PostgreSQL/MySQL) with compare-and-set version checks (`WHERE id = ? AND version = ?`).
+3. Acquire locks in deterministic primary-key order (`ORDER BY id ASC`) or use `BEGIN IMMEDIATE` (SQLite WAL) / `SELECT ... FOR UPDATE` (PostgreSQL/MySQL) with compare-and-set version checks (`WHERE id = ? AND version = ?`). Wrap multi-query read aggregates (such as reconciliation summaries) in a consistent read transaction (`BEGIN DEFERRED` in SQLite WAL) so concurrent commits cannot produce torn snapshots.
 4. Test with 10+ repeated same-key requests and controlled concurrent distinct operations to prove exactly-once effect and zero balance corruption.
 
 ## 3. Canonical Example
@@ -30,7 +30,7 @@ if cur.rowcount != 1:
 
 ## 4. Validation Commands
 ```bash
-dotnet test --filter Category=Concurrency  # or: php artisan test --filter=Concurrency
+node --test  # or: dotnet test --filter Category=Concurrency  # or: php artisan test --filter=Concurrency
 ```
 
 ## 5. Misuse & Negative Cases

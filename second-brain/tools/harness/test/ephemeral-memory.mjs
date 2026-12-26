@@ -61,7 +61,7 @@ test('context-compactor locks mandatory obligations and enforces 16KB byte ceili
 });
 
 test('episodic-index is strictly ephemeral, enforces mechanical Git VERIFIED->STALE decay, and firewalls examples/empirical/', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-mem-6b-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-ephemeral-mem-'));
   try {
     git(dir, 'init');
     git(dir, 'config', 'user.email', 'test@example.com');

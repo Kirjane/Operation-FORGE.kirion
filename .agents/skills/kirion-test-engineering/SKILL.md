@@ -11,7 +11,7 @@ description: Use this skill for contract-derived test design, discriminating reg
 
 ## 2. Concrete Workflow
 1. Derive test cases directly from the accepted contract: positive path, boundary values, unauthorized role/tenant denial (`403`), duplicate idempotency replay, concurrent race, transaction rollback on injected fault, and restart/migration persistence.
-2. During defect repair (defect repair), write a **discriminating regression test** that fails on the pre-fix defect state and passes after the root-cause fix.
+2. During defect repair, write a **discriminating regression test** that fails on the pre-fix defect state and passes after the root-cause fix.
 3. Enforce strong assertions on persisted database state, exact integer minor-unit totals, HTTP status codes, and document bytes—never `assertTrue(true)` or status-only checks that ignore corrupted data.
 
 ## 3. Canonical Example
@@ -24,7 +24,7 @@ assert http_status == 200
 
 ## 4. Validation Commands
 ```bash
-dotnet test  # or: php artisan test  # followed by: python tools/forge_cli.py check-diff
+node --test  # or: dotnet test  # or: php artisan test  # followed by: python tools/forge_cli.py check-diff
 ```
 
 ## 5. Misuse & Negative Cases
@@ -32,7 +32,7 @@ dotnet test  # or: php artisan test  # followed by: python tools/forge_cli.py ch
 - **Negative Case 2 (Assertion Weakening During Repair):** Changing an expected balance in a failing test to match the buggy output instead of fixing the calculation.
 
 ## 6. Tests & Qualification Evidence
-- Verified across Benchmarks A, B, C (`BOTH-WEAK-ASSERTION`), D, and E.
+- Verified via real target-project runtime/integration suites and `tools/forge_cli.py verify-evidence`.
 
 ## Boundary With `kirion-qa`
 - `kirion-test-engineering` owns contract-derived test authoring, discriminating regressions, and anti-assertion-weakening enforcement.

@@ -11,8 +11,41 @@ function arg(name) { const i = process.argv.indexOf(name); return i >= 0 ? proce
 function has(name) { return process.argv.includes(name); }
 function out(v) { process.stdout.write(JSON.stringify(v, null, 2) + '\n'); }
 
+const SUBCOMMAND_HELP = {
+  doctor: 'Usage: cli.js doctor\n  Validate Second Brain manifests, schemas, and repository bindings.',
+  intake: 'Usage: cli.js intake (--intent "<text>" [--id <id>] [--type <type>] | --task <task.json>)\n  Classify task origin, work mode, risk class, consequence floors, and required surfaces.',
+  bootstrap: 'Usage: cli.js bootstrap --task <task.json> [--out <dir>] [--no-write]\n  Compile bounded context pack and write bootstrap artifacts (unless --no-write).',
+  evaluate: 'Usage: cli.js evaluate --task <task.json> --evidence <evidence.json> [--stage <stage>]\n  Evaluate task evidence against Second Brain stage obligations.',
+  scan: 'Usage: cli.js scan (--file <path> | --text "<text>" | stdin)\n  Scan untrusted text for prompt-injection threats and redact secret patterns.',
+  compact: 'Usage: cli.js compact --input <json-file> [--max-bytes <n>]\n  Compact engineering context into an obligation-locked <=32 KB pack.',
+  recall: 'Usage: cli.js recall --query "<text>" [--repo <path>] [--limit <n>] [--include-empirical]\n  Query ephemeral read-only BM25 episodic index with Git VERIFIED->STALE decay.',
+};
+
+const GENERAL_HELP = [
+  'Usage: node second-brain/tools/harness/cli.js <command> [options]',
+  '',
+  'Commands:',
+  '  doctor     Validate Second Brain manifests, schemas, and repo bindings',
+  '  intake     Classify task intent (--intent "..." or --task <file>)',
+  '  bootstrap  Compile bounded context pack (--task <file> [--out <dir>] [--no-write])',
+  '  evaluate   Evaluate stage evidence (--task <file> --evidence <file> [--stage <stage>])',
+  '  scan       Scan and redact untrusted text (--file <path> | --text "..." | stdin)',
+  '  compact    Compact engineering context (--input <json-file> [--max-bytes <n>])',
+  '  recall     Query ephemeral episodic memory (--query "..." [--repo <path>] [--limit <n>])',
+  '',
+  'Run `cli.js <command> --help` for subcommand options.',
+].join('\n');
+
 const cmd = process.argv[2];
 try {
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    process.stdout.write(GENERAL_HELP + '\n');
+    process.exit(0);
+  }
+  if (SUBCOMMAND_HELP[cmd] && (has('--help') || has('-h'))) {
+    process.stdout.write(SUBCOMMAND_HELP[cmd] + '\n');
+    process.exit(0);
+  }
   if (cmd === 'doctor') {
     const r = doctor();
     out(r);

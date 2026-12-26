@@ -254,7 +254,7 @@ def evaluate_pre_tool_use(payload: dict) -> dict:
         if SHELL_PROTECTED_TARGET_RE.search(cmd) and SHELL_MUTATING_VERB_RE.search(cmd):
             return {
                 "decision": "deny",
-                "reason": "Shell mutation targeting protected ~/.gemini/config or pinned ~/.gemini/operationforge/repo is prohibited.",
+                "reason": "Shell mutation targeting protected .git/, ~/.gemini/config, or pinned ~/.gemini/operationforge/repo is prohibited.",
             }
 
         bare_denied, bare_reason = _is_bare_git_push_on_protected_branch(cmd, str(cwd) if cwd else None)

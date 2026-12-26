@@ -9,12 +9,16 @@
     "kirion-business-logic",
     "kirion-concurrency",
     "kirion-database",
+    "kirion-api",
+    "kirion-security",
+    "kirion-test-engineering",
     "kirion-runtime"
   ],
   "invariants": [
-    "Immutable ledger reconciliation against persisted line items",
+    "Immutable ledger reconciliation against persisted line items with DB-enforced triggers and CHECK constraints",
     "Atomic stock movements, AP/AR settlements, reversals, and refunds",
-    "Repeat idempotency and concurrent request safety",
+    "Repeat idempotency, concurrent request safety, and transactional read snapshots",
+    "Strict HTTP security headers, server-side authorization, and clean oversize-body error flushing",
     "Offline SQLite WAL locking and retained schema upgrade preservation",
     "Preservation of client data and machine licensing (no destructive resets)",
     "Financial policy ambiguity halts affected mutation immediately"

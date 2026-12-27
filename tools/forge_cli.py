@@ -350,6 +350,9 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
 
+    if not isinstance(receipt, dict):
+        return {"status": "FAIL", "errors": ["receipt must be a JSON object"], "warnings": []}
+
     for key in ("candidate_sha", "base_sha"):
         if not is_valid_git_sha(receipt.get(key, "")):
             errors.append(f"Invalid or missing 40-char {key}")
@@ -363,8 +366,8 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(receipt.get("standard_domains_read"), list):
         errors.append("standard_domains_read must be a list")
 
-    pack = str(receipt.get("pack_sha256") or "")
-    if pack != "NOT_RUN" and not re.fullmatch(r"[0-9a-f]{64}", pack):
+    pack = receipt.get("pack_sha256")
+    if not isinstance(pack, str) or (pack != "NOT_RUN" and not re.fullmatch(r"[0-9a-f]{64}", pack)):
         errors.append("pack_sha256 must be a 64-hex SHA-256 or 'NOT_RUN'")
 
     tier = str(receipt.get("evidence_tier") or "")
@@ -376,11 +379,63 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(checks, list) or not checks:
         errors.append("checks must be a non-empty list")
     else:
+        has_valid_pass_check = False
         for i, chk in enumerate(checks):
-            if not isinstance(chk, dict) or chk.get("status") not in ("PASS", "FAIL", "NOT_RUN"):
-                errors.append(f"checks[{i}] must specify status PASS|FAIL|NOT_RUN")
-            elif chk.get("status") == "FAIL":
-                errors.append(f"checks[{i}] ({chk.get('name', '?')}) reported FAIL")
+            if not isinstance(chk, dict):
+                errors.append(f"checks[{i}] must be a JSON object with name and status PASS|FAIL|NOT_RUN")
+                continue
+            name = chk.get("name")
+            if not isinstance(name, str) or not name.strip():
+                errors.append(f"checks[{i}] must specify a non-empty string name")
+                label = "?"
+            else:
+                label = name.strip()
+
+            status = chk.get("status")
+            if status not in ("PASS", "FAIL", "NOT_RUN"):
+                errors.append(f"checks[{i}] ({label}) must specify status PASS|FAIL|NOT_RUN")
+                continue
+
+            check_valid = True
+            if status == "FAIL":
+                errors.append(f"checks[{i}] ({label}) reported FAIL")
+                check_valid = False
+
+            if "exit_code" in chk:
+                exit_code = chk["exit_code"]
+                if status == "NOT_RUN":
+                    if exit_code is not None:
+                        errors.append(
+                            f"checks[{i}] ({label}) with status NOT_RUN must omit exit_code or set it to null, got {exit_code!r}"
+                        )
+                        check_valid = False
+                elif exit_code is None:
+                    expected = "omit or set 0" if status == "PASS" else "omit or set a non-zero integer"
+                    errors.append(
+                        f"checks[{i}] ({label}) with status {status} cannot set exit_code to null ({expected})"
+                    )
+                    check_valid = False
+                elif isinstance(exit_code, bool) or not isinstance(exit_code, int):
+                    errors.append(
+                        f"checks[{i}] ({label}) has invalid exit_code type {type(exit_code).__name__} (expected integer)"
+                    )
+                    check_valid = False
+                elif status == "PASS" and exit_code != 0:
+                    errors.append(
+                        f"checks[{i}] ({label}) reported PASS with contradictory non-zero exit_code={exit_code}"
+                    )
+                    check_valid = False
+                elif status == "FAIL" and exit_code == 0:
+                    errors.append(
+                        f"checks[{i}] ({label}) reported FAIL with contradictory exit_code=0"
+                    )
+                    check_valid = False
+
+            if status == "PASS" and check_valid:
+                has_valid_pass_check = True
+
+        if tier in ("TESTED", "DIST_PREVIEW_E2E", "INTEGRATED_HOST", "RELEASE_ENTITLED", "PHYSICAL") and not has_valid_pass_check:
+            errors.append(f"evidence_tier {tier} requires at least one valid PASS check")
 
     profile = str(receipt.get("profile") or "")
     if profile == "frontend_web" or receipt.get("ui_touched") is True:
@@ -407,6 +462,181 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         errors.append("lesson_closeout must be PENDING_PR, NO_LESSON_EXTRACTED, or MERGED")
 
     return {"status": "PASS" if not errors else "FAIL", "errors": errors, "warnings": warnings}
+
+
+_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Parse JSON while rejecting duplicate object keys fail-closed."""
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+
+
+def _iter_visible_fenced_blocks(markdown_text: str) -> list[tuple[str, str]]:
+    """Line-by-line CommonMark fenced-code extractor ignoring HTML comment blocks outside fences.
+
+    - Skips `<!-- ... -->` comment spans outside fences so invisible HTML-comment receipts are ignored.
+    - Matches opener fences with 0-3 leading spaces (` ``` ` or ` ~~~ `, length >= 3).
+    - Handles empty fences cleanly, closes on matching fence char with length >= opener length,
+      and treats unclosed outer fences as extending to EOF (never extracting nested blocks).
+    """
+    lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[tuple[str, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_info = ""
+    fence_lines: list[str] = []
+    in_html_comment = False
+
+    for line in lines:
+        if in_fence:
+            close_m = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            if close_m:
+                blocks.append((fence_info, "\n".join(fence_lines)))
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                fence_info = ""
+                fence_lines = []
+            else:
+                fence_lines.append(line)
+            continue
+
+        # Outside code fences: strip/skip HTML comment regions fail-closed
+        work = line
+        if in_html_comment:
+            end_idx = work.find("-->")
+            if end_idx < 0:
+                continue
+            in_html_comment = False
+            work = work[end_idx + 3:]
+        while "<!--" in work:
+            start_idx = work.find("<!--")
+            end_idx = work.find("-->", start_idx + 4)
+            if end_idx >= 0:
+                work = work[:start_idx] + work[end_idx + 3:]
+            else:
+                work = work[:start_idx]
+                in_html_comment = True
+                break
+
+        open_m = _OPEN_FENCE_RE.match(work)
+        if open_m:
+            fence = open_m.group("fence")
+            info = open_m.group("info")
+            # CommonMark: backtick fence info strings cannot contain backticks
+            if fence[0] == "`" and "`" in info:
+                continue
+            in_fence = True
+            fence_char = fence[0]
+            fence_len = len(fence)
+            fence_info = info.strip()
+            fence_lines = []
+
+    return blocks
+
+
+def extract_pr_evidence_receipt(pr_body: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract a single visible fenced JSON PR Evidence Receipt from a GitHub PR description.
+
+    Ignores blocks inside HTML comments or unclosed outer fences.
+    Rejects missing, malformed, duplicate-key, non-object, or multiple receipt blocks
+    (including mixed tagged + generic JSON receipt smuggling).
+    """
+    text = str(pr_body or "")
+    tagged_blocks: list[str] = []
+    generic_json_blocks: list[str] = []
+
+    for info_raw, body_raw in _iter_visible_fenced_blocks(text):
+        info = info_raw.strip().lower()
+        body = body_raw.strip()
+        tokens = info.split()
+        if "forge-evidence-receipt" in tokens:
+            tagged_blocks.append(body)
+        elif tokens and tokens[0] == "json":
+            generic_json_blocks.append(body)
+
+    receipts: list[dict[str, Any]] = []
+    parse_errors: list[str] = []
+
+    for raw in tagged_blocks:
+        try:
+            parsed = _strict_json_loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc}")
+            continue
+        if not isinstance(parsed, dict):
+            parse_errors.append("MALFORMED_RECEIPT_JSON: receipt must be a JSON object")
+            continue
+        receipts.append(parsed)
+
+    for raw in generic_json_blocks:
+        looks_like_receipt = '"candidate_sha"' in raw or '"evidence_tier"' in raw
+        try:
+            parsed = _strict_json_loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            if looks_like_receipt:
+                parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc}")
+            continue
+        if isinstance(parsed, dict) and ("candidate_sha" in parsed or "evidence_tier" in parsed):
+            receipts.append(parsed)
+
+    if parse_errors:
+        return None, parse_errors
+    if not receipts:
+        return None, ["MISSING_PR_EVIDENCE_RECEIPT: PR description must include a ```json forge-evidence-receipt block"]
+    if len(receipts) > 1:
+        return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(receipts)} PR evidence receipt blocks"]
+    return receipts[0], []
+
+
+def verify_pr_receipt(
+    pr_body: str,
+    expected_head_sha: str,
+    expected_base_sha: str,
+) -> dict[str, Any]:
+    """Verify PR-body evidence receipt structure and exact PR head/base SHA binding."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    head = (expected_head_sha or "").strip().lower()
+    base = (expected_base_sha or "").strip().lower()
+    if not is_valid_git_sha(head):
+        errors.append(f"INVALID_EXPECTED_HEAD_SHA: {expected_head_sha!r}")
+    if not is_valid_git_sha(base):
+        errors.append(f"INVALID_EXPECTED_BASE_SHA: {expected_base_sha!r}")
+
+    receipt, extract_errors = extract_pr_evidence_receipt(pr_body)
+    errors.extend(extract_errors)
+
+    if receipt is not None:
+        ev = verify_evidence_receipt(receipt)
+        errors.extend(ev["errors"])
+        warnings.extend(ev["warnings"])
+        cand = str(receipt.get("candidate_sha") or "").strip().lower()
+        rbase = str(receipt.get("base_sha") or "").strip().lower()
+        if is_valid_git_sha(head) and cand != head:
+            errors.append(f"CANDIDATE_SHA_MISMATCH: receipt={cand or 'MISSING'} expected_pr_head={head}")
+        if is_valid_git_sha(base) and rbase != base:
+            errors.append(f"BASE_SHA_MISMATCH: receipt={rbase or 'MISSING'} expected_pr_base={base}")
+
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "expected_head_sha": head,
+        "expected_base_sha": base,
+        "attestation_scope": "STRUCTURAL_AND_SHA_BOUND_SELF_REPORTED",
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def verify_plugin_package(plugin_dir: Path = PLUGIN_DIR, repo_root: Path = ROOT) -> dict[str, Any]:
@@ -569,6 +799,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ev = sub.add_parser("verify-evidence", help="Validate shared PR Evidence Receipt JSON")
     p_ev.add_argument("receipt", type=Path)
 
+    p_pr = sub.add_parser("verify-pr-receipt", help="Extract & verify PR-body Evidence Receipt bound to exact PR head/base SHAs")
+    p_pr.add_argument("--expected-head", required=True, help="Exact 40-char PR head SHA (never synthetic merge SHA)")
+    p_pr.add_argument("--expected-base", required=True, help="Exact 40-char PR base SHA")
+    p_pr.add_argument("--pr-body-file", type=Path, default=None, help="Path to file containing PR description Markdown")
+    p_pr.add_argument("--pr-body-env", default=None, help="Environment variable name holding PR description Markdown")
+
     p_pack = sub.add_parser("pack-digest", help="Compute deterministic SHA-256 over loaded skills & frontend domains")
     p_pack.add_argument("--skills", required=True, help="Comma-separated skill slugs")
     p_pack.add_argument("--domains", default="", help="Optional comma-separated standards/frontend domains")
@@ -593,7 +829,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "verify-evidence":
-        res = verify_evidence_receipt(json.loads(args.receipt.read_text(encoding="utf-8")))
+        try:
+            parsed = _strict_json_loads(args.receipt.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(json.dumps({"status": "FAIL", "errors": [f"MALFORMED_RECEIPT_JSON: {exc}"], "warnings": []}, indent=2))
+            return 1
+        res = verify_evidence_receipt(parsed)
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
+    if args.cmd == "verify-pr-receipt":
+        if args.pr_body_file is not None:
+            pr_body = args.pr_body_file.read_text(encoding="utf-8", errors="replace")
+        elif args.pr_body_env:
+            pr_body = os.environ.get(args.pr_body_env, "")
+        else:
+            pr_body = sys.stdin.read()
+        res = verify_pr_receipt(pr_body, args.expected_head, args.expected_base)
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "pack-digest":

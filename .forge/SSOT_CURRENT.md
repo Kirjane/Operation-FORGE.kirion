@@ -1,8 +1,8 @@
-# Operation FORGE.kirion — Current SSOT (`v1.0.1-supervised`)
+# Operation FORGE.kirion — Current SSOT (`v1.0.2-supervised`)
 
 ## Current Phase
 
-**v1.0.1 — Integrity and Continuity Correction** building on accepted `v1.0.0-supervised` (`main` @ `edfb2854b0c53c21b11a36578569e5170a2da7d4`, PR #49): closes cognition safety floor defects (`COG-01`/`COG-02`), restores FCI-M01/M02 schemas & tests, wires `cli.js handback`, restores shared `Lucien` & `Iris` frontend authority (`#31`), hardens `forge_guard.py` + CI diff/receipt rails, and scrubs stale references while preserving institutional GitHub issue checkpoints (`#17/#18/#21/#24/#31/#37/#39/#40/#44/#46/#48`) and strict `CIQ-R1` isolation.
+**v1.0.2 — Host-Agnostic CI Enforcement Choke Point** building on accepted `v1.0.1` (`main` @ `a417df6543630803eae8dd2905f6ff4e3349f03a`, PR #50): enforces mandatory PR-body evidence receipt verification bound to exact `pull_request.head.sha` / `pull_request.base.sha` (including `pull_request` `edited` events) + strict `--risk HIGH` `check-diff` in CI across all hosts, defaults writer handback memory standing to `HYPOTHESIS`, and honestly documents the Claude Code `PreToolUse` wire-output boundary.
 
 ## Current Authority
 
@@ -28,4 +28,4 @@
 
 ## Claim Boundary
 
-Mechanically checked by `python tools/entity_check.py --ci` (`forge-core-gate`) and `python second-brain/tools/brain_health.py --check` (`wiki-hygiene`). Claimed maturity remains **NEST-2 — Governed (Supervised v1.0.1)** until repeated accepted commercial cycles demonstrate `NEST-3`/`NEST-4`.
+Mechanically checked by `python tools/entity_check.py --ci` (`forge-core-gate`) and `python second-brain/tools/brain_health.py --check` (`wiki-hygiene`). Claimed maturity remains **NEST-2 — Governed (Supervised v1.0.2)** until repeated accepted commercial cycles demonstrate `NEST-3`/`NEST-4`.

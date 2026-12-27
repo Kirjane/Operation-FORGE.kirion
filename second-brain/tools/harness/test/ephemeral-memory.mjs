@@ -144,6 +144,7 @@ test('handback formatter supports NO_LESSON_EXTRACTED and blocks injection threa
   });
   assert.equal(good.status, 'PENDING_HUMAN_PR');
   assert.ok(good.secrets_redacted.includes('github_pat_classic'));
+  assert.ok(good.markdown.includes('standing: HYPOTHESIS'));
   assert.ok(good.markdown.includes('anchored_sha:'));
 });
 
@@ -217,6 +218,7 @@ test('cli.js fails closed on missing subcommand, parses --help safely, and wires
   assert.equal(validJson.status, 'PENDING_HUMAN_PR');
   assert.ok(validJson.secrets_redacted.includes('github_pat_classic'));
   assert.ok(validJson.markdown.includes('id: LESSON-CLI-01'));
+  assert.ok(validJson.markdown.includes('standing: HYPOTHESIS'));
   assert.ok(validJson.markdown.includes('second-brain/tools/harness/lib/risk.js'));
   assert.equal(validJson.markdown.includes(syntheticPat), false);
 

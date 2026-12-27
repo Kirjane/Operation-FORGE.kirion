@@ -108,22 +108,29 @@ GH_API_DIRECT_REPO_ENDPOINT_RE = re.compile(
 )
 GH_API_GRAPHQL_RE = re.compile(rf"{_GH_BIN}\s+api\b[^\n]*\bgraphql\b", re.IGNORECASE)
 GH_GRAPHQL_MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
-HTTP_CLIENT_BIN_RE = re.compile(r"\b(?:curl(?:\.exe)?|wget(?:\.exe)?|invoke-restmethod|irm|invoke-webrequest|iwr)\b", re.IGNORECASE)
-HTTP_GITHUB_API_RE = re.compile(r"https?://api\.github\.com/(?:repos/[^/\s\"']+/[^/\s\"']+|graphql)", re.IGNORECASE)
-HTTP_MUTATING_METHOD_RE = re.compile(
+CURL_BIN_RE = re.compile(r"\bcurl(?:\.exe)?\b", re.IGNORECASE)
+CURL_MUTATING_RE = re.compile(
     r"(?:^|\s)(?:"
-    r"(?:-X\s*|--request(?:\s+|=)|--method(?:\s+|=)|-method(?:\s+|=|:))['\"]?(?:DELETE|PUT|PATCH|POST)\b"
+    r"(?:(?-i:-X)\s*|--request(?:\s+|=))['\"]?(?:DELETE|PUT|PATCH|POST)\b"
     r"|--json(?:\b|=)"
-    r"|-T(?:\b|\S)"
     r"|--upload-file(?:\b|=)"
-    r"|--post-(?:data|file)(?:\b|=)"
     r"|--data(?:-[a-z]+)?(?:\b|=)"
     r"|--form(?:\b|=)"
-    r"|-body(?:\b|:)"
-    r"|-[dF](?=\s|['\"@=A-Za-z0-9{])"
+    r"|(?-i:-[dFT](?=\s|\S))"
     r")",
     re.IGNORECASE,
 )
+WGET_BIN_RE = re.compile(r"\bwget(?:\.exe)?\b", re.IGNORECASE)
+WGET_MUTATING_RE = re.compile(
+    r"(?:^|\s)(?:--method(?:\s+|=)['\"]?(?:DELETE|PUT|PATCH|POST)\b|--(?:post|body)-(?:data|file)(?:\b|=))",
+    re.IGNORECASE,
+)
+PWSH_HTTP_BIN_RE = re.compile(r"\b(?:invoke-restmethod|irm|invoke-webrequest|iwr)\b", re.IGNORECASE)
+PWSH_HTTP_MUTATING_RE = re.compile(
+    r"(?:^|\s)(?:-method(?:\s+|=|:)['\"]?(?:DELETE|PUT|PATCH|POST)\b|-(?:body|infile)(?:\b|:))",
+    re.IGNORECASE,
+)
+HTTP_GITHUB_API_RE = re.compile(r"https?://api\.github\.com/(?:repos/[^/\s\"']+/[^/\s\"']+|graphql)", re.IGNORECASE)
 
 GIT_PUSH_CMD_RE = re.compile(rf"(?:^|[;&|]\s*){_GIT_BIN}{_GIT_OPTS}\s+push\b(?P<rest>[^;&|\n]*)", re.IGNORECASE)
 GIT_C_DIR_RE = re.compile(rf"-C\s+(?P<dir>{_ARG})")
@@ -138,7 +145,7 @@ PROTECTED_PATH_PATTERNS = [
 ]
 
 SHELL_PROTECTED_TARGET_RE = re.compile(
-    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\>=:])(?:\.git(?:[/\\]|$|['\";&|])|(?:hooks[/\\])?forge_guard\.py(?:['\";&|\s]|$)|hooks\.json(?:['\";&|\s]|$)|\.forge[/\\]AUTHORITY\.md(?:['\";&|\s]|$)))",
+    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\>=:])(?:\.git(?:[/\\]|$|['\";&|)])|(?:hooks[/\\])?forge_guard\.py(?:['\";&|\s)]|$)|hooks\.json(?:['\";&|\s)]|$)|\.forge[/\\]AUTHORITY\.md(?:['\";&|\s)]|$)))",
     re.IGNORECASE,
 )
 SHELL_MUTATING_VERB_RE = re.compile(
@@ -298,7 +305,11 @@ def evaluate_pre_tool_use(payload: dict) -> dict:
                 "decision": "deny",
                 "reason": "GraphQL mutation via gh api graphql is prohibited.",
             }
-        if HTTP_CLIENT_BIN_RE.search(cmd) and HTTP_GITHUB_API_RE.search(cmd) and HTTP_MUTATING_METHOD_RE.search(cmd):
+        if HTTP_GITHUB_API_RE.search(cmd) and (
+            (CURL_BIN_RE.search(cmd) and CURL_MUTATING_RE.search(cmd))
+            or (WGET_BIN_RE.search(cmd) and WGET_MUTATING_RE.search(cmd))
+            or (PWSH_HTTP_BIN_RE.search(cmd) and PWSH_HTTP_MUTATING_RE.search(cmd))
+        ):
             return {
                 "decision": "deny",
                 "reason": "Direct mutating HTTP request against api.github.com (repos/graphql) is prohibited by KIRION Forge policy.",

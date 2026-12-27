@@ -160,16 +160,27 @@ class ForgeGuardBypassTests(unittest.TestCase):
             "curl --json '{\"event\":\"APPROVE\"}' https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/reviews",
             "curl -T payload.json https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
             "curl -dfoo=bar https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
+            "curl -d- https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
             "curl -d '{\"query\":\"mutation{}\"}' https://api.github.com/graphql",
             "wget --method=DELETE https://api.github.com/repos/Kirjane/Operation-FORGE.kirion",
+            "wget --body-data='{}' https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
             "Invoke-RestMethod -Method Delete https://api.github.com/repos/Kirjane/Operation-FORGE.kirion",
             "Invoke-RestMethod -Method:Delete https://api.github.com/repos/Kirjane/Operation-FORGE.kirion",
+            "Invoke-RestMethod -InFile body.json https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
         ]:
             self.assertDenied(ag_shell(c), c)
             self.assertDenied(cc_shell(c), c)
 
-        # Read-only curl against GitHub API remains allowed
-        self.assertAllowed(ag_shell("curl -s https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49"))
+        # Read-only curl / wget / PowerShell requests against GitHub API must remain allowed (zero false positives)
+        for c in [
+            "curl -s https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49",
+            "curl -fsSL https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49",
+            "curl -f -D headers.txt https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49",
+            "wget -t 3 https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49",
+            "Invoke-RestMethod -TimeoutSec 10 -FollowRelLink https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49",
+        ]:
+            self.assertAllowed(ag_shell(c), c)
+            self.assertAllowed(cc_shell(c), c)
 
         # 3. Guardrail & authority self-protection (write tools + shell mutations, incl. no-space >target and CWD-relative)
         for p in [

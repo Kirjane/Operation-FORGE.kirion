@@ -75,6 +75,104 @@ class ForgeCliTests(unittest.TestCase):
         )
         self.assertEqual(forge_cli.verify_evidence_receipt(mig_not_run)["status"], "FAIL")
 
+    def test_verify_evidence_receipt_check_exit_code_consistency(self):
+        base_receipt = {
+            "candidate_sha": "a" * 40,
+            "base_sha": "b" * 40,
+            "profile": "generic",
+            "skills_read": ["kirion-core"],
+            "standard_domains_read": [],
+            "pack_sha256": "c" * 64,
+            "evidence_tier": "TESTED",
+            "checks": [{"name": "tests", "status": "PASS", "exit_code": 0}],
+            "ui_artifacts": {"desktop": [], "mobile": []},
+            "persistent_upgrade_proof": None,
+            "lesson_closeout": "NO_LESSON_EXTRACTED",
+        }
+
+        # Valid PASS with omitted exit_code or exit_code == 0, plus NOT_RUN with omitted/null exit_code
+        self.assertEqual(forge_cli.verify_evidence_receipt(base_receipt)["status"], "PASS")
+        pass_omitted = dict(
+            base_receipt,
+            checks=[
+                {"name": "tests", "status": "PASS"},
+                {"name": "browser", "status": "NOT_RUN"},
+                {"name": "deploy", "status": "NOT_RUN", "exit_code": None},
+            ],
+        )
+        self.assertEqual(forge_cli.verify_evidence_receipt(pass_omitted)["status"], "PASS")
+
+        # Valid SOURCE-only receipt with NOT_RUN checks
+        source_not_run = dict(
+            base_receipt,
+            evidence_tier="SOURCE",
+            checks=[{"name": "runtime", "status": "NOT_RUN", "exit_code": None}],
+        )
+        self.assertEqual(forge_cli.verify_evidence_receipt(source_not_run)["status"], "PASS")
+
+        # Contradictory PASS with non-zero exit_code (positive and negative)
+        for bad_code in (1, -1, 127):
+            res = forge_cli.verify_evidence_receipt(
+                dict(base_receipt, checks=[{"name": "tests", "status": "PASS", "exit_code": bad_code}])
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for PASS exit_code={bad_code}")
+            self.assertTrue(any("contradictory non-zero exit_code" in e for e in res["errors"]), res)
+
+        # PASS with explicit null exit_code fails closed
+        pass_null = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "tests", "status": "PASS", "exit_code": None}])
+        )
+        self.assertEqual(pass_null["status"], "FAIL")
+        self.assertTrue(any("cannot set exit_code to null" in e for e in pass_null["errors"]), pass_null)
+
+        # Invalid exit_code types (bools, strings, floats, containers) rejected fail-closed
+        for bad_type in (False, True, "0", "1", 0.0, 1.5, [], {}):
+            res = forge_cli.verify_evidence_receipt(
+                dict(base_receipt, checks=[{"name": "tests", "status": "PASS", "exit_code": bad_type}])
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for exit_code={bad_type!r}")
+            self.assertTrue(any("invalid exit_code type" in e for e in res["errors"]), res)
+
+        # NOT_RUN with any non-null exit_code (0, 1, bool, string) fails closed
+        for bad_nr in (0, 1, False, "0"):
+            res = forge_cli.verify_evidence_receipt(
+                dict(
+                    base_receipt,
+                    evidence_tier="SOURCE",
+                    checks=[{"name": "browser", "status": "NOT_RUN", "exit_code": bad_nr}],
+                )
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for NOT_RUN exit_code={bad_nr!r}")
+            self.assertTrue(any("NOT_RUN must omit exit_code or set it to null" in e for e in res["errors"]), res)
+
+        # FAIL with contradictory exit_code == 0 or invalid exit_code type flags both FAIL and exit_code error
+        fail_zero = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "tests", "status": "FAIL", "exit_code": 0}])
+        )
+        self.assertEqual(fail_zero["status"], "FAIL")
+        self.assertTrue(any("reported FAIL" in e for e in fail_zero["errors"]), fail_zero)
+        self.assertTrue(any("contradictory exit_code=0" in e for e in fail_zero["errors"]), fail_zero)
+
+        fail_bad_type = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "tests", "status": "FAIL", "exit_code": True}])
+        )
+        self.assertEqual(fail_bad_type["status"], "FAIL")
+        self.assertTrue(any("invalid exit_code type" in e for e in fail_bad_type["errors"]), fail_bad_type)
+
+        # Missing/empty check name fails closed
+        unnamed = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "   ", "status": "PASS", "exit_code": 0}])
+        )
+        self.assertEqual(unnamed["status"], "FAIL")
+        self.assertTrue(any("non-empty string name" in e for e in unnamed["errors"]), unnamed)
+
+        # TESTED tier with only NOT_RUN checks fails closed (anti-inflation)
+        inflated = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, evidence_tier="TESTED", checks=[{"name": "tests", "status": "NOT_RUN"}])
+        )
+        self.assertEqual(inflated["status"], "FAIL")
+        self.assertTrue(any("requires at least one valid PASS check" in e for e in inflated["errors"]), inflated)
+
     def test_validate_against_schema(self):
         schema = {
             "type": "object",

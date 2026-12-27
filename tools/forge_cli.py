@@ -350,6 +350,9 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
 
+    if not isinstance(receipt, dict):
+        return {"status": "FAIL", "errors": ["receipt must be a JSON object"], "warnings": []}
+
     for key in ("candidate_sha", "base_sha"):
         if not is_valid_git_sha(receipt.get(key, "")):
             errors.append(f"Invalid or missing 40-char {key}")
@@ -363,8 +366,8 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(receipt.get("standard_domains_read"), list):
         errors.append("standard_domains_read must be a list")
 
-    pack = str(receipt.get("pack_sha256") or "")
-    if pack != "NOT_RUN" and not re.fullmatch(r"[0-9a-f]{64}", pack):
+    pack = receipt.get("pack_sha256")
+    if not isinstance(pack, str) or (pack != "NOT_RUN" and not re.fullmatch(r"[0-9a-f]{64}", pack)):
         errors.append("pack_sha256 must be a 64-hex SHA-256 or 'NOT_RUN'")
 
     tier = str(receipt.get("evidence_tier") or "")
@@ -376,11 +379,63 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(checks, list) or not checks:
         errors.append("checks must be a non-empty list")
     else:
+        has_valid_pass_check = False
         for i, chk in enumerate(checks):
-            if not isinstance(chk, dict) or chk.get("status") not in ("PASS", "FAIL", "NOT_RUN"):
-                errors.append(f"checks[{i}] must specify status PASS|FAIL|NOT_RUN")
-            elif chk.get("status") == "FAIL":
-                errors.append(f"checks[{i}] ({chk.get('name', '?')}) reported FAIL")
+            if not isinstance(chk, dict):
+                errors.append(f"checks[{i}] must be a JSON object with name and status PASS|FAIL|NOT_RUN")
+                continue
+            name = chk.get("name")
+            if not isinstance(name, str) or not name.strip():
+                errors.append(f"checks[{i}] must specify a non-empty string name")
+                label = "?"
+            else:
+                label = name.strip()
+
+            status = chk.get("status")
+            if status not in ("PASS", "FAIL", "NOT_RUN"):
+                errors.append(f"checks[{i}] ({label}) must specify status PASS|FAIL|NOT_RUN")
+                continue
+
+            check_valid = True
+            if status == "FAIL":
+                errors.append(f"checks[{i}] ({label}) reported FAIL")
+                check_valid = False
+
+            if "exit_code" in chk:
+                exit_code = chk["exit_code"]
+                if status == "NOT_RUN":
+                    if exit_code is not None:
+                        errors.append(
+                            f"checks[{i}] ({label}) with status NOT_RUN must omit exit_code or set it to null, got {exit_code!r}"
+                        )
+                        check_valid = False
+                elif exit_code is None:
+                    if status == "PASS":
+                        errors.append(
+                            f"checks[{i}] ({label}) with status PASS cannot set exit_code to null (omit or set 0)"
+                        )
+                        check_valid = False
+                elif isinstance(exit_code, bool) or not isinstance(exit_code, int):
+                    errors.append(
+                        f"checks[{i}] ({label}) has invalid exit_code type {type(exit_code).__name__} (expected integer)"
+                    )
+                    check_valid = False
+                elif status == "PASS" and exit_code != 0:
+                    errors.append(
+                        f"checks[{i}] ({label}) reported PASS with contradictory non-zero exit_code={exit_code}"
+                    )
+                    check_valid = False
+                elif status == "FAIL" and exit_code == 0:
+                    errors.append(
+                        f"checks[{i}] ({label}) reported FAIL with contradictory exit_code=0"
+                    )
+                    check_valid = False
+
+            if status == "PASS" and check_valid:
+                has_valid_pass_check = True
+
+        if tier in ("TESTED", "DIST_PREVIEW_E2E", "INTEGRATED_HOST", "RELEASE_ENTITLED", "PHYSICAL") and not has_valid_pass_check:
+            errors.append(f"evidence_tier {tier} requires at least one valid PASS check")
 
     profile = str(receipt.get("profile") or "")
     if profile == "frontend_web" or receipt.get("ui_touched") is True:
@@ -774,7 +829,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "verify-evidence":
-        res = verify_evidence_receipt(json.loads(args.receipt.read_text(encoding="utf-8")))
+        try:
+            parsed = _strict_json_loads(args.receipt.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(json.dumps({"status": "FAIL", "errors": [f"MALFORMED_RECEIPT_JSON: {exc}"], "warnings": []}, indent=2))
+            return 1
+        res = verify_evidence_receipt(parsed)
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "verify-pr-receipt":

@@ -87,5 +87,5 @@ Every PR across Antigravity, ChatGPT, Codex, and Claude Code embeds a fenced `fo
 ```
 ````
 
-> **Honest Scope:** `verify-pr-receipt` enforces structural completeness, non-inflation rules, and exact PR head/base SHA binding on the self-reported receipt. Actual test execution proof comes from CI running the repository test suite directly.
+> **Honest Scope:** `verify-pr-receipt` enforces structural completeness, check `exit_code` consistency (`PASS` requires omitted or integer `0`; `NOT_RUN` requires omitted or `null`; `FAIL` fails the receipt and rejects `exit_code: 0` or non-integer types; `evidence_tier >= TESTED` requires at least one valid `PASS` check), non-inflation rules, and exact PR head/base SHA binding on the self-reported receipt. Actual test execution proof comes from CI running the repository test suite directly.
 > **Memory Standing vs. Discovery Provenance:** `.forge/LESSONS.md` records emitted by `cli.js handback` default to memory standing `HYPOTHESIS` (`HYPOTHESIS | SUPPORTED | VERIFIED | STALE`) until human PR review promotes them; this is distinct from `AGENT_PROPOSED` Socratic decision provenance in `protocols/project-inception.md`.

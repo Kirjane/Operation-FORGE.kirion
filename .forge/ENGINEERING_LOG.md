@@ -11,6 +11,11 @@
 - Merged via PR #49 (`Kirion-Nox` Review `6521079048` APPROVED; green GitHub Actions CI; 5/5 category sweep in controlled Round 2 ground-up benchmark vs `86238cd`).
 - Consolidated into a single-source, zero-duplication All-in-One Monorepo: 5 formal roles × 5 Kirion personas + Bounded Test Writer rule, flat 32-skill `.agents/skills/` tree, promoted `protocols/project-inception.md` + graduated PIO `risk.js`/`route.js`, Lucien Frontend Standard (`standards/frontend/`), hardened dual-host `forge_guard.py` + stdlib `tools/forge_cli.py`, shared `security/secret-patterns.json`, 7-tool Git-only Second Brain MCP + ephemeral read-time `VERIFIED → STALE` recall, firewalled `examples/empirical/`, and split-job CI (`forge-core-gate` + `wiki-hygiene`).
 
-## v1.0.1 — Integrity and Continuity Correction (`release/forge-supervised-v1.0.1`)
+## v1.0.1 — Integrity and Continuity Correction (`a417df6543630803eae8dd2905f6ff4e3349f03a`)
+- Merged via PR #50 (fresh-context Nox `APPROVE_CANDIDATE`, green GitHub Actions CI).
 - Preceded by a full read-only audit of all 28 GitHub issues (`#1–#48`) against `main@edfb2854`, preserving institutional checkpoint issues (`#17/#18/#21/#24/#31/#37/#39/#40/#44/#46/#48`) and keeping `CIQ-R1`, `FORGE_P1A` holdouts, `#22` Control Plane, and autonomous capabilities strictly outside scope.
 - Fixed `COG-01`/`COG-02` cognition safety floor invariants, restored FCI-M01/M02 schemas & tests into `entity_check.py`, wired `cli.js handback`, reconciled shared `Lucien`/`Iris` frontend authority (`#31`), hardened `forge_guard.py` + CI `check-diff`/deleted-assertion/receipt rails, added `#40`/`#11` templates & `#18`/`#39` checklist upgrades, restored NousResearch/Hermes MIT attribution, and scrubbed stale Notion/MCP/project-factory references.
+
+## v1.0.2 — Host-Agnostic CI Enforcement Choke Point (`release/forge-supervised-v1.0.2`)
+- Connected PR-body evidence receipt enforcement (`tools/forge_cli.py verify-pr-receipt` bound to exact `pull_request.head.sha`/`base.sha`, never the synthetic merge SHA) and strict `--risk HIGH` `check-diff` directly into `.github/workflows/forge-validate.yml`.
+- Defaulted omitted `.forge/LESSONS.md` writer standing in `handback.js` to `HYPOTHESIS` (distinct from `AGENT_PROPOSED` discovery provenance) and added `templates/claude-code-settings.json`.

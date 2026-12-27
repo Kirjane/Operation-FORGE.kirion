@@ -8,6 +8,10 @@ const CONTROL_OR_NEWLINE_RE = /[\r\n\x00-\x1f]/;
  * Stateless, threat-scanned handback formatter for Maintainer closeout.
  * Produces a human-PR Markdown snippet for `.forge/LESSONS.md` or an explicit
  * NO_LESSON_EXTRACTED receipt. Zero orphaned disk queues, zero auto-commits.
+ *
+ * Memory standing (`HYPOTHESIS | SUPPORTED | VERIFIED | STALE`) is distinct from
+ * Socratic discovery decision provenance (`AGENT_PROPOSED`) in `protocols/project-inception.md`.
+ * Unreviewed writer-emitted lessons default to `HYPOTHESIS`; human PR acceptance promotes them.
  */
 function formatLessonHandback(input, options = {}) {
   if (!input || input.no_lesson === true) {
@@ -35,7 +39,7 @@ function formatLessonHandback(input, options = {}) {
   }
   const title = scanAndRedact(String(input.title || 'Untitled Lesson'), options);
   const summary = scanAndRedact(String(input.summary || ''), options);
-  const rawStanding = String(input.standing || 'VERIFIED').trim().toUpperCase();
+  const rawStanding = String(input.standing || 'HYPOTHESIS').trim().toUpperCase();
   const rawSha = String(input.anchored_sha || 'UNKNOWN').trim();
   const rawPaths = Array.isArray(input.anchored_paths) ? input.anchored_paths.map(String) : [];
 

@@ -5,7 +5,7 @@ Thin host adapter for **OpenAI Codex** and **Claude Code** working in a local Gi
 ## Discovery & Guardrail Setup
 
 1. **Flat Skills Auto-Discovery:** All 32 canonical Agent Skills live flat at `.agents/skills/<slug>/SKILL.md` (with `.agents/skills/catalog.json`). Point Codex / Claude Code skill discovery directly to `.agents/skills/` — zero symlinks, zero copies.
-2. **Claude Code `PreToolUse` Guardrail (Shared Script):** Claude Code can invoke the exact same zero-dependency script as Antigravity:
+2. **Claude Code `PreToolUse` Guardrail (Shared Script):** Claude Code can invoke the exact same zero-dependency script as Antigravity (ready-to-copy template at [templates/claude-code-settings.json](templates/claude-code-settings.json)):
    - Script: `integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py`
    - Supports Claude Code `PreToolUse` JSON (`tool_name`, `tool_input.command`, `tool_input.file_path`) natively alongside Antigravity payloads.
    - Blocks force pushes, direct/bare pushes to protected branches, destructive `git reset --hard` / `git clean -f` / `.git` deletion, `gh pr merge` / self-approval, `dotnet ef database drop`, SQL `DROP`/`TRUNCATE`, `php artisan migrate:fresh --force`, and writes to `~/.gemini/config`, `.git/`, or the pinned Forge repo.

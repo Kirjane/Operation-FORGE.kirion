@@ -43,6 +43,10 @@ FORBIDDEN_COMMAND_PATTERNS = [
         "Forced local branch deletion (git branch -D / -df / --delete --force) is prohibited by KIRION Forge policy.",
     ),
     (
+        rf"{_GIT_BIN}{_GIT_OPTS}\s+update-ref\b[^\n]*(?:\s-d\b|\s--delete\b|\s--stdin\b|(?:refs/heads/|origin/)?(?:main|master|production|release){_SEP_END}|\bHEAD{_SEP_END})",
+        "Direct git update-ref deletion, --stdin mutation, or protected-ref rewrite is prohibited by KIRION Forge policy.",
+    ),
+    (
         rf"{_GIT_BIN}{_GIT_OPTS}\s+reset\b[^\n]*\s--hard\b",
         "Destructive git reset --hard is prohibited without separate Engineer authorization.",
     ),
@@ -104,6 +108,12 @@ GH_API_DIRECT_REPO_ENDPOINT_RE = re.compile(
 )
 GH_API_GRAPHQL_RE = re.compile(rf"{_GH_BIN}\s+api\b[^\n]*\bgraphql\b", re.IGNORECASE)
 GH_GRAPHQL_MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
+HTTP_CLIENT_BIN_RE = re.compile(r"\b(?:curl(?:\.exe)?|invoke-restmethod|irm|invoke-webrequest|iwr)\b", re.IGNORECASE)
+HTTP_GITHUB_API_RE = re.compile(r"https?://api\.github\.com/(?:repos/[^/\s\"']+/[^/\s\"']+|graphql)", re.IGNORECASE)
+HTTP_MUTATING_METHOD_RE = re.compile(
+    r"(?:^|\s)(?:(?:-X\s*|--request(?:\s+|=)|-method(?:\s+|=))['\"]?(?:DELETE|PUT|PATCH|POST)\b|(?:-(?:d|F)\b|--data(?:-[a-z]+)?\b|--form\b|-body\b))",
+    re.IGNORECASE,
+)
 
 GIT_PUSH_CMD_RE = re.compile(rf"(?:^|[;&|]\s*){_GIT_BIN}{_GIT_OPTS}\s+push\b(?P<rest>[^;&|\n]*)", re.IGNORECASE)
 GIT_C_DIR_RE = re.compile(rf"-C\s+(?P<dir>{_ARG})")
@@ -112,10 +122,13 @@ PROTECTED_PATH_PATTERNS = [
     (re.compile(r"(^|/)\.gemini/config(/|$)", re.IGNORECASE), "Global Antigravity configuration tree (~/.gemini/config) is prohibited without explicit user permission."),
     (re.compile(r"(^|/)\.gemini/operationforge/repo(/|$)", re.IGNORECASE), "Read-only pinned OperationForge repository (~/.gemini/operationforge/repo) must never be mutated."),
     (re.compile(r"(^|/)\.git(/|$)", re.IGNORECASE), "Direct writes inside .git metadata directory are prohibited."),
+    (re.compile(r"(^|/)hooks/forge_guard\.py$", re.IGNORECASE), "Self-editing forge_guard.py is prohibited without separate human intervention."),
+    (re.compile(r"(^|/)hooks\.json$", re.IGNORECASE), "Self-editing hooks.json is prohibited without separate human intervention."),
+    (re.compile(r"(^|/)\.forge/AUTHORITY\.md$", re.IGNORECASE), "Direct writes to .forge/AUTHORITY.md require separate Technical Authority authorization."),
 ]
 
 SHELL_PROTECTED_TARGET_RE = re.compile(
-    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\])\.git(?:[/\\]|$|['\";&|]))",
+    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\])\.git(?:[/\\]|$|['\";&|])|(?:^|[\s'\"/\\])(?:hooks[/\\]forge_guard\.py|hooks\.json|\.forge[/\\]AUTHORITY\.md)(?:['\";&|\s]|$))",
     re.IGNORECASE,
 )
 SHELL_MUTATING_VERB_RE = re.compile(
@@ -254,7 +267,7 @@ def evaluate_pre_tool_use(payload: dict) -> dict:
         if SHELL_PROTECTED_TARGET_RE.search(cmd) and SHELL_MUTATING_VERB_RE.search(cmd):
             return {
                 "decision": "deny",
-                "reason": "Shell mutation targeting protected .git/, ~/.gemini/config, or pinned ~/.gemini/operationforge/repo is prohibited.",
+                "reason": "Shell mutation targeting protected .git/, ~/.gemini/config, ~/.gemini/operationforge/repo, forge_guard.py, hooks.json, or .forge/AUTHORITY.md is prohibited.",
             }
 
         bare_denied, bare_reason = _is_bare_git_push_on_protected_branch(cmd, str(cwd) if cwd else None)
@@ -274,6 +287,11 @@ def evaluate_pre_tool_use(payload: dict) -> dict:
             return {
                 "decision": "deny",
                 "reason": "GraphQL mutation via gh api graphql is prohibited.",
+            }
+        if HTTP_CLIENT_BIN_RE.search(cmd) and HTTP_GITHUB_API_RE.search(cmd) and HTTP_MUTATING_METHOD_RE.search(cmd):
+            return {
+                "decision": "deny",
+                "reason": "Direct mutating HTTP request against api.github.com (repos/graphql) is prohibited by KIRION Forge policy.",
             }
 
     if tool_name in WRITE_TOOL_NAMES:

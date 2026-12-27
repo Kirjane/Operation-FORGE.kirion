@@ -113,6 +113,7 @@ class ForgeCliTests(unittest.TestCase):
             self.assertTrue(any("SECRET_DETECTED:github_pat_classic:src/app.py" in v for v in res["violations"]))
             self.assertTrue(any("SECRET_DETECTED:pem_private_key:src/my key.txt" in v for v in res["violations"]))
             self.assertTrue(any("TEST_SKIP_INTRODUCED:tests/test_app.py" in v for v in res["violations"]))
+            self.assertTrue(any("TEST_ASSERTION_DELETED:tests/test_app.py" in v for v in res["violations"]))
 
 
 if __name__ == "__main__":

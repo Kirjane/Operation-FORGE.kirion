@@ -1,150 +1,48 @@
-# Project Second Brain — Cognition Harness MCP
+# Project Second Brain — Cognition Harness MCP (`v1.0.1`)
 
-Tool-only MCP adapter for the machine-enforced cognition harness runtime.
+Read-only stdio MCP adapter exposing the **7 Git-only cognition harness tools** from `second-brain/tools/harness/`.
 
-This is deliberately **not** an Obsidian automation dependency. Obsidian remains the human editing/visualization surface; the Markdown/Git repository is cognition truth; this server exposes deterministic routing, context compilation, lifecycle gates, target-reality checkpoints, and failure-learning candidates to an MCP-capable agent.
+This server has zero Obsidian runtime dependency, zero Notion dependency, and zero write authority (`authority_granted: false`). Every tool is read-only and idempotent; repository mutations, PRs, and `.forge/*.md` updates remain governed exclusively by KIRION Forge (`AGENTS.md`, `SYSTEM_BOUNDARY.md`).
 
-## Security model
+## Security & Repo Allowlist
 
-The MCP process owns lifecycle state. Agents receive `session_id`, not authority to rewrite the persisted lifecycle envelope.
-
-Lifecycle files are stored outside the vault by default:
-
-```text
-~/.project-second-brain/harness-state
-```
-
-Override with `PSB_HARNESS_STATE_DIR`.
-
-Set a server-held signing key before starting:
-
-```text
-PSB_HARNESS_SESSION_KEY=<high-entropy-secret>
-```
-
-Without it the server refuses to start unless `PSB_MCP_INSECURE_DEV=1` is explicitly set for disposable local testing.
-
-If tasks refer to target repositories, configure an allowlist using the platform path delimiter:
+If tasks pass `repository.path` or `repo_path`, optionally restrict accessible local repositories with the platform path delimiter:
 
 ```text
 PSB_HARNESS_ALLOWED_REPO_ROOTS=<allowed-root-1><delimiter><allowed-root-2>
 ```
 
-A task cannot probe a repository outside those roots.
+When set, any repository path outside those canonicalized roots is rejected before Git inspection.
 
-HTTP binds to `127.0.0.1` by default. A non-loopback bind additionally requires:
+## Install & Run (Stdio)
 
-```text
-PSB_MCP_BEARER_TOKEN=<secret>
-PSB_MCP_ALLOWED_HOSTS=example.internal,another.example
+From this directory (`second-brain/tools/harness/mcp`):
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund
+node server.mjs --stdio
 ```
 
-For an Internet-facing production deployment, terminate TLS and use a proper OAuth/auth gateway rather than treating the static bearer option as the final identity architecture.
+Stdio MCP protocol traffic owns `stdout`; diagnostics go to `stderr`.
 
-## Install
+## Exposed Tools (Exact 7 Tools)
 
-From this directory:
+1. `second_brain_doctor` — Verify Git-only cognition harness configuration, lanes, gates, and runtime provenance.
+2. `second_brain_intake` — Normalize raw intent, classify task, evaluate graduated PIO consequence floors & `COG-01` safety invariants, and return deterministic profile/skill/lane routing.
+3. `second_brain_bootstrap` — Compile bounded (`16–32 KB`) omission-aware routed context pack, exact source hashes, risk floors, and gates (with FCI-M01 explicit `WARNING: NOT LOADED` / `REQUIRED CONTEXT NOT LOADED` plain-text disclosure).
+4. `second_brain_evaluate` — Evaluate `E0`–`E7` evidence claims against applicable lifecycle gates (forwarding `through_stage` to routing).
+5. `second_brain_scan` — Scan untrusted ingress (issue comments, handbacks, logs) for invisible Unicode smuggling, prompt injection, and shared `security/secret-patterns.json` secrets.
+6. `second_brain_context_compact` — Deterministically compact engineering context to `<=32 KB` while locking exact SHA, authority rules, consequence floors, and open blockers.
+7. `second_brain_memory_recall` — Strictly ephemeral, read-only BM25 search over target repo Git-tracked `.forge/` files with mechanical Git `anchored_sha`/`anchored_paths` `VERIFIED -> STALE` decay (hard-excludes `examples/empirical/` by default).
 
-```text
-npm install
+## Zero-Dependency CLI Parity
+
+Every core cognition operation — plus stateless `.forge/LESSONS.md` handback formatting — is also available without installing MCP packages via:
+
+```bash
+node second-brain/tools/harness/cli.js <doctor|intake|bootstrap|evaluate|scan|compact|recall|handback> [options]
 ```
 
-The package pins the MCP v2 server/node adapters and Zod. MCP v2 implements protocol revision `2026-07-28`.
+## Verification
 
-## Run locally over stdio
-
-```text
-PSB_HARNESS_SESSION_KEY=<secret> npm run stdio
-```
-
-The protocol owns stdout. Server diagnostics go to stderr only.
-
-## Run local Streamable HTTP
-
-```text
-PSB_HARNESS_SESSION_KEY=<secret> npm start
-```
-
-Default endpoints:
-
-```text
-GET  http://127.0.0.1:4318/health
-MCP  http://127.0.0.1:4318/mcp
-```
-
-Override the port with `PSB_MCP_PORT` or `PORT`.
-
-## FCI-M01 bootstrap context disclosure
-
-The `second_brain_bootstrap` tool returns `structuredContent.context_manifest.omitted_optional` and **always** places `truncated=YES`, `omitted_optional=N` and `WARNING: NOT LOADED` with bounded source paths in its plain-text response whenever optional context was omitted. This warning applies even when a LOW/MEDIUM/HIGH partial context is permitted by a WARN gate and the overall verdict is `PASS`. When mandatory sources are missing and compilation is `BLOCKED`, the text states `REQUIRED CONTEXT NOT LOADED`. Do not infer current project rules or test results from those sources. The no-dependency harness unit suite checks this response builder and the server wiring; the integrated entity check also verifies MCP adapter syntax. **A full installed MCP client/transport interaction is not part of these fixture tests.**
-
-## Canonical agent flow
-
-```text
-second_brain_doctor
-        ↓
-second_brain_intake
-        ↓
-second_brain_bootstrap
-        ↓
-agent reads compiled routed context
-        ↓
-second_brain_session_create
-        ↓
-BOOTSTRAP
-        ↓
-second_brain_session_advance → PRE_DESIGN
-        ↓
-second_brain_session_advance → PRE_IMPLEMENTATION
-        ↓
-implementation changes target repository
-        ↓
-commit + clean intended target state
-        ↓
-second_brain_session_refresh_target
-        ↓
-verification evidence
-        ↓
-second_brain_session_advance → PRE_DELIVERY
-        ↓
-POST_DEPLOY / POST_VERIFY when applicable
-```
-
-The server rejects:
-
-- ambiguous task classification;
-- missing required Second Brain sources;
-- inaccessible target Git reality;
-- out-of-allowlist repository paths;
-- lifecycle stage skipping;
-- stale task/runtime/context fingerprints;
-- tampered lifecycle envelopes or event chains;
-- unacknowledged target-repository drift;
-- adoption of a dirty target worktree;
-- missing required evidence capabilities;
-- primary user journeys without observed runtime PASS;
-- deployment claims without exact-state observation.
-
-## Exposed tools
-
-- `second_brain_doctor`
-- `second_brain_intake`
-- `second_brain_bootstrap`
-- `second_brain_evaluate`
-- `second_brain_session_create`
-- `second_brain_session_status`
-- `second_brain_session_advance`
-- `second_brain_session_refresh_target`
-- `second_brain_learning_candidate`
-
-There is intentionally no MCP `reset_session` tool. Resetting an authoritative lifecycle is an operator action, not an agent convenience.
-
-## ChatGPT integration boundary
-
-ChatGPT connects to remote MCP servers rather than a raw local endpoint. For supported OpenAI products, a private/local deployment can be exposed through Secure MCP Tunnel instead of publishing this server directly to the public Internet.
-
-The server is transport-compatible infrastructure; ChatGPT plan/workspace eligibility is a separate product constraint and should not be confused with harness correctness.
-
-## Current verification status
-
-Source is on the isolated harness runtime branch. Do not call the MCP adapter proven until dependencies install, syntax checks run, the MCP Inspector can list/call the tools, lifecycle adversarial tests execute, and a real target repository is driven through the full state machine.
+- Automated smoke suite: `node --test second-brain/tools/harness/test/mcp-smoke.mjs` (runs live 7-tool stdio handshake & tool calls with zero skips under `python tools/entity_check.py --ci`).

@@ -1,87 +1,59 @@
 # Project Second Brain
 
-Project Second Brain is the operating memory, planning system, decision system, and AI-governance layer for engineering work.
+Project Second Brain is the embedded **read-path cognition harness, Git-only semantic routing layer, and Obsidian knowledge workbench** inside **Operation FORGE.kirion** (`v1.0.1`).
 
-## V2 — Cognitive OS
+## Architecture & Control Plane (Git-Only + Obsidian-Only)
 
-V2 extends the original project factory and autonomous-lane system into an **engineering cognition system** that preserves not only what to build, but also:
-
-- what is true and how it is known
-- what is still uncertain
-- what assumptions are active
-- why architecture choices exist
-- what alternatives were rejected
-- what risks are accepted or mitigated
-- what happens if assumptions fail
-- how recovery is proven
-- what incidents taught us
-- when old decisions become stale
-- how project knowledge becomes reusable patterns
-
-## Semantic control plane
-
-The preferred machine semantic provider is now an immutable **Notion snapshot** backed by Git provenance.
+Second Brain runs **100% locally on Git and plain Markdown** with zero Notion or external SaaS dependencies:
 
 ```text
-Notion semantic control plane
-        ↓ explicit authenticated sync
-Git source-path/blob validation
+Git-tracked Markdown repository (source truth)
         ↓
-immutable local semantic snapshot
+Deterministic Node.js cognition harness (second-brain/tools/harness/)
+  · Graduated PIO consequence floors (risk.js / route.js)
+  · Obligation-locked 16-32 KB context compaction (context-compactor.js)
+  · Threat & secret scanning (threat-scanner.js + security/secret-patterns.json)
+  · Ephemeral read-only .forge/ BM25 recall with VERIFIED -> STALE Git decay (episodic-index.js)
+  · Stateless handback formatting (handback.js -> cli.js handback)
+  · Opt-in local Git provenance verifier (lib/fci/*)
         ↓
-deterministic cognition harness
+Zero-dep CLI (cli.js) & 7-tool stdio MCP server (mcp/server.mjs)
         ↓
-ChatGPT / Codex / MCP agent
-        ↓
-target Git repository + runtime evidence
+Obsidian human workbench ([[cognitive-os/CENTRAL_BRAIN|CENTRAL BRAIN]])
 ```
 
-Notion is authority for governed cognition and project memory. Git remains authority for exact source state. Observed runtime remains authority for what actually happened.
+### Quick Commands
 
-Before a Notion-backed cognition run:
-
-```text
-PSB_NOTION_API_KEY=<secret> node tools/harness/notion/sync.mjs
-node tools/harness/cli.js doctor
-node tools/harness/cli.js bootstrap --task <task.json>
+```bash
+node second-brain/tools/harness/cli.js doctor
+node second-brain/tools/harness/cli.js intake --intent "Add payment reconciliation report"
+node second-brain/tools/harness/cli.js bootstrap --task <task.json>
+node second-brain/tools/harness/cli.js handback --title "..." --summary "..." --sha <40-char-sha>
+node second-brain/tools/harness/cli.js recall --query "payment reconciliation" --repo <path>
+python second-brain/tools/brain_health.py --check
 ```
 
-The generated snapshot lives under `.harness/` and is intentionally not committed. `PSB_SEMANTIC_PROVIDER=GIT` is an explicit fallback/recovery mode; it is not a silent downgrade.
+For human navigation in Obsidian, start at **[[cognitive-os/CENTRAL_BRAIN|CENTRAL BRAIN]]**. The Obsidian graph is a human workbench and navigation aid — never an authority bypass.
 
-See `harness/notion/README.md` and `harness/ENTRYPOINT.md`.
-
-For human editing/visualization in Obsidian, start at **[[cognitive-os/CENTRAL_BRAIN|CENTRAL BRAIN]]**. The Obsidian graph remains a useful projection; it is not machine authority.
-
-## Prime directive
+## Prime Directive
 
 > **Use the least process that makes uncertainty, authority, risk, and recovery sufficiently explicit for the decision at hand.**
 
-## Authority law
+## Authority Law
 
-Current human authorization governs intended changes. Actual repository/runtime evidence describes current reality. Notion knowledge, memory, summaries, canvases, and graphs provide cognition and navigation; they are never allowed to impersonate live proof.
+Technical Authority and exact Git/runtime observations govern repository mutations and acceptance (see root `AGENTS.md`, `SYSTEM_BOUNDARY.md`, and `EVIDENCE_CROSSWALK.md`). Second Brain classifies, routes, compiles bounded context, scans untrusted text, and checks evidence claims (`authority_granted: false`); it never grants Forge write/merge authority or overrides an authority denial.
 
 See [[cognitive-os/05_AUTHORITY_AND_TRUTH]] and [[second-brain/03_AUTHORITY_ORDER]].
 
-## Core operating loop
+## Core Operating Loop
 
 ```text
-OBSERVE
-→ FRAME
-→ RESEARCH
-→ PLAN
-→ DECIDE
-→ EXECUTE
-→ VERIFY
-→ DEPLOY
-→ OPERATE
-→ OBSERVE OUTCOME
-→ LEARN
-→ UPDATE KNOWLEDGE
+OBSERVE → FRAME → RESEARCH → PLAN → DECIDE → EXECUTE → VERIFY → DEPLOY → OPERATE → OBSERVE OUTCOME → LEARN → UPDATE KNOWLEDGE
 ```
 
-Rigor scales through [[cognitive-os/02_ADAPTIVE_RIGOR]] rather than forcing production-grade ceremony onto every experiment.
+Rigor scales proportionally via [[cognitive-os/02_ADAPTIVE_RIGOR]] and root `protocols/project-inception.md`.
 
-## V2 control surfaces
+## Active Control Surfaces
 
 - `cognitive-os/` — constitution, central brain, truth/certainty model, ontology, adaptive rigor.
 - `planning/` — architecture, security, data, platform/operations, delivery, research, UX planning hubs.
@@ -92,53 +64,14 @@ Rigor scales through [[cognitive-os/02_ADAPTIVE_RIGOR]] rather than forcing prod
 - `assurance/` — verification, recovery proof, release gates.
 - `incident/` — incidents, near misses, root-cause learning.
 - `knowledge/` — patterns, anti-patterns, lessons and promotion rules.
-- `mesh/` — atomic semantic concepts and the 23 deterministic routing lanes.
-- `harness/notion/` — Notion control-plane identity, route pack, and snapshot contract.
-- `templates-v2/` — quick/full governed-object templates.
-- `tools/harness/` — machine-enforced routing, gates, provider integration, and lifecycle runtime.
-- `schemas/` / `harness/schema/` — machine-readable governed-object and runtime contracts.
+- `mesh/` — atomic semantic concepts and deterministic routing lanes.
+- `templates-v2/` & `templates/` — governed-object and handoff templates.
+- `tools/harness/` — zero-dep Node CLI, 7-tool stdio MCP server, cognition/FCI/memory tests.
+- `schemas/` & `harness/schema/` — machine-readable governed-object, task, evidence, and FCI provenance schemas.
+- `second-brain/`, `chatgpt/`, `codex/`, `cursor/`, `checklists/`, `playbooks/`, `prompt-packs/`, `registries/`, `evals/`, `obsidian-presets/` — host guides, presets, and vault governance notes.
 
-## Original system preserved
+## Graph Philosophy
 
-V2 composes rather than replaces the existing system:
+The `mesh/` layer holds atomic concepts connected by real semantic relationships. Projects, planning hubs, decisions, assurance, incidents, and operational knowledge link into that mesh — verified fail-closed by `python second-brain/tools/brain_health.py --check`.
 
-- `second-brain/` — identity, boot sequence, memory doctrine.
-- `chatgpt/` — ChatGPT project modes.
-- `codex/` — Codex operating instructions.
-- `cursor/` — Cursor rules and workflow commands.
-- `doctrine/` — stable project laws.
-- `project-factory/` — intake, hypothesis, constitution, phase design.
-- `lane-automation/` — autonomous coding lane execution.
-- `playbooks/` — product playbooks.
-- `prompt-packs/` — copy/paste agent prompts.
-- `checklists/` — repeatable gates.
-- `registries/` — project, lane, parked-scope, decision and handoff ledgers.
-- `evals/` — dangerous-agent-behavior tests.
-- `templates/` — original implementation/handoff reports.
-- `install/` — minimal product-repo instruction layer.
-
-## Core law from V1
-
-```text
-Planning is Phase 0.
-No project starts with implementation.
-No feature enters code unless it passed intake, scope classification, cost scan, parent-repo mapping, and approval.
-```
-
-V2 keeps that discipline while adding richer uncertainty, architecture, security, risk, scenario, truth, and learning models.
-
-## Agent roles
-
-| Tool | Primary job | Must not do |
-|---|---|---|
-| ChatGPT | planning, architecture, research synthesis, review, decision proposals, handoffs | invent repo state or silently approve its own proposals |
-| Codex | repo-backed implementation, repair, gates, commit-ready changes | expand lane scope or change approved architecture without authority |
-| Cursor | fast local navigation and bounded edits | turn convenience edits into uncontrolled refactors |
-
-See [[atlas/hubs/AI_TOOLCHAIN]] and [[mesh/ai/Agent Authority Boundary]].
-
-## Graph philosophy
-
-The graph is not hand-painted. The `mesh/` layer contains atomic concepts with real semantic links. Projects, doctrine, planning hubs, decisions, assurance, incidents, and operational knowledge connect to that mesh. The visual graph therefore emerges from actual engineering relationships instead of decorative link spam.
-
-See [[atlas/GRAPH_LENSES]].
+See [[atlas/hubs/AI_TOOLCHAIN]], [[mesh/ai/Agent Authority Boundary]], and [[atlas/GRAPH_LENSES]].

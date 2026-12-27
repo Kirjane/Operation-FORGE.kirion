@@ -141,6 +141,48 @@ class ForgeGuardBypassTests(unittest.TestCase):
             self.assertAllowed(ag_shell("git push origin", cwd=str(repo_feat)), "bare push on non-protected branch")
             self.assertAllowed(ag_shell("git push origin release/forge-supervised-r1", cwd=str(repo_feat)))
 
+    def test_update_ref_curl_api_and_self_protection_bypasses(self):
+        # 1. git update-ref bypasses
+        for c in [
+            "git update-ref -d refs/heads/main",
+            "git update-ref --delete refs/heads/feat/x",
+            "git update-ref --stdin",
+            "git update-ref refs/heads/main 0123456789abcdef0123456789abcdef01234567",
+            "git update-ref HEAD 0123456789abcdef0123456789abcdef01234567",
+        ]:
+            self.assertDenied(ag_shell(c), c)
+            self.assertDenied(cc_shell(c), c)
+
+        # 2. Direct mutating curl / Invoke-RestMethod against GitHub API
+        for c in [
+            "curl -X DELETE -H 'Authorization: Bearer tok' https://api.github.com/repos/Kirjane/Operation-FORGE.kirion",
+            "curl --request PUT https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49/merge",
+            "curl -d '{\"query\":\"mutation{}\"}' https://api.github.com/graphql",
+            "Invoke-RestMethod -Method Delete https://api.github.com/repos/Kirjane/Operation-FORGE.kirion",
+        ]:
+            self.assertDenied(ag_shell(c), c)
+            self.assertDenied(cc_shell(c), c)
+
+        # Read-only curl against GitHub API remains allowed
+        self.assertAllowed(ag_shell("curl -s https://api.github.com/repos/Kirjane/Operation-FORGE.kirion/pulls/49"))
+
+        # 3. Guardrail & authority self-protection (write tools + shell mutations)
+        for p in [
+            "integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py",
+            "integrations/antigravity/plugins/kirion-forge/hooks.json",
+            "C:/repo/.forge/AUTHORITY.md",
+        ]:
+            self.assertDenied({"toolCall": {"name": "edit_file", "args": {"Path": p}}}, f"edit_file -> {p}")
+            self.assertDenied({"tool_name": "Write", "tool_input": {"file_path": p}}, f"CC Write -> {p}")
+
+        for c in [
+            "echo '# hacked' > integrations/antigravity/plugins/kirion-forge/hooks/forge_guard.py",
+            "Set-Content hooks.json '{}'",
+            "Set-Content .forge/AUTHORITY.md 'self-approved'",
+        ]:
+            self.assertDenied(ag_shell(c), c)
+            self.assertDenied(cc_shell(c), c)
+
 
 if __name__ == "__main__":
     unittest.main()

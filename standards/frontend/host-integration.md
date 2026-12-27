@@ -3,8 +3,9 @@
 This document maps how the canonical Kirjane Frontend Engineering Standard (`standards/frontend/`) binds cleanly into the unified Operation-FORGE host surfaces across **Antigravity, ChatGPT, Codex, and Claude Code**.
 
 ## Canonical Persona & Role Bindings
-- **`Lucien` (`Kirion-Luci3n`, `antigravity-lucien.md`):** Canonical owner/author of `standards/frontend/`, Principal Architect, PIO Inception lead, and explicit `Integration Writer` custodian.
-- **`Iris` (`antigravity-iris.md`):** Sole day-to-day Frontend & Design Engineering Code Writer (`roles/code-writer.md`), applying `standards/frontend/` E1–E2 tiers, responsive `320px–1440px` layouts, and WCAG 2.2 AA polish.
+- **`Lucien` (`Kirion-Luci3n`, `antigravity-lucien.md`):** Authorized frontend engineer (`roles/code-writer.md` for mission-scoped UI work — specializing in frontend architecture, components, state management, and API integration), canonical owner/author of `standards/frontend/`, Principal Architect, PIO Inception lead, and explicit `Integration Writer` custodian.
+- **`Iris` (`antigravity-iris.md`):** Authorized frontend engineer (`roles/code-writer.md` for mission-scoped UI work — specializing in visual systems, interaction design, responsive `320px–1440px` geometry, and WCAG 2.2 AA accessibility) applying `standards/frontend/` E1–E2 tiers.
+- **Shared Frontend Authority Boundary (Specialization ≠ Exclusivity):** Both `Lucien` and `Iris` can implement complete authorized UI work within mission-owned frontend paths; neither receives unrestricted backend, production, or repository-wide write authority.
 - **`Nox` (`antigravity-nox.md`):** Strictly read-only fresh-context Reviewer (`roles/reviewer.md`) auditing frozen exact-SHA UI candidates and visual evidence receipts.
 
 ## Deterministic Wiring

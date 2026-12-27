@@ -134,8 +134,9 @@ class ForgeCliTests(unittest.TestCase):
                 f"doc = '''\n++ b/security/secret-patterns.json\ntoken = '{pat}'\n'''\n",
                 encoding="utf-8",
             )
+            skip_dec = "@unittest." + "skip('spoofed')"
             (repo / "tests" / "test_app.py").write_text(
-                "doc = '''\n++ b/docs/not-a-test.md\n'''\n@unittest.skip('spoofed')\ndef test_s(): pass\n",
+                f"doc = '''\n++ b/docs/not-a-test.md\n'''\n{skip_dec}\ndef test_s(): pass\n",
                 encoding="utf-8",
             )
             _git(repo, "add", "-A")

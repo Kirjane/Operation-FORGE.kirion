@@ -203,11 +203,12 @@ test('cli.js fails closed on missing subcommand, parses --help safely, and wires
   assert.equal(noLessonJson.status, 'NO_LESSON_EXTRACTED');
   assert.equal(noLessonJson.markdown, null);
 
+  const syntheticPat = 'ghp_' + 'A'.repeat(36);
   const valid = spawnSync(process.execPath, [
     cliPath, 'handback',
     '--id', 'LESSON-CLI-01',
     '--title', 'Enforce risk floor before overrides',
-    '--summary', 'Detected token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 in fixture',
+    '--summary', `Detected token ${syntheticPat} in fixture`,
     '--sha', 'a'.repeat(40),
     '--paths', 'second-brain/tools/harness/lib/risk.js,second-brain/tools/harness/lib/classify.js',
   ], { encoding: 'utf8' });
@@ -217,7 +218,7 @@ test('cli.js fails closed on missing subcommand, parses --help safely, and wires
   assert.ok(validJson.secrets_redacted.includes('github_pat_classic'));
   assert.ok(validJson.markdown.includes('id: LESSON-CLI-01'));
   assert.ok(validJson.markdown.includes('second-brain/tools/harness/lib/risk.js'));
-  assert.equal(validJson.markdown.includes('ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890'), false);
+  assert.equal(validJson.markdown.includes(syntheticPat), false);
 
   const blocked = spawnSync(process.execPath, [
     cliPath, 'handback',

@@ -1,45 +1,145 @@
 #!/usr/bin/env node
-const path=require('path');
-const {readJson,writeJson}=require('./lib/io');
-const {doctor,intake,buildTask,bootstrapTask,evaluateTask,learningCandidate}=require('./lib/runtime');
-const {createSession,advanceSession,refreshTarget}=require('./lib/lifecycle');
+const fs = require('fs');
+const path = require('path');
+const { readJson, forgeRoot } = require('./lib/io');
+const { doctor, bootstrapTask, evaluateTask, intake } = require('./lib/runtime');
+const { scanAndRedact } = require('./lib/threat-scanner');
+const { compactEngineeringContext } = require('./lib/context-compactor');
+const { recallEphemeralMemory } = require('./lib/episodic-index');
 
-function arg(name,args){const i=args.indexOf(name);return i>=0?args[i+1]:null;}
-function usage(){console.log(`Project Second Brain Cognition Harness
+function arg(name) { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : null; }
+function has(name) { return process.argv.includes(name); }
+function out(v) { process.stdout.write(JSON.stringify(v, null, 2) + '\n'); }
 
-Commands:
-  doctor
-  intake --intent <text> [--out <task.json>]
-  classify --task <task.json>
-  route --task <task.json>
-  bootstrap --task <task.json> [--out <dir>]
-  evaluate --task <task.json> --evidence <evidence.json> [--through <stage>]
-  learn --task <task.json> --evidence <evidence.json> --failure <claim> [--proposal <text>] [--out <file.json>]
-  session-create --task <task.json> --out <session.json> [--evidence <evidence.json>] [--through <stage>]
-  session-advance --session <session.json> --task <task.json> --evidence <evidence.json> --to <stage> [--out <session.json>]
-  session-refresh-target --session <session.json> --task <task.json> --reason <text> [--out <session.json>]
+const SUBCOMMAND_HELP = {
+  doctor: 'Usage: cli.js doctor\n  Validate Second Brain manifests, schemas, and repository bindings.',
+  intake: 'Usage: cli.js intake (--intent "<text>" [--id <id>] [--type <type>] | --task <task.json>)\n  Classify task origin, work mode, risk class, consequence floors, and required surfaces.',
+  bootstrap: 'Usage: cli.js bootstrap --task <task.json> [--out <dir>] [--no-write]\n  Compile bounded context pack and write bootstrap artifacts (unless --no-write).',
+  evaluate: 'Usage: cli.js evaluate --task <task.json> --evidence <evidence.json> [--stage <stage>]\n  Evaluate task evidence against Second Brain stage obligations.',
+  scan: 'Usage: cli.js scan (--file <path> | --text "<text>" | stdin)\n  Scan untrusted text for prompt-injection threats and redact secret patterns.',
+  compact: 'Usage: cli.js compact --input <json-file> [--max-bytes <n>]\n  Compact engineering context into an obligation-locked <=32 KB pack.',
+  recall: 'Usage: cli.js recall --query "<text>" [--repo <path>] [--limit <n>] [--include-empirical]\n  Query ephemeral read-only BM25 episodic index with Git VERIFIED->STALE decay.',
+};
 
-Transport-neutral agent adapter:
-  node tools/harness/agent.js
+const GENERAL_HELP = [
+  'Usage: node second-brain/tools/harness/cli.js <command> [options]',
+  '',
+  'Commands:',
+  '  doctor     Validate Second Brain manifests, schemas, and repo bindings',
+  '  intake     Classify task intent (--intent "..." or --task <file>)',
+  '  bootstrap  Compile bounded context pack (--task <file> [--out <dir>] [--no-write])',
+  '  evaluate   Evaluate stage evidence (--task <file> --evidence <file> [--stage <stage>])',
+  '  scan       Scan and redact untrusted text (--file <path> | --text "..." | stdin)',
+  '  compact    Compact engineering context (--input <json-file> [--max-bytes <n>])',
+  '  recall     Query ephemeral episodic memory (--query "..." [--repo <path>] [--limit <n>])',
+  '',
+  'Run `cli.js <command> --help` for subcommand options.',
+].join('\n');
 
-Optional session signing:
-  set PSB_HARNESS_SESSION_KEY in the harness server environment to HMAC-sign lifecycle sessions.
-`);}
-function loadTask(args){const v=arg('--task',args);if(!v) throw new Error('--task is required');const file=path.resolve(process.cwd(),v);return {task:readJson(file),base:path.dirname(file)};}
-function loadEvidence(args,required=true){const v=arg('--evidence',args);if(!v){if(required) throw new Error('--evidence is required');return {version:1,claims:{}};}return readJson(path.resolve(process.cwd(),v));}
-function main(){
-  const args=process.argv.slice(2),cmd=args[0];if(!cmd||cmd==='help'||cmd==='--help'){usage();return;}
-  if(cmd==='doctor'){const r=doctor();console.log(JSON.stringify(r,null,2));process.exitCode=r.verdict==='PASS'?0:2;return;}
-  if(cmd==='intake'){const intent=arg('--intent',args);if(!intent) throw new Error('--intent is required');const r=intake({intent}),out=arg('--out',args);if(out) writeJson(path.resolve(process.cwd(),out),r.task);console.log(JSON.stringify(r,null,2));process.exitCode=r.stop?3:0;return;}
-  const loaded=loadTask(args),task=loaded.task,taskBaseDir=loaded.base;
-  if(cmd==='classify'){const r=buildTask(task,{taskBaseDir});console.log(JSON.stringify({classification:r.classification,signals:r.signals},null,2));process.exitCode=r.classification.status==='RESOLVED'?0:2;return;}
-  if(cmd==='route'){const r=buildTask(task,{taskBaseDir});console.log(JSON.stringify({classification:r.classification,risk:r.risk,route:r.route,context_status:r.context.status,harness_git:r.harness_git,target_repository:r.target_repository},null,2));process.exitCode=r.classification.status==='RESOLVED'&&r.context.status==='RESOLVED'?0:2;return;}
-  if(cmd==='bootstrap'){const r=bootstrapTask(task,{taskBaseDir,writeArtifacts:true,outputBase:path.resolve(process.cwd(),arg('--out',args)||'.harness')});console.log(JSON.stringify({run_id:r.run_id,output:r.output,classification:r.classification.status==='RESOLVED'?r.classification.type:'BLOCKED',rigor:r.risk&&r.risk.mode,lanes:r.route?r.route.lanes.length:0,context:r.context.status,gate_verdict:r.gates.verdict,harness_head:r.harness_git.head||null,target_head:r.target_repository.head||null},null,2));process.exitCode=r.classification.status!=='RESOLVED'||r.context.status!=='RESOLVED'?2:r.gates.verdict==='BLOCK'?3:0;return;}
-  if(cmd==='evaluate'){const r=evaluateTask(task,loadEvidence(args),{taskBaseDir,throughStage:arg('--through',args)||'PRE_DELIVERY'});console.log(JSON.stringify(r,null,2));process.exitCode=r.verdict==='PASS'?0:3;return;}
-  if(cmd==='learn'){const failure=arg('--failure',args);if(!failure) throw new Error('--failure is required');const r=learningCandidate(task,loadEvidence(args),{taskBaseDir,failureClaim:failure,proposal:arg('--proposal',args)||null}),out=arg('--out',args);if(out) writeJson(path.resolve(process.cwd(),out),r);console.log(JSON.stringify(r,null,2));return;}
-  if(cmd==='session-create'){const out=arg('--out',args);if(!out) throw new Error('--out is required');const r=createSession(task,loadEvidence(args,false),{taskBaseDir,throughStage:arg('--through',args)||'BOOTSTRAP'});writeJson(path.resolve(process.cwd(),out),r);console.log(JSON.stringify({session_id:r.session_id,current_stage:r.current_stage,blocked_stage:r.blocked_stage,status:r.status,integrity_mode:r.integrity_mode,output:path.resolve(process.cwd(),out)},null,2));process.exitCode=r.status==='BLOCKED'?3:0;return;}
-  if(cmd==='session-advance'){const sessionFile=arg('--session',args),to=arg('--to',args);if(!sessionFile||!to) throw new Error('--session and --to are required');const r=advanceSession(readJson(path.resolve(process.cwd(),sessionFile)),task,loadEvidence(args),to,{taskBaseDir}),out=arg('--out',args)||sessionFile;if(r.session) writeJson(path.resolve(process.cwd(),out),r.session);console.log(JSON.stringify({verdict:r.verdict,status:r.status,reason:r.reason||null,current_stage:r.session&&r.session.current_stage,blocked_stage:r.session&&r.session.blocked_stage,output:r.session?path.resolve(process.cwd(),out):null},null,2));process.exitCode=r.verdict==='PASS'?0:3;return;}
-  if(cmd==='session-refresh-target'){const sessionFile=arg('--session',args),reason=arg('--reason',args);if(!sessionFile||!reason) throw new Error('--session and --reason are required');const r=refreshTarget(readJson(path.resolve(process.cwd(),sessionFile)),task,reason,{taskBaseDir}),out=arg('--out',args)||sessionFile;if(r.session) writeJson(path.resolve(process.cwd(),out),r.session);console.log(JSON.stringify({verdict:r.verdict,status:r.status,reason:r.reason||null,current_stage:r.session&&r.session.current_stage,target_head:r.session&&r.session.target_repository&&r.session.target_repository.head,output:r.session?path.resolve(process.cwd(),out):null},null,2));process.exitCode=r.verdict==='PASS'?0:3;return;}
-  throw new Error(`Unknown command: ${cmd}`);
+const VALUE_FLAGS = new Set([
+  '--intent', '--task', '--id', '--type', '--out',
+  '--evidence', '--stage', '--file', '--text',
+  '--input', '--max-bytes', '--repo', '--query', '--limit',
+]);
+
+function hasStandaloneHelp(argv) {
+  for (let i = 3; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') break;
+    if (token === '--help' || token === '-h') return true;
+    if (VALUE_FLAGS.has(token)) i += 1;
+  }
+  return false;
 }
-try{main();}catch(err){console.error(`HARNESS ERROR: ${err.message}`);process.exitCode=1;}
+
+const cmd = process.argv[2];
+try {
+  if (!cmd) {
+    process.stderr.write(GENERAL_HELP + '\n');
+    process.exit(1);
+  }
+  if (cmd === '--help' || cmd === '-h') {
+    process.stdout.write(GENERAL_HELP + '\n');
+    process.exit(0);
+  }
+  if (cmd === 'help') {
+    const topic = process.argv[3];
+    if (topic && SUBCOMMAND_HELP[topic]) {
+      process.stdout.write(SUBCOMMAND_HELP[topic] + '\n');
+      process.exit(0);
+    }
+    if (topic) {
+      process.stderr.write(`Unknown command: ${topic}\n${GENERAL_HELP}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(GENERAL_HELP + '\n');
+    process.exit(0);
+  }
+  if (SUBCOMMAND_HELP[cmd] && hasStandaloneHelp(process.argv)) {
+    process.stdout.write(SUBCOMMAND_HELP[cmd] + '\n');
+    process.exit(0);
+  }
+  if (cmd === 'doctor') {
+    const r = doctor();
+    out(r);
+    process.exit(r.verdict === 'PASS' ? 0 : 1);
+  }
+  if (cmd === 'intake') {
+    const intent = arg('--intent');
+    const file = arg('--task');
+    const input = file ? readJson(file) : { intent, id: arg('--id') || undefined, type: arg('--type') || undefined };
+    const r = intake(input, { taskBaseDir: file ? path.dirname(path.resolve(file)) : process.cwd() });
+    out(r);
+    process.exit(r.stop ? 2 : 0);
+  }
+  if (cmd === 'bootstrap') {
+    const file = arg('--task');
+    if (!file) throw new Error('bootstrap requires --task <file>');
+    const r = bootstrapTask(readJson(file), {
+      outDir: arg('--out') || undefined,
+      taskBaseDir: path.dirname(path.resolve(file)),
+      writeArtifacts: !has('--no-write'),
+    });
+    out(r);
+    process.exit(r.classification.status === 'RESOLVED' && r.context.status === 'RESOLVED' ? 0 : 2);
+  }
+  if (cmd === 'evaluate') {
+    const tf = arg('--task'), ef = arg('--evidence');
+    if (!tf || !ef) throw new Error('evaluate requires --task <file> --evidence <file>');
+    const r = evaluateTask(readJson(tf), readJson(ef), {
+      throughStage: arg('--stage') || 'PRE_DELIVERY',
+      taskBaseDir: path.dirname(path.resolve(tf)),
+    });
+    out(r);
+    process.exit(r.verdict === 'PASS' ? 0 : 2);
+  }
+  if (cmd === 'scan') {
+    const file = arg('--file');
+    const text = file ? fs.readFileSync(file, 'utf8') : (arg('--text') || fs.readFileSync(0, 'utf8'));
+    const r = scanAndRedact(text);
+    out(r);
+    process.exit(r.threat_detected ? 2 : 0);
+  }
+  if (cmd === 'compact') {
+    const file = arg('--input');
+    if (!file) throw new Error('compact requires --input <json-file>');
+    const maxBytes = arg('--max-bytes') ? Number(arg('--max-bytes')) : 24576;
+    const r = compactEngineeringContext(readJson(file), { maxBytes });
+    out(r);
+    process.exit(0);
+  }
+  if (cmd === 'recall') {
+    const repo = arg('--repo') || forgeRoot();
+    const query = arg('--query');
+    if (!query) throw new Error('recall requires --query <text>');
+    const limit = arg('--limit') ? Number(arg('--limit')) : 5;
+    const r = recallEphemeralMemory(repo, query, { limit, includeEmpirical: has('--include-empirical') });
+    out(r);
+    process.exit(0);
+  }
+  console.error('Usage: node second-brain/tools/harness/cli.js <doctor|intake|bootstrap|evaluate|scan|compact|recall> [options]');
+  process.exit(1);
+} catch (err) {
+  console.error(`HARNESS ERROR: ${err.message}`);
+  process.exit(1);
+}

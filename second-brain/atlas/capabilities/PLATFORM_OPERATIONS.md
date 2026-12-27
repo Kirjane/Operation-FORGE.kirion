@@ -17,9 +17,9 @@ Linux-first operations, reproducible deployment, explicit recovery and evidence-
 - [[atlas/concepts/THREAT_HARDENING]]
 
 ## Projects
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (TALIBON, non-authoritative)
 - [[atlas/projects/SCORYN]]
-- [[atlas/projects/SALRYN]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
 
 ## Governance
 - [[atlas/hubs/VERIFICATION_SYSTEM]]

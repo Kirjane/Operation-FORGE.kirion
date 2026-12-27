@@ -12,5 +12,5 @@ Tracks desired outcome, owned scope, exclusions, assumptions, dependencies, mile
 - [[mesh/delivery/Delivery System]]
 - [[mesh/delivery/Quote Construction]]
 - [[mesh/delivery/Scope Pricing]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/planning/Assumption Register]]

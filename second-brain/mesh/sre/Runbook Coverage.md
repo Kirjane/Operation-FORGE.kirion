@@ -17,4 +17,4 @@ Runbook coverage measures whether high-consequence alerts and known failure mode
 
 ## Bridge corridor
 - [[mesh/reliability/Operational Runbook]]
-- [[mesh/documentation/Operational Runbook]]
+- [[mesh/reliability/Operational Runbook]]

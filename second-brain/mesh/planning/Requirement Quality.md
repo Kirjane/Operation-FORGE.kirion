@@ -12,8 +12,8 @@ A high-quality requirement is necessary, unambiguous enough to implement, testab
 - [[mesh/planning/Planning System]]
 - [[mesh/planning/Problem Framing]]
 - [[mesh/planning/Acceptance Criteria]]
-- [[mesh/planning/Scope Boundary]]
-- [[mesh/planning/Non Goal]]
+- [[mesh/governance/Scope Boundary]]
+- [[mesh/governance/Non Goal]]
 
 ## Bridge corridor
 - [[mesh/quality/Boundary Validation]]

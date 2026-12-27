@@ -11,7 +11,7 @@ A value hypothesis states why a proposed capability is expected to improve an ou
 ## Local neighborhood
 - [[mesh/product/Product Engineering System]]
 - [[mesh/product/Problem Statement]]
-- [[mesh/product/User Outcome]]
+- [[mesh/delivery/User Outcome]]
 - [[mesh/product/Scope Tradeoff]]
 - [[mesh/product/Acceptance Model]]
 

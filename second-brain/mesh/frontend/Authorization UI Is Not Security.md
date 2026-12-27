@@ -12,7 +12,7 @@ Hiding a button, route, menu, or field improves user experience but does not enf
 - [[mesh/frontend/Frontend Engineering System]]
 - [[mesh/frontend/Client Trust Boundary]]
 - [[mesh/frontend/Session UX]]
-- [[mesh/frontend/Sensitive Data Exposure]]
+- [[mesh/vulnerability/Sensitive Data Exposure]]
 - [[mesh/frontend/State Ownership]]
 
 ## Bridge corridor

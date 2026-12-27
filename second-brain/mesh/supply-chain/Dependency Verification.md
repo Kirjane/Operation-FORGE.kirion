@@ -47,7 +47,7 @@ Verification that covers only direct dependencies covers a small fraction of the
 - [[mesh/supply-chain/Artifact Signing]]
 - [[mesh/supply-chain/Release Attestation]]
 - [[mesh/supply-chain/SBOM]]
-- [[mesh/supply-chain/Build Reproducibility]]
+- [[mesh/cicd/Build Reproducibility]]
 - [[mesh/supply-chain/Maintainer Risk]]
 
 ## Bridge corridor

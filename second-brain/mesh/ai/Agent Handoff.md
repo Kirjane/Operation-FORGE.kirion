@@ -15,7 +15,7 @@ An agent handoff preserves anchor, scope, changed surfaces, evidence, failures, 
 - [[mesh/ai/Tool Separation]]
 - [[mesh/ai/Repo Reanchor]]
 - [[registries/HANDOFF_INDEX]]
-- [[templates/HANDOFF]]
+- `../templates/` (HANDOFF)
 - [[lane-automation/08_HANDOFF_AUTOWRITE_PROTOCOL]]
 - DELIVERY_PLANNING_HUB
 

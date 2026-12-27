@@ -13,7 +13,7 @@ Secrets should not enter model context merely because a tool can access them. Cr
 - [[mesh/ai/Context Boundary]]
 - [[mesh/ai/Memory Authority]]
 - [[mesh/ai/Tool Permission Model]]
-- [[mesh/ai/Prompt Injection Boundary]]
+- [[mesh/security/Prompt Injection Boundary]]
 
 ## Bridge corridor
 - [[mesh/security/Secret Handling]]

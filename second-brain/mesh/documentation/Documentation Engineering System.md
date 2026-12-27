@@ -10,8 +10,8 @@ Documentation engineering preserves architecture, authority, decisions, operatio
 
 ## Local neighborhood
 - [[mesh/documentation/System Context Document]]
-- [[mesh/documentation/Architecture Decision Record]]
-- [[mesh/documentation/Operational Runbook]]
+- [[mesh/architecture/Architecture Decision Record]]
+- [[mesh/reliability/Operational Runbook]]
 - [[mesh/documentation/Handoff Packet]]
 - [[mesh/documentation/Documentation Freshness]]
 - [[mesh/documentation/Source of Truth Rule]]

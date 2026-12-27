@@ -8,6 +8,6 @@ tags: [concept/offline-first]
 
 Local operation is a first-class product mode when the product must remain useful without a mandatory network or paid cloud dependency.
 
-Repo anchor: [[products/salryn/SALRYN_OFFLINE_FIRST_DOCTRINE]]
+Repo anchor: `../examples/empirical/` (SALRYN_OFFLINE_FIRST_DOCTRINE, non-authoritative)
 
-Related: [[atlas/projects/SALRYN]] · [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/DATABASE_AUTHORITY]] · [[atlas/concepts/BACKUP_RESTORE]]
+Related: `../examples/empirical/` (SALRYN, non-authoritative) · [[atlas/capabilities/DATA_ARCHITECTURE]] · [[atlas/concepts/DATABASE_AUTHORITY]] · [[atlas/concepts/BACKUP_RESTORE]]

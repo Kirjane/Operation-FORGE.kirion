@@ -8,4 +8,4 @@ tags: [concept/architecture]
 
 Prefer explicit domain boundaries and a coherent deployable system before introducing distributed complexity.
 
-Related: [[atlas/capabilities/APPLICATION_ENGINEERING]] · [[atlas/projects/TALIBON]] · [[atlas/projects/HR_PAYROLL]] · [[atlas/projects/PIGSTEP]] · [[atlas/concepts/WORKFLOW_ENGINES]]
+Related: [[atlas/capabilities/APPLICATION_ENGINEERING]] · `../examples/empirical/` (TALIBON, non-authoritative) · [[atlas/projects/HR_PAYROLL]] · [[atlas/projects/PIGSTEP]] · [[atlas/concepts/WORKFLOW_ENGINES]]

@@ -42,9 +42,9 @@ The Obsidian graph is a projection for human editing. It is not machine authorit
 
 Point-in-time audits. They describe the graph as it was when they ran and are not current claims.
 
-- [[reports/NATIVE_GRAPH_AUDIT]]
-- [[reports/NATIVE_GRAPH_REFINEMENT]]
-- [[reports/NATIVE_GRAPH_SURGERY]]
+- `brain_health.py` (NATIVE_GRAPH_AUDIT)
+- `brain_health.py` (NATIVE_GRAPH_REFINEMENT)
+- `brain_health.py` (NATIVE_GRAPH_SURGERY)
 
 ## Parent
 

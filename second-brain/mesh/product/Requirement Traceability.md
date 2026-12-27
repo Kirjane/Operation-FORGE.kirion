@@ -13,7 +13,7 @@ Requirement traceability connects a requested outcome to approved scope, archite
 - [[mesh/product/Functional Requirement]]
 - [[mesh/product/Nonfunctional Requirement]]
 - [[mesh/product/Acceptance Model]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 
 ## Bridge corridor
 - [[mesh/testing/Release Evidence]]

@@ -10,7 +10,7 @@ System/developer policy, user intent, retrieved content, code, logs, and externa
 
 ## Local neighborhood
 - [[mesh/ai/AI Engineering System]]
-- [[mesh/ai/Prompt Injection Boundary]]
+- [[mesh/security/Prompt Injection Boundary]]
 - [[mesh/ai/Context Provenance]]
 - [[mesh/ai/Untrusted Tool Output]]
 - [[mesh/ai/Context Boundary]]

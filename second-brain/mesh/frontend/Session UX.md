@@ -12,7 +12,7 @@ Session UX handles expiry, reauthentication, privilege change, MFA challenges, l
 - [[mesh/frontend/Frontend Engineering System]]
 - [[mesh/frontend/API Error Mapping]]
 - [[mesh/frontend/Authorization UI Is Not Security]]
-- [[mesh/frontend/Sensitive Data Exposure]]
+- [[mesh/vulnerability/Sensitive Data Exposure]]
 - [[mesh/frontend/Error Feedback]]
 
 ## Bridge corridor

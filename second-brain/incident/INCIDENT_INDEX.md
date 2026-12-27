@@ -9,7 +9,7 @@ graph_nonvisual_relations:
 ---
 # Incident Index
 
-Individual incidents use [[templates-v2/INCIDENT_FULL]] or [[templates-v2/INCIDENT_QUICK]].
+Individual incidents use `../templates/` (INCIDENT_FULL) or `../templates/` (INCIDENT_QUICK).
 
 Views should include:
 - active incidents

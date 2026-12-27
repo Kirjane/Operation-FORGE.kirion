@@ -16,5 +16,5 @@ A change order evaluates a requested deviation against the scope baseline and st
 - [[mesh/commercial/Acceptance and Payment]]
 
 ## Bridge corridor
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 - [[mesh/governance/Change Trigger]]

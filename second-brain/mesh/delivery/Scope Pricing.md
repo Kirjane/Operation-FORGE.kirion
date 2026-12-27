@@ -16,5 +16,5 @@ Scope pricing maps owned outcomes and complexity to price without pretending eve
 - [[mesh/delivery/Delivery Risk Premium]]
 
 ## Bridge corridor
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/quality/Complexity Budget]]

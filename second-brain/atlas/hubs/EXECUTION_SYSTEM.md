@@ -24,20 +24,20 @@ Approved work moves through bounded autonomous lanes. This hub connects lane def
 - [[lane-automation/11_DONE_MEANS_DONE]]
 
 ## Execution checklists
-- [[checklists/AUTONOMOUS_LANE_CHECKLIST]]
-- [[checklists/MANUAL_QA_CHECKLIST]]
-- [[checklists/COST_FREE_SCAN_CHECKLIST]]
-- [[checklists/NEW_PROJECT_INTAKE_CHECKLIST]]
-- [[checklists/PHASE0_PARENT_STUDY_CHECKLIST]]
+- `../checklists/` (AUTONOMOUS_LANE_CHECKLIST)
+- `../checklists/` (MANUAL_QA_CHECKLIST)
+- `../checklists/` (COST_FREE_SCAN_CHECKLIST)
+- `../checklists/` (NEW_PROJECT_INTAKE_CHECKLIST)
+- `../checklists/` (PHASE0_PARENT_STUDY_CHECKLIST)
 
 ## Handoff / report surfaces
-- [[templates/HANDOFF]]
-- [[templates/IMPLEMENTATION_REPORT]]
-- [[templates/VERIFICATION_REPORT]]
-- [[templates/BLOCKED_REPORT]]
-- [[templates/PHASE_PLAN]]
-- [[templates/GO_NO_GO]]
-- [[templates/PROJECT_CONSTITUTION]]
+- `../templates/` (HANDOFF)
+- `../templates/` (IMPLEMENTATION_REPORT)
+- `../templates/` (VERIFICATION_REPORT)
+- `../templates/` (BLOCKED_REPORT)
+- `../templates/` (PHASE_PLAN)
+- `../templates/` (GO_NO_GO)
+- `../templates/` (PROJECT_CONSTITUTION)
 
 ## Related
 - [[atlas/hubs/VERIFICATION_SYSTEM]]

@@ -43,7 +43,7 @@ The brain and its agents are allowed—and expected—to identify when Project S
 
 - [[cognitive-os/02_ADAPTIVE_RIGOR]]
 - [[atlas/concepts/AI_GOVERNANCE]]
-- [[project-factory/02_FEATURE_STACKING_GUARD]]
+- `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD)
 
 ## Graph neighborhood
 

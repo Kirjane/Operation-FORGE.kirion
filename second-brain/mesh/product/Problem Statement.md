@@ -10,7 +10,7 @@ A problem statement describes the current undesirable condition, affected actors
 
 ## Local neighborhood
 - [[mesh/product/Product Engineering System]]
-- [[mesh/product/User Outcome]]
+- [[mesh/delivery/User Outcome]]
 - [[mesh/product/Stakeholder Map]]
 - [[mesh/product/Value Hypothesis]]
 - [[mesh/product/Workflow Model]]

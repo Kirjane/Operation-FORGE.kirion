@@ -17,4 +17,4 @@ Configuration drift is the divergence between intended, reviewed configuration a
 
 ## Bridge corridor
 - [[mesh/deployment/Configuration Separation]]
-- [[mesh/governance/Drift Detection]]
+- [[mesh/cloud/Drift Detection]]

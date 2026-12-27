@@ -16,5 +16,5 @@ A change request records work that crosses the approved scope boundary. It ident
 - [[mesh/delivery/Maintenance Boundary]]
 
 ## Bridge corridor
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/governance/Change Trigger]]

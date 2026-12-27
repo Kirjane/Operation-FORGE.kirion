@@ -17,7 +17,7 @@ Planning converts an ambiguous request into an executable engineering boundary. 
 
 ## Local neighborhood
 - [[mesh/planning/Problem Framing]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/planning/Constraint Model]]
 - [[mesh/planning/Assumption Register]]
 - [[mesh/planning/Acceptance Criteria]]

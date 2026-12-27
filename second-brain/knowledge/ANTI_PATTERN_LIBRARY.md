@@ -31,7 +31,7 @@ Seed examples:
 - architecture-by-vendor
 - adding distributed systems before a demonstrated need
 
-Related: 08_ANTI_BUREAUCRACY · [[evals/ui-without-backend-eval]] · [[evals/feature-stacking-eval]]
+Related: 08_ANTI_BUREAUCRACY · `../evals/` (ui-without-backend-eval) · `../evals/` (feature-stacking-eval)
 
 ## Graph neighborhood
 

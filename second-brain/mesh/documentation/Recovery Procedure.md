@@ -10,7 +10,7 @@ A recovery procedure identifies prerequisites, backup or artifact source, author
 
 ## Local neighborhood
 - [[mesh/documentation/Documentation Engineering System]]
-- [[mesh/documentation/Operational Runbook]]
+- [[mesh/reliability/Operational Runbook]]
 - [[mesh/documentation/Troubleshooting Guide]]
 - [[mesh/documentation/Support Playbook]]
 - [[mesh/documentation/Known Limitations]]

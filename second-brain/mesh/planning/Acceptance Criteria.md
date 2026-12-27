@@ -10,7 +10,7 @@ Acceptance criteria translate desired outcomes into observable conditions that c
 
 ## Local neighborhood
 - [[mesh/planning/Planning System]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/planning/Requirement Quality]]
 - [[mesh/planning/Phase Boundary]]
 - [[mesh/planning/Delivery Sequencing]]

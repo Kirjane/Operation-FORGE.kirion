@@ -36,7 +36,7 @@ For authority, permission, transaction, and failure-handling claims, verify both
 - environment/topology changes
 - contradictory runtime behavior
 
-Related: 06_CERTAINTY_AND_EVIDENCE · [[templates-v2/VERIFICATION]] · [[assurance/RELEASE_GATE_MODEL]]
+Related: 06_CERTAINTY_AND_EVIDENCE · `../templates/` (VERIFICATION) · [[assurance/RELEASE_GATE_MODEL]]
 
 ## Graph neighborhood
 

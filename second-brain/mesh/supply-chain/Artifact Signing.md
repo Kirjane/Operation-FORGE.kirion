@@ -13,7 +13,7 @@ Artifact signing binds an artifact digest to an authorized identity so consumers
 - [[mesh/supply-chain/Build Provenance]]
 - [[mesh/supply-chain/Release Attestation]]
 - [[mesh/supply-chain/CI Trust Boundary]]
-- [[mesh/supply-chain/Build Reproducibility]]
+- [[mesh/cicd/Build Reproducibility]]
 
 ## Bridge corridor
 - [[mesh/deployment/Build Artifact]]

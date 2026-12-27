@@ -13,7 +13,7 @@ A stakeholder map identifies users, operators, approvers, data owners, administr
 - [[mesh/product/Problem Statement]]
 - [[mesh/product/Business Rule]]
 - [[mesh/product/Workflow Model]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 
 ## Bridge corridor
 - [[mesh/security/Actor Model]]

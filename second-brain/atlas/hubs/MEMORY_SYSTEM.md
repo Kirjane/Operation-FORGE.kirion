@@ -22,9 +22,9 @@ Durable memory is written, attributable and subordinate to repository truth.
 - [[registries/HANDOFF_INDEX]]
 
 ## Handoff surfaces
-- [[templates/HANDOFF]]
-- [[templates/IMPLEMENTATION_REPORT]]
-- [[templates/VERIFICATION_REPORT]]
+- `../templates/` (HANDOFF)
+- `../templates/` (IMPLEMENTATION_REPORT)
+- `../templates/` (VERIFICATION_REPORT)
 - [[lane-automation/08_HANDOFF_AUTOWRITE_PROTOCOL]]
 - [[lane-automation/04_REPO_TRUTH_REANCHOR_PROTOCOL]]
 

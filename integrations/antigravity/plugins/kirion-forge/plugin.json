@@ -1,0 +1,15 @@
+{
+  "name": "kirion-forge",
+  "displayName": "KIRION Forge (Supervised v1.0.0)",
+  "version": "1.0.0",
+  "description": "Lean native Antigravity plugin for Operation FORGE.kirion: dual-host PreToolUse safety guard, thin constitutional rules pointer, and 5 core Kirion personas (Maintainer, Lucien, Jane, Iris, Nox). All 32 skills live flat in .agents/skills/.",
+  "author": "Engineer Kirch (Kirjane)",
+  "homepage": "https://github.com/Kirjane/Operation-FORGE.kirion",
+  "repository": "https://github.com/Kirjane/Operation-FORGE.kirion",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Route this engineering task through protocols/project-inception.md and verify exact Git authority.",
+    "Run python tools/forge_cli.py check-diff and verify-evidence before independent Nox review.",
+    "Perform a fresh-context read-only Nox adversarial review at the exact frozen commit SHA."
+  ]
+}

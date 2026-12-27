@@ -12,13 +12,13 @@ The capability map is organized around one operating loop:
 **Plan → Design → Build → Secure → Deploy → Operate → Improve**
 
 ## Plan
-- [[project-factory/00_PROJECT_INTAKE_PROTOCOL]]
-- [[project-factory/01_HYPOTHESIS_ENGINE]]
-- [[project-factory/07_APPROVAL_GATE_PROTOCOL]]
+- `../protocols/project-inception.md` (00_PROJECT_INTAKE_PROTOCOL)
+- `../protocols/project-inception.md` (01_HYPOTHESIS_ENGINE)
+- `../protocols/project-inception.md` (07_APPROVAL_GATE_PROTOCOL)
 
 ## Design
-- [[project-factory/05_PHASE_GENERATION_PROTOCOL]]
-- [[project-factory/06_IMPLEMENTATION_SURFACE_MAP]]
+- `../protocols/project-inception.md` (05_PHASE_GENERATION_PROTOCOL)
+- `../protocols/project-inception.md` (06_IMPLEMENTATION_SURFACE_MAP)
 - [[atlas/concepts/MODULAR_MONOLITH]]
 - [[atlas/concepts/WORKFLOW_ENGINES]]
 

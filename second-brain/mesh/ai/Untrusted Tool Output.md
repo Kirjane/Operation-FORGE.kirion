@@ -10,7 +10,7 @@ Tool output may contain attacker-controlled text, malformed structure, stale sta
 
 ## Local neighborhood
 - [[mesh/ai/AI Engineering System]]
-- [[mesh/ai/Prompt Injection Boundary]]
+- [[mesh/security/Prompt Injection Boundary]]
 - [[mesh/ai/Tool Permission Model]]
 - [[mesh/ai/Tool Output Verification]]
 - [[mesh/ai/Context Boundary]]

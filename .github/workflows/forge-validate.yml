@@ -5,33 +5,67 @@ on:
   push:
     branches:
       - main
-      - "KIRCH-*"
-      - "*candidate*"
-      - "*integration*"
+      - "release/*"
+      - "feat/*"
+      - "fix/*"
 
 permissions:
   contents: read
 
 jobs:
-  validate:
+  forge-core-gate:
+    name: Forge Core Gate (Governance, Skills, Guard, CLI, Node Harness & MCP)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
-      - name: Repository structure
-        run: python tools/forge_check.py repo
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Schemas
-        run: python tools/forge_check.py schemas
+      - name: Install pinned MCP dependencies (zero lifecycle scripts)
+        working-directory: second-brain/tools/harness/mcp
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Internal links
-        run: python tools/forge_check.py links
+      - name: Run strict integrated Forge Core entity validation
+        run: python tools/entity_check.py --ci
 
-      - name: Nest report
-        run: python tools/forge_check.py nest
+  wiki-hygiene:
+    name: Second Brain Obsidian Wiki Hygiene (second-brain/**)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changes under second-brain/
+        id: changed
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if git diff --name-only "${{ github.event.pull_request.base.sha }}..${{ github.sha }}" -- second-brain/ | grep -q .; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.changed.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify deduplicated Obsidian vault graph (fail-closed)
+        if: steps.changed.outputs.run == 'true'
+        run: python second-brain/tools/brain_health.py --check

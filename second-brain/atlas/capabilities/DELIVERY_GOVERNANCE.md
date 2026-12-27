@@ -13,10 +13,10 @@ Governance controls momentum without collapsing planning, implementation, audit 
 - [[atlas/hubs/DELIVERY_LIFECYCLE]]
 
 ## Intake and scope
-- [[project-factory/00_PROJECT_INTAKE_PROTOCOL]]
-- [[project-factory/02_FEATURE_STACKING_GUARD]]
-- [[project-factory/07_APPROVAL_GATE_PROTOCOL]]
-- [[project-factory/09_SCOPE_PARKING_PROTOCOL]]
+- `../protocols/project-inception.md` (00_PROJECT_INTAKE_PROTOCOL)
+- `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD)
+- `../protocols/project-inception.md` (07_APPROVAL_GATE_PROTOCOL)
+- `../protocols/project-inception.md` (09_SCOPE_PARKING_PROTOCOL)
 
 ## Execution
 - [[atlas/hubs/EXECUTION_SYSTEM]]

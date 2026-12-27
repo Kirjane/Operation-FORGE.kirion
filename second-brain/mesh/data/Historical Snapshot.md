@@ -21,7 +21,7 @@ A historical snapshot preserves facts needed to explain a finalized event even w
 - [[mesh/data/Data Retention]]
 - [[mesh/data/Schema Evolution]]
 - [[atlas/concepts/IMMUTABLE_SNAPSHOTS]]
-- [[products/salryn/SALRYN_RECEIPT_SNAPSHOT_DOCTRINE]]
+- `../examples/empirical/` (SALRYN_RECEIPT_SNAPSHOT_DOCTRINE, non-authoritative)
 - Backup Strategy
 
 ## Graph neighborhood

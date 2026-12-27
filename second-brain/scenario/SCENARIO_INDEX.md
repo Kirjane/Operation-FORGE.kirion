@@ -9,7 +9,7 @@ graph_nonvisual_relations:
 ---
 # Scenario Index
 
-Individual scenarios use [[templates-v2/SCENARIO_FULL]] or [[templates-v2/SCENARIO_QUICK]].
+Individual scenarios use `../templates/` (SCENARIO_FULL) or `../templates/` (SCENARIO_QUICK).
 
 Useful views:
 - scenarios by project

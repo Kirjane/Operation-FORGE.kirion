@@ -50,7 +50,7 @@ An agent may summarize competing claims. It may not silently merge them into a t
 - [[truth/TRUTH_LEDGER]]
 - 05_AUTHORITY_AND_TRUTH
 - 06_CERTAINTY_AND_EVIDENCE
-- [[templates-v2/CONFLICT]]
+- `../templates/` (CONFLICT)
 
 ## Graph neighborhood
 

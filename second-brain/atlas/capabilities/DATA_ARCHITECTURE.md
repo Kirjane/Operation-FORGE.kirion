@@ -17,11 +17,11 @@ The recurring system concern is not merely database choice. It is **authority, m
 - [[atlas/concepts/AUDITABILITY]]
 
 ## Repo-backed Salryn anchors
-- [[products/salryn/SALRYN_INVENTORY_MOVEMENT_DOCTRINE]]
-- [[products/salryn/SALRYN_RECEIPT_SNAPSHOT_DOCTRINE]]
-- [[products/salryn/SALRYN_OFFLINE_FIRST_DOCTRINE]]
+- `../examples/empirical/` (SALRYN_INVENTORY_MOVEMENT_DOCTRINE, non-authoritative)
+- `../examples/empirical/` (SALRYN_RECEIPT_SNAPSHOT_DOCTRINE, non-authoritative)
+- `../examples/empirical/` (SALRYN_OFFLINE_FIRST_DOCTRINE, non-authoritative)
 
 ## Projects
-- [[atlas/projects/SALRYN]]
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
+- `../examples/empirical/` (TALIBON, non-authoritative)
 - [[atlas/projects/HR_PAYROLL]]

@@ -18,7 +18,7 @@ A frame should be strong enough that two engineers can disagree about implementa
 
 ## Local neighborhood
 - [[mesh/planning/Planning System]]
-- [[mesh/planning/Scope Boundary]]
+- [[mesh/governance/Scope Boundary]]
 - [[mesh/planning/Constraint Model]]
 - [[mesh/planning/Assumption Register]]
 - [[mesh/architecture/Problem Boundary]]

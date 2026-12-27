@@ -1,78 +1,39 @@
-# KIRION Forge
+# Operation FORGE.kirion (`v1.0.0-supervised`)
 
-**Remember durably. Build aggressively. Promote deliberately.**
+**Operation FORGE.kirion** is a unified, host-agnostic engineering operating system combining **KIRION Forge** (write-path governance, flat 32-skill Arsenal, Frontend Engineering Standard, mechanical diff/evidence gates, and dual-host `forge_guard.py`) with **Project Second Brain** (read-path Git-only cognition harness, 7-tool MCP server, ephemeral read-time Git staleness recall, and single Obsidian knowledge workbench).
 
-KIRION Forge is a maintainer-governed, durable-memory, sandbox-first engineering operating system for coordinating AI-assisted software development through bounded authority, exact-state anchoring, structured handoffs, evidence-gated promotion, controlled integration, and recoverable execution.
+> **Quick Start:** Open [00_START_HERE/README.md](00_START_HERE/README.md) for copy-paste launchers across **Antigravity, ChatGPT, Codex, and Claude Code**.
 
-> **Agents are ephemeral. Authority is explicit. Evidence is durable. Memory belongs to the project.**
+---
 
-## START HERE — COPY / PASTE BOOTSTRAP
+## How Everything Fits Together (5-Layer Unified Architecture)
 
-If you are here to actually use Forge, do **not** begin by reading this repository from top to bottom.
+| Layer | Canonical Owner | What It Does |
+| :--- | :--- | :--- |
+| **L0 — Constitution** | [AGENTS.md](AGENTS.md), [SYSTEM_BOUNDARY.md](SYSTEM_BOUNDARY.md), [EVIDENCE_CROSSWALK.md](EVIDENCE_CROSSWALK.md), [roles/](roles/) | Single-source laws, 5 formal authority roles (`Maintainer`, `Code Writer`, `Integration Writer`, `Reviewer`, `Acceptance Agent`), and `E0`–`E7` honesty discipline. |
+| **L1 — Intake & Cognition** | [protocols/project-inception.md](protocols/project-inception.md) + `second-brain/tools/harness/` (Node.js, Git-only) | Single intake router (`Origin × Work Mode × Risk`), graduated PIO consequence floors, 16–32 KB obligation-locked compaction, prompt-injection/secret scanning, and 7-tool MCP + CLI parity. |
+| **L2 — Craft & Overlays** | [.agents/skills/](.agents/skills/) (32 flat slugs + `catalog.json`), [standards/frontend/](standards/frontend/), [profiles/](profiles/) | Host-agnostic skills, Lucien Frontend E1–E2 standard, stack profiles, 5 Kirion delivery persona overlays (`Maintainer`, `Lucien`, `Jane`, `Iris`, `Nox`), and firewalled [examples/empirical/](examples/empirical/). |
+| **L3 — Guarded Execution** | [BOOTSTRAP.md](BOOTSTRAP.md), [BOOTSTRAP_CHATGPT.md](BOOTSTRAP_CHATGPT.md), [BOOTSTRAP_CODEX.md](BOOTSTRAP_CODEX.md), `integrations/antigravity/plugins/kirion-forge/`, `tools/forge_cli.py` | Dual-host `PreToolUse` `forge_guard.py` (Antigravity + Claude Code), stdlib Git/diff/evidence/plugin CLI, shared [security/secret-patterns.json](security/secret-patterns.json). |
+| **L4 — Verification & Memory** | [checklists/](checklists/), [evals/](evals/), per-project `.forge/*.md`, and [second-brain/](second-brain/) Obsidian vault | Mechanical P0 gates (UI desktop+mobile screenshots, anti-stale-test diffs, persistent-DB upgrade proof), strictly read-only frozen-SHA `Nox` review, plain Git `.forge/*.md` memory with read-time `VERIFIED → STALE` decay. |
 
-Go directly to:
+---
 
-**[`00_START_HERE/`](00_START_HERE/README.md)**
+## Risk-Proportional Daily Golden Path
 
-The folder contains copy-paste launchers for:
+- **`LOW`** *(small reversible fix, zero consequence floors)*: `AGENTS.md` + live `forge_guard.py` + exact 40-char SHA + real test output. Zero extra ceremony.
+- **`MEDIUM`** *(bounded feature / UI slice)*: 5-line PIO scope & oracle block + 2–4 applicable skills from `.agents/skills/` (+ `standards/frontend/` if UI) + `tools/forge_cli.py check-diff` & `verify-evidence` + fresh-context `Nox` review + `Maintainer` lesson-or-`NO_LESSON_EXTRACTED` closeout.
+- **`HIGH` / `CRITICAL`** *(money, auth, migrations, persistent deploys, multi-surface)*: Second Brain `intake` + `bootstrap` (`<=32 KB`, MCP or `node second-brain/tools/harness/cli.js`) + all `required_skills` from matched `profiles/*.json` + `Lucien` PIO Socratic discovery / ADR + Bounded Test Writer (`tests/**` lease via `forge_cli.py check-diff`) + UI/Persistent-Deploy/Anti-Stale-Test proof + read-only `Nox` review + Engineer merge + `.forge/*.md` update.
 
-- Maintainer / first project bootstrap;
-- Code Writer;
-- Integration Writer.
+---
 
-Attach or provide access to KIRION Forge plus the target project, paste the appropriate launcher into a fresh AI conversation, and let the agent progressively load the canonical repository sources.
-
-The launcher is the first-line handoff surface. The repository remains the durable source of authority, doctrine, memory, evidence rules, and protocols.
-
-## Status
-
-KIRION Forge is in **Genesis** and remains declared **NEST-2 — Governed (Genesis)** until the Maintainer independently accepts and promotes evidence for a later maturity.
-
-The repository history is part of the reference implementation: coherent construction waves, explicit authority boundaries, reviewable commits, durable memory, evidence-based acceptance, and deliberate promotion are design requirements rather than documentation-only claims.
-
-## Core operating rule
-
-> **Move fast inside the sandbox. Move carefully across authority boundaries.**
-
-Forge is not a prompt collection or a monolithic autonomous developer. It is an engineering control system around capable agents. It separates project memory, authority, implementation, validation, integration, acceptance, and promotion so a worker can move quickly without silently becoming the source of truth.
-
-## Operational architecture
-
-Start with [BOOTSTRAP.md](BOOTSTRAP.md), then load only the subsystem needed for the active role:
-
-- [Decision Surface Compression](doctrine/decision-surface-compression.md)
-- [Memory](memory/README.md)
-- [Git governance](git/README.md)
-- [Testing and evidence](testing/README.md)
-- [Sandbox recovery](sandbox/README.md)
-- [Security and instruction trust](security/README.md)
-- [Parallel work](parallel/README.md)
-- [State machines](state-machine/README.md)
-- [Checklists](checklists/README.md)
-- [Schemas](schemas/README.md)
-- [Tools](tools/README.md)
-
-Run structural conformance with:
+## Validation
 
 ```bash
-python tools/forge_check.py repo
-python tools/forge_check.py schemas
-python tools/forge_check.py links
-python tools/forge_check.py nest
+# Full core entity check (Forge structure, schemas, links, flat 32 skills, hygiene, plugin, forge_guard bypasses, Node harness & MCP)
+python tools/entity_check.py --ci
+
+# Single Obsidian vault graph health
+python second-brain/tools/brain_health.py --check
 ```
 
-## Decision Surface Compression
-
-Forge gains execution efficiency by moving repeatable project-wide reasoning into explicit authority, accepted architecture, durable memory, bounded handoffs, selected validation, evidence requirements, and controlled promotion. It does **not** eliminate writer reasoning. Writers retain local judgment for contradictions, unsafe instructions, stale assumptions, defects, implementation details, and evidence interpretation.
-
-## Genesis restriction
-
-Do not infer self-hosting maturity from the presence of self-hosting documentation or tooling. NEST-4 requires demonstrated operation and independent acceptance.
-
-## Boundary with Project Second Brain
-
-Forge governs mutation and acceptance; it does not classify tasks, route knowledge, or compile context. A companion cognition system, Project Second Brain, owns that side and hands off into Forge. If both are present, [SYSTEM_BOUNDARY.md](SYSTEM_BOUNDARY.md) states which system owns which decision, and [EVIDENCE_CROSSWALK.md](EVIDENCE_CROSSWALK.md) is the normative mapping between Forge's `E0`–`E7` ladder and the harness's evidence vocabulary. Forge is complete and usable without Second Brain present; see the boundary document for what that configuration loses.
-
-## Operation FORGE.kirion entity
-
-This repository is the integrated Forge entity. KIRION Forge remains the canonical engineering authority at the repository root; Project Second Brain is embedded at `second-brain/` as the cognition and harness component. See `ENTITY.md` and `ENTITY_MANIFEST.json`. Validate the integrated state with `python tools/entity_check.py`.
+Legacy convergence-era experimental/fixture code from `86238cd6eb86aafa9477535014fab3e46a5573c7` is preserved read-only on Git tag `archive/convergence-2026-12`.

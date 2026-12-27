@@ -11,7 +11,7 @@ Build provenance records what source, build process, platform, dependencies, and
 ## Local neighborhood
 - [[mesh/supply-chain/Supply Chain Security System]]
 - [[mesh/supply-chain/SBOM]]
-- [[mesh/supply-chain/Build Reproducibility]]
+- [[mesh/cicd/Build Reproducibility]]
 - [[mesh/supply-chain/Artifact Signing]]
 - [[mesh/supply-chain/Release Attestation]]
 

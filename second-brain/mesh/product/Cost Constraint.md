@@ -13,7 +13,7 @@ Cost constraint records implementation budget, recurring infrastructure, licensi
 - [[mesh/product/Constraint Inventory]]
 - [[mesh/product/Scope Tradeoff]]
 - [[mesh/product/Service Level Requirement]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 
 ## Bridge corridor
 - [[mesh/delivery/Quote Construction]]

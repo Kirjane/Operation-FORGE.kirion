@@ -54,7 +54,7 @@ The atlas connects the original project-governance system, V2 planning/decision 
 - [[atlas/hubs/AI_TOOLCHAIN|AI Toolchain]]
 - [[atlas/hubs/MEMORY_SYSTEM|Memory System]]
 - [[atlas/hubs/VERIFICATION_SYSTEM|Verification System]]
-- [[atlas/hubs/SALRYN_SYSTEM|Salryn System]]
+- `../examples/empirical/` (Salryn System, non-authoritative)
 - [[atlas/hubs/DELIVERY_LIFECYCLE|Delivery Lifecycle]]
 
 ## Engineering capabilities
@@ -70,8 +70,8 @@ The atlas connects the original project-governance system, V2 planning/decision 
 ## Projects
 
 - [[atlas/projects/KIRJANE_LABS|Kirjane Labs]]
-- [[atlas/projects/SALRYN|Salryn]]
-- [[atlas/projects/TALIBON|Talibon]]
+- `../examples/empirical/` (Salryn, non-authoritative)
+- `../examples/empirical/` (Talibon, non-authoritative)
 - [[atlas/projects/SCORYN|Scoryn]]
 - [[atlas/projects/HR_PAYROLL|HR & Payroll]]
 - [[atlas/projects/ARJAM|Arjam]]

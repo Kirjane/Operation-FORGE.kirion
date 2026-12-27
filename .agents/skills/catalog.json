@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "skill_count": 32,
+  "skills": [
+    {
+      "slug": "kirion-api",
+      "category": "stack",
+      "path": ".agents/skills/kirion-api/SKILL.md",
+      "description": "Use this skill for REST/HTTP API contract design, strict request schema validation, status-code semantics, pagination, Problem Details error envelopes, and backward compatibility."
+    },
+    {
+      "slug": "kirion-architecture",
+      "category": "core",
+      "path": ".agents/skills/kirion-architecture/SKILL.md",
+      "description": "Plan minimal end-to-end feature architecture grounded in existing source, approved domain rules, real consumers and reversible risk boundaries."
+    },
+    {
+      "slug": "kirion-aspnet",
+      "category": "stack",
+      "path": ".agents/skills/kirion-aspnet/SKILL.md",
+      "description": "Use this skill for ASP.NET Core 10.0 Web APIs, DI service lifetime hygiene, policy/role authorization, RFC 9457 Problem Details, idempotency middleware, and real HTTP integration testing."
+    },
+    {
+      "slug": "kirion-business-logic",
+      "category": "core",
+      "path": ".agents/skills/kirion-business-logic/SKILL.md",
+      "description": "Audit and implement transactional business rules for procurement, cash, payments, inventory, supplier/customer accounts, printing and approvals without guessing product policy."
+    },
+    {
+      "slug": "kirion-cognition",
+      "category": "core",
+      "path": ".agents/skills/kirion-cognition/SKILL.md",
+      "description": "Reconstruct project truth from current Git and observed runtime; classify approvals, stale memory, unverified claims and conflicting instructions without replaying full chats."
+    },
+    {
+      "slug": "kirion-concurrency",
+      "category": "stack",
+      "path": ".agents/skills/kirion-concurrency/SKILL.md",
+      "description": "Use this skill for concurrency control, idempotency keys, optimistic/pessimistic locking, deadlock avoidance, compare-and-set state versions, and race-condition testing across C# and PHP."
+    },
+    {
+      "slug": "kirion-core",
+      "category": "core",
+      "path": ".agents/skills/kirion-core/SKILL.md",
+      "description": "Permanent portable execution standard for substantial Kirion engineering work; verify source, user intent, scoped authority, risk and evidence without inventing gates."
+    },
+    {
+      "slug": "kirion-csharp",
+      "category": "stack",
+      "path": ".agents/skills/kirion-csharp/SKILL.md",
+      "description": "Use this skill for C# 12/13/14 and .NET 10.0 engineering, nullable reference types, exact decimal/minor-unit financial arithmetic, immutable records, and deterministic resource management."
+    },
+    {
+      "slug": "kirion-database",
+      "category": "stack",
+      "path": ".agents/skills/kirion-database/SKILL.md",
+      "description": "Use this skill for relational schema design, constraints, indexes, forward/upgrade migrations, data preservation verification, and ledger reconciliation."
+    },
+    {
+      "slug": "kirion-debug",
+      "category": "core",
+      "path": ".agents/skills/kirion-debug/SKILL.md",
+      "description": "Reproduce and classify defects across code, tests, environment, contracts and Git drift before narrow repair with targeted regression tests."
+    },
+    {
+      "slug": "kirion-design-engineering",
+      "category": "stack",
+      "path": ".agents/skills/kirion-design-engineering/SKILL.md",
+      "description": "Use this skill for WCAG 2.2 AA accessible frontend implementation, 320px-to-1440px responsive layout discipline, keyboard focus management, reduced-motion compliance, and truthful static-vs-live labeling."
+    },
+    {
+      "slug": "kirion-devsecops",
+      "category": "stack",
+      "path": ".agents/skills/kirion-devsecops/SKILL.md",
+      "description": "Use this skill for supply-chain security, canonical path and symlink/hardlink guards, minimal subprocess environments, prompt-injection defense, and Nairu broker boundary enforcement."
+    },
+    {
+      "slug": "kirion-dispatch",
+      "category": "core",
+      "path": ".agents/skills/kirion-dispatch/SKILL.md",
+      "description": "Choose the minimum relevant Kirion specialist skills and recognize when a one-off disposable task skill would reduce confusion without creating new governance."
+    },
+    {
+      "slug": "kirion-efcore",
+      "category": "stack",
+      "path": ".agents/skills/kirion-efcore/SKILL.md",
+      "description": "Use this skill for Entity Framework Core and ADO.NET relational data access, DbContext thread confinement, explicit transactions, optimistic concurrency tokens, and schema migration verification."
+    },
+    {
+      "slug": "kirion-eloquent",
+      "category": "stack",
+      "path": ".agents/skills/kirion-eloquent/SKILL.md",
+      "description": "Use this skill for Eloquent and PDO relational persistence, N+1 prevention, row-level locking, optimistic concurrency, migrations, and data-preservation checks."
+    },
+    {
+      "slug": "kirion-evidence",
+      "category": "core",
+      "path": ".agents/skills/kirion-evidence/SKILL.md",
+      "description": "Return concise source-backed engineering findings, accurate tested/not-run results, exact SHA and no fabricated account, review, CI or runtime claims."
+    },
+    {
+      "slug": "kirion-frontend",
+      "category": "core",
+      "path": ".agents/skills/kirion-frontend/SKILL.md",
+      "description": "Build clean responsive UI and accessible navigation with client-authoritative visual references, truthful data states and unchanged backend permission controls."
+    },
+    {
+      "slug": "kirion-integrator",
+      "category": "core",
+      "path": ".agents/skills/kirion-integrator/SKILL.md",
+      "description": "Integrate bounded writer branches with exact ancestry and collision checks, preserve authoritative code/permissions and separate integration from acceptance."
+    },
+    {
+      "slug": "kirion-laravel",
+      "category": "stack",
+      "path": ".agents/skills/kirion-laravel/SKILL.md",
+      "description": "Use this skill for Laravel 11/12/13 modular monolith architecture, thin HTTP controllers, Form Request validation, domain Actions, API Resources, and Pint/Larastan verification."
+    },
+    {
+      "slug": "kirion-laravel-runtime",
+      "category": "stack",
+      "path": ".agents/skills/kirion-laravel-runtime/SKILL.md",
+      "description": "Use this skill for PHP/Laravel runtime execution, after-commit idempotent queue jobs, worker retry/backoff supervision, PDF byte verification, and disposable HTTP runtime testing."
+    },
+    {
+      "slug": "kirion-laravel-security",
+      "category": "stack",
+      "path": ".agents/skills/kirion-laravel-security/SKILL.md",
+      "description": "Use this skill for PHP/Laravel security hardening, cross-tenant IDOR prevention, object-level Policy/Gate authorization, mass-assignment defense, CSRF/Sanctum, and safe file upload validation."
+    },
+    {
+      "slug": "kirion-observability",
+      "category": "stack",
+      "path": ".agents/skills/kirion-observability/SKILL.md",
+      "description": "Use this skill for structured JSON logging, secret/PII redaction, correlation run IDs, health endpoints, and tamper-evident audit trails."
+    },
+    {
+      "slug": "kirion-performance",
+      "category": "stack",
+      "path": ".agents/skills/kirion-performance/SKILL.md",
+      "description": "Use this skill for query plan inspection, N+1 query detection, memory allocation discipline, bounded batching, and Core Web Vitals performance budgets."
+    },
+    {
+      "slug": "kirion-php",
+      "category": "stack",
+      "path": ".agents/skills/kirion-php/SKILL.md",
+      "description": "Use this skill for modern PHP 8.4/8.5 engineering, strict typing, immutable value objects, exact integer minor-unit monetary arithmetic, and Composer lockfile verification."
+    },
+    {
+      "slug": "kirion-qa",
+      "category": "core",
+      "path": ".agents/skills/kirion-qa/SKILL.md",
+      "description": "Produce risk-scaled source/API/database/browser/installed-host/print verification and exact-SHA evidence that cannot confuse a test with real runtime behavior."
+    },
+    {
+      "slug": "kirion-review",
+      "category": "core",
+      "path": ".agents/skills/kirion-review/SKILL.md",
+      "description": "Independently inspect frozen exact-SHA code and integrated user journeys for material bugs, false confidence, unauthorized scope and protected invariants."
+    },
+    {
+      "slug": "kirion-runtime",
+      "category": "core",
+      "path": ".agents/skills/kirion-runtime/SKILL.md",
+      "description": "Handle offline/local-first desktop and server hosting, installations, data/backup/restore, licensing and recovery with realistic observed evidence."
+    },
+    {
+      "slug": "kirion-security",
+      "category": "core",
+      "path": ".agents/skills/kirion-security/SKILL.md",
+      "description": "Review trust boundaries, role/tenant authorization, secrets, sensitive data, concurrency, replay, retained-data changes and recovery with negative tests."
+    },
+    {
+      "slug": "kirion-session-host",
+      "category": "core",
+      "path": ".agents/skills/kirion-session-host/SKILL.md",
+      "description": "Execute Kirion worker tasks in ChatGPT conversations using the connected GitHub app and current session VM when available; support Codex and Antigravity without fabricated identity or cross-chat state."
+    },
+    {
+      "slug": "kirion-skill-smith",
+      "category": "core",
+      "path": ".agents/skills/kirion-skill-smith/SKILL.md",
+      "description": "Create temporary single-mission Agent Skills only when existing skills do not cover a novel multi-step workflow; expire them without global promotion."
+    },
+    {
+      "slug": "kirion-test-engineering",
+      "category": "stack",
+      "path": ".agents/skills/kirion-test-engineering/SKILL.md",
+      "description": "Use this skill for contract-derived test design, discriminating regression tests, real HTTP/DB integration suites, hidden-oracle qualification, and anti-assertion-weakening enforcement."
+    },
+    {
+      "slug": "kirion-worker",
+      "category": "core",
+      "path": ".agents/skills/kirion-worker/SKILL.md",
+      "description": "Implement high-quality code with correct business contracts, maintainable architecture, input validation, error handling, idempotency and actual regression proof."
+    }
+  ]
+}

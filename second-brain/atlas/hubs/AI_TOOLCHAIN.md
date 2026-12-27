@@ -10,36 +10,36 @@ tags: [second-brain/hub, ai/toolchain]
 Each tool gets a bounded role. None may invent repository state or verification.
 
 ## ChatGPT — project factory, architecture, review, synthesis
-- [[chatgpt/PROJECT_INSTRUCTIONS]]
-- [[chatgpt/CHATGPT_PROJECT_FACTORY_MODE]]
-- [[chatgpt/CHATGPT_BLUNT_REVIEW_MODE]]
-- [[chatgpt/CHATGPT_REVIEWER_MODE]]
-- [[chatgpt/CHATGPT_CODE_AUTHOR_MODE]]
-- [[chatgpt/CHATGPT_HANDOFF_MODE]]
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CHATGPT.md`
+- `../BOOTSTRAP_CHATGPT.md`
 
 ## Codex — repo-backed implementation and repair
-- [[codex/AGENTS]]
-- [[codex/CODEX_REPO_STUDY_MODE]]
-- [[codex/CODEX_IMPLEMENTATION_MODE]]
-- [[codex/CODEX_GATE_VERIFICATION_MODE]]
-- [[codex/CODEX_LANE_HANDOFF_MODE]]
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
 
 ## Cursor — local navigation and bounded edits
-- [[cursor/rules/00-salryn-always]]
-- [[cursor/rules/01-project-factory]]
-- [[cursor/rules/02-no-feature-stacking]]
-- [[cursor/rules/03-cost-free-development]]
-- [[cursor/rules/04-salryn-parent-repo]]
-- [[cursor/rules/05-no-fake-verification]]
-- [[cursor/rules/06-pos-inventory-receipts]]
-- [[cursor/commands/project-intake]]
-- [[cursor/commands/classify-feature]]
-- [[cursor/commands/study-parent-repo]]
-- [[cursor/commands/generate-phase-plan]]
-- [[cursor/commands/run-lane]]
-- [[cursor/commands/verify-gates]]
-- [[cursor/commands/recover-drift]]
-- [[cursor/commands/write-handoff]]
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
+- `../BOOTSTRAP_CODEX.md`
 
 ## Prompt packs
 - [[prompt-packs/CHATGPT_PROJECT_INTAKE_PROMPT]]

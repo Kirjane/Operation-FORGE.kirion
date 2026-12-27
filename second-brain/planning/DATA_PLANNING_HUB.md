@@ -33,7 +33,7 @@ Data planning centers on authority, mutation, history, portability, retention, a
 - Source of Truth
 - [[mesh/data/Authoritative Store]]
 - [[mesh/data/Mutation Boundary]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/data/Historical Snapshot]]
 - [[mesh/data/Data Retention]]
 - [[mesh/data/Data Portability]]
@@ -59,4 +59,4 @@ Data planning centers on authority, mutation, history, portability, retention, a
 - [[mesh/data/Historical Snapshot]]
 - [[mesh/data/Mutation Boundary]]
 - [[mesh/data/Schema Evolution]]
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]

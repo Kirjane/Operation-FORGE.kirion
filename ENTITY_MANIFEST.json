@@ -1,23 +1,49 @@
 {
   "entity_id": "operation-forge.kirion",
-  "entity_version": 1,
+  "entity_version": 2,
   "name": "Operation FORGE.kirion",
-  "control_plane": {
-    "component": "KIRION Forge",
-    "path": ".",
-    "authority": "canonical"
-  },
-  "cognition_plane": {
-    "component": "Project Second Brain",
-    "path": "second-brain",
-    "authority": "derived-for-cognition"
-  },
-  "shared_contracts": {
-    "SYSTEM_BOUNDARY.md": "99090228f0524b19f4c7c1d5a0964a225970c85d45c6a5956e4768a58a045049",
-    "EVIDENCE_CROSSWALK.md": "fa05c71bad3c185ea29b3413bb6b9ef9fa873549a720c0d033645b631f5222a8"
+  "repository": "Kirjane/Operation-FORGE.kirion",
+  "standalone_mirror_mode": false,
+  "canonical_contracts": [
+    "AGENTS.md",
+    "SYSTEM_BOUNDARY.md",
+    "EVIDENCE_CROSSWALK.md"
+  ],
+  "components": {
+    "forge": {
+      "path": ".",
+      "authority": "canonical",
+      "description": "Write-path governance, 5 formal authority roles, protocols, mechanical P0 checklists, forge_cli, and validators."
+    },
+    "skills": {
+      "path": ".agents/skills",
+      "catalog": ".agents/skills/catalog.json",
+      "description": "Flat cross-host Agent Skills tree (32 slugs) consumed natively by Antigravity, Codex, Claude Code, and ChatGPT."
+    },
+    "standards": {
+      "path": "standards",
+      "profiles": "profiles",
+      "description": "Normative engineering standards (Frontend E1-E2 standard) and cross-host stack/persona profiles."
+    },
+    "antigravity-plugin": {
+      "path": "integrations/antigravity/plugins/kirion-forge",
+      "description": "Lean native Antigravity plugin: dual-host PreToolUse forge_guard.py, thin rules pointer, and 5 core Kirion personas."
+    },
+    "second-brain": {
+      "path": "second-brain",
+      "authority": "derived-for-cognition",
+      "description": "Git-only Node.js cognition harness, 7-tool MCP server, ephemeral BM25 recall with Git staleness decay, and single Obsidian workbench."
+    },
+    "empirical-examples": {
+      "path": "examples/empirical",
+      "authority": "non-authoritative-reference",
+      "description": "Firewalled empirical product studies (Salryn, Talibon, playbooks); excluded from default context and recall."
+    }
   },
   "validation": {
-    "entrypoint": "python tools/entity_check.py"
+    "entrypoint": "python tools/entity_check.py",
+    "ci_entrypoint": "python tools/entity_check.py --ci",
+    "wiki_entrypoint": "python second-brain/tools/brain_health.py --check"
   },
-  "authority_invariant": "Cognition may require context/evidence but cannot grant mutation, acceptance, promotion, deployment, or other Forge authority."
+  "authority_invariant": "Cognition may classify, route, compact context, detect staleness, and require evidence, but cannot grant mutation, acceptance, promotion, deployment, or other Forge authority."
 }

@@ -28,7 +28,7 @@ flowchart TD
 
 `CURRENT_PHASE`, `NEXT_PHASE`, `PARKED`, `REJECTED`, `NEEDS_RESEARCH`, `NEEDS_DECISION`.
 
-Related: [[project-factory/02_FEATURE_STACKING_GUARD]] · [[project-factory/09_SCOPE_PARKING_PROTOCOL]] · [[decision-engine/DECISION_ENGINE]]
+Related: `../protocols/project-inception.md` (02_FEATURE_STACKING_GUARD) · `../protocols/project-inception.md` (09_SCOPE_PARKING_PROTOCOL) · [[decision-engine/DECISION_ENGINE]]
 
 ## Graph neighborhood
 

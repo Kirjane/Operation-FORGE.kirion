@@ -1,14 +1,10 @@
 {
   "harness": "PROJECT_SECOND_BRAIN_COGNITION_HARNESS",
-  "version": "1.1.0-alpha.1",
-  "protocol_version": 1,
-  "determinism_contract": "same task + same harness source tree + same config + same semantic provider snapshot => same classification, risk, route and context manifest",
+  "version": "2.0.0-supervised",
+  "protocol_version": 2,
+  "determinism_contract": "same task + same Git source tree + same config => same classification, graduated PIO risk, profile/lane route, and compacted context manifest",
   "semantic_provider": {
-    "preferred": "NOTION_SNAPSHOT",
-    "fallback": "GIT",
-    "control_plane": "harness/notion/control-plane.json",
-    "route_pack": "harness/notion/route-pack.json",
-    "snapshot_env": "PSB_NOTION_SNAPSHOT",
+    "preferred": "GIT",
     "provider_env": "PSB_SEMANTIC_PROVIDER"
   },
   "control_roots": [
@@ -18,61 +14,61 @@
   ],
   "context": {
     "default_link_depth": {
-      "LOW": 1,
+      "LOW": 0,
       "MEDIUM": 1,
-      "HIGH": 2,
-      "CRITICAL": 2
+      "HIGH": 1,
+      "CRITICAL": 1
     },
     "ignored_directories": [
       ".git",
       ".obsidian",
       ".harness",
       "archive",
-      "templates",
-      "templates-v2",
+      "examples/empirical",
       "node_modules",
       "generated",
       "reports"
     ],
     "max_documents_by_mode": {
-      "LOW": 72,
-      "MEDIUM": 84,
-      "HIGH": 136,
-      "CRITICAL": 256
+      "LOW": 16,
+      "MEDIUM": 32,
+      "HIGH": 48,
+      "CRITICAL": 64
     },
-    "max_documents_default": 48,
+    "max_documents_default": 24,
     "link_depth_by_seed": {
       "CONTROL_ROOT": {
-        "LOW": 1,
-        "MEDIUM": 1,
-        "HIGH": 1,
-        "CRITICAL": 2
-      },
-      "LANE": {
-        "LOW": 1,
+        "LOW": 0,
         "MEDIUM": 1,
         "HIGH": 1,
         "CRITICAL": 1
+      },
+      "LANE": {
+        "LOW": 0,
+        "MEDIUM": 0,
+        "HIGH": 0,
+        "CRITICAL": 0
       }
     },
-    "link_depth_rule": "Expansion depth is per seed kind, not per run. Control roots are few and authoritative, so they expand deeply. Lane seeds are numerous and each mesh note links to roughly seven neighbours, so uniform depth-2 expansion from lanes exceeded any document budget and truncated silently. Raising the budget only moves the ceiling; the depth is the cause. default_link_depth is retained as the fallback for seeds with no declared kind.",
     "max_bytes_by_mode": {
-      "LOW": 98304,
-      "MEDIUM": 114688,
-      "HIGH": 163840,
-      "CRITICAL": 393216
+      "LOW": 49152,
+      "MEDIUM": 98304,
+      "HIGH": 131072,
+      "CRITICAL": 163840
     },
-    "max_bytes_default": 163840,
-    "budget_rule": "FCI-M01 exposed previously silent graph omissions at CRITICAL/PRE_DELIVERY under the 262144-byte limit (200 documents loaded when the byte budget filled). The CRITICAL document/byte caps are provisionally raised for full-stage validation; never suppress truncated/omitted_optional or weaken CRITICAL blocking. Re-measure and tighten only with actual routed-context evidence."
+    "compacted_max_bytes_by_mode": {
+      "LOW": 16384,
+      "MEDIUM": 24576,
+      "HIGH": 32768,
+      "CRITICAL": 32768
+    },
+    "max_bytes_default": 98304,
+    "budget_rule": "Compiled context stays bounded to 16-32 KB via obligation-locked compaction (context-compactor.js); required seeds are protected and optional omissions are explicitly reported."
   },
   "fail_closed": {
     "missing_required_source": true,
     "ambiguous_task_classification": true,
     "missing_primary_journeys_for_build_tasks": true,
-    "failed_blocking_gate": true,
-    "missing_preferred_semantic_snapshot": true,
-    "semantic_snapshot_integrity_failure": true,
-    "semantic_source_drift": true,
-    "truncated_context_at_high_rigor": true
+    "failed_blocking_gate": true
   }
 }

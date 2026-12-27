@@ -12,7 +12,7 @@ Scope tradeoff evaluates which outcomes, risks, integrations, controls, and qual
 - [[mesh/product/Product Engineering System]]
 - [[mesh/product/Constraint Inventory]]
 - [[mesh/product/Value Hypothesis]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 - [[mesh/product/Cost Constraint]]
 
 ## Bridge corridor

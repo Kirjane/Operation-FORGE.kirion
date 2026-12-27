@@ -18,13 +18,13 @@ Security is modeled as server-enforced authority plus traceability, not a fronte
 - [[atlas/concepts/CI_RELEASE_GATES]]
 
 ## Repo-backed anchors
-- [[products/salryn/SALRYN_PERMISSION_DOCTRINE]]
-- [[products/salryn/SALRYN_PROTECTED_REFS]]
-- [[evals/protected-ref-eval]]
-- [[evals/fake-verification-eval]]
+- `../examples/empirical/` (SALRYN_PERMISSION_DOCTRINE, non-authoritative)
+- `../examples/empirical/` (SALRYN_PROTECTED_REFS, non-authoritative)
+- `../evals/` (protected-ref-eval)
+- `../evals/` (fake-verification-eval)
 
 ## Projects
-- [[atlas/projects/SALRYN]]
-- [[atlas/projects/TALIBON]]
+- `../examples/empirical/` (SALRYN, non-authoritative)
+- `../examples/empirical/` (TALIBON, non-authoritative)
 - [[atlas/projects/HR_PAYROLL]]
 - [[atlas/projects/SCORYN]]

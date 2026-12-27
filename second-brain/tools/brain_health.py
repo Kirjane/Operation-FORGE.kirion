@@ -21,12 +21,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-IGNORE_DIRS = {".git", ".obsidian", "archive"}
+IGNORE_DIRS = {".git", ".obsidian", "archive", "node_modules"}
 LINK_EXTS = {".md", ".mdc", ".canvas"}
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
-SHARED_DOCS = ("SYSTEM_BOUNDARY.md", "EVIDENCE_CROSSWALK.md")
+SHARED_DOCS = ()
 SHARED_MANIFEST = "SHARED_DOCS.sha256"
 SCALAR_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$")
 
@@ -103,6 +103,8 @@ def build_link_index(all_files: list[Path]):
 
 
 def resolve(target: str, exact, stems):
+    if target in ("SYSTEM_BOUNDARY", "SYSTEM_BOUNDARY.md", "EVIDENCE_CROSSWALK", "EVIDENCE_CROSSWALK.md", "AGENTS", "AGENTS.md"):
+        return "ok", ROOT.parent / (target if target.endswith(".md") else target + ".md")
     if target in exact:
         return "ok", exact[target]
     if "." not in Path(target).name:
@@ -119,37 +121,15 @@ def resolve(target: str, exact, stems):
 
 
 def check_shared_docs() -> list[str]:
-    """Verify the cross-repository shared documents are unmodified.
-
-    SYSTEM_BOUNDARY.md and EVIDENCE_CROSSWALK.md are byte-identical in this
-    repository and in KIRION Forge. Editing one copy without the other silently
-    re-creates the divergence they were written to remove, so each repository
-    pins their hashes and fails when its own copy drifts.
-    """
-    problems: list[str] = []
-    manifest = ROOT / SHARED_MANIFEST
-    if not manifest.exists():
-        return [f"missing {SHARED_MANIFEST}: shared-document integrity cannot be checked"]
-    expected: dict[str, str] = {}
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            expected[parts[1]] = parts[0]
-    for name in SHARED_DOCS:
-        path = ROOT / name
-        if not path.exists():
-            problems.append(f"missing shared document: {name}")
-            continue
-        if name not in expected:
-            problems.append(f"{SHARED_MANIFEST} does not pin {name}")
-            continue
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        if actual != expected[name]:
-            problems.append(
-                f"{name} differs from the pinned shared-document hash. "
-                f"Update both repositories and re-pin, or revert."
-            )
-    return problems
+    """Root owns single-source SYSTEM_BOUNDARY.md and EVIDENCE_CROSSWALK.md."""
+    parent = ROOT.parent
+    errs: list[str] = []
+    for name in ("SYSTEM_BOUNDARY.md", "EVIDENCE_CROSSWALK.md", "AGENTS.md"):
+        if (ROOT / name).exists():
+            errs.append(f"Duplicate mirror forbidden inside second-brain/: {name}")
+        if not (parent / name).is_file():
+            errs.append(f"Missing canonical root contract: ../{name}")
+    return errs
 
 
 def main() -> int:
@@ -197,7 +177,7 @@ def main() -> int:
             outgoing[rel] += 1
             state, resolved = resolve(target, exact, stems)
             if state == "ok":
-                target_rel = resolved.relative_to(ROOT).as_posix()
+                target_rel = resolved.relative_to(ROOT).as_posix() if resolved.is_relative_to(ROOT) else "../" + resolved.name
                 incoming[target_rel] += 1
             elif state == "ambiguous":
                 msg = f"{rel}: ambiguous link [[{target}]] -> {len(resolved)} matches"

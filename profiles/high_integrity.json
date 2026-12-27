@@ -1,0 +1,30 @@
+{
+  "profile_id": "high_integrity",
+  "name": "High-Integrity Financial, Inventory & Offline WAL Profile",
+  "stack_status": "HIGH_INTEGRITY_SPECIALIZATION",
+  "default_risk_floor": "RISK-3",
+  "required_skills": [
+    "kirion-core",
+    "kirion-dispatch",
+    "kirion-business-logic",
+    "kirion-concurrency",
+    "kirion-database",
+    "kirion-api",
+    "kirion-security",
+    "kirion-test-engineering",
+    "kirion-runtime"
+  ],
+  "invariants": [
+    "Immutable ledger reconciliation against persisted line items with DB-enforced triggers and CHECK constraints",
+    "Atomic stock movements, AP/AR settlements, reversals, and refunds",
+    "Repeat idempotency, concurrent request safety, and transactional read snapshots",
+    "Strict HTTP security headers, server-side authorization, and clean oversize-body error flushing",
+    "Offline SQLite WAL locking and retained schema upgrade preservation",
+    "Preservation of client data and machine licensing (no destructive resets)",
+    "Financial policy ambiguity halts affected mutation immediately"
+  ],
+  "required_evidence_gates": [
+    "check_diff",
+    "verify_evidence"
+  ]
+}

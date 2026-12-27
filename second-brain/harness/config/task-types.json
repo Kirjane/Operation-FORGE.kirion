@@ -12,7 +12,7 @@
     {"id":"DEPLOYMENT_CHANGE","priority":70,"keywords":["deployment","deploy","ci/cd","pipeline","container","runtime host","release"]},
     {"id":"ARCHITECTURE_CHANGE","priority":65,"keywords":["architecture change","re-architect","microservices","modular monolith","service decomposition"]},
     {"id":"REFACTOR","priority":60,"keywords":["refactor","cleanup","restructure","technical debt"]},
-    {"id":"EXISTING_SYSTEM_FEATURE","priority":50,"keywords":["add feature","new feature","extend","existing system","implement feature"]},
+    {"id":"EXISTING_SYSTEM_FEATURE","priority":50,"keywords":["add feature","new feature","extend","existing system","implement feature","implement ","add ","build ","dashboard","reporting","endpoint","screen"]},
     {"id":"GREENFIELD_SYSTEM","priority":40,"keywords":["greenfield","build a","create a","new system","new application","new app","new platform","from scratch"]}
   ]
 }

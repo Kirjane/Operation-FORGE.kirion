@@ -10,10 +10,10 @@ An acceptance model defines who accepts which outcomes, against what evidence, i
 
 ## Local neighborhood
 - [[mesh/product/Product Engineering System]]
-- [[mesh/product/User Outcome]]
+- [[mesh/delivery/User Outcome]]
 - [[mesh/product/Functional Requirement]]
 - [[mesh/product/Requirement Traceability]]
-- [[mesh/product/Change Request]]
+- [[mesh/delivery/Change Request]]
 
 ## Bridge corridor
 - [[mesh/planning/Acceptance Criteria]]

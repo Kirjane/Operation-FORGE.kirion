@@ -16,5 +16,5 @@ Transaction isolation defines which concurrent observations and writes are permi
 - [[mesh/database/Constraint Enforcement]]
 
 ## Bridge corridor
-- [[mesh/data/Transaction Boundary]]
+- [[mesh/architecture/Transaction Boundary]]
 - [[mesh/reliability/Idempotency]]

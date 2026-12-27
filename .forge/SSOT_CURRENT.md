@@ -2,7 +2,7 @@
 
 ## Current Phase
 
-**v1.0.2 — Host-Agnostic CI Enforcement Choke Point** building on accepted `v1.0.1` (`main` @ `a417df6543630803eae8dd2905f6ff4e3349f03a`, PR #50): enforces mandatory PR-body evidence receipt verification bound to exact `pull_request.head.sha` / `pull_request.base.sha` + strict `--risk HIGH` `check-diff` in CI across all hosts, defaults writer handback memory standing to `HYPOTHESIS`, and ships a Claude Code `PreToolUse` hook config template.
+**v1.0.2 — Host-Agnostic CI Enforcement Choke Point** building on accepted `v1.0.1` (`main` @ `a417df6543630803eae8dd2905f6ff4e3349f03a`, PR #50): enforces mandatory PR-body evidence receipt verification bound to exact `pull_request.head.sha` / `pull_request.base.sha` (including `pull_request` `edited` events) + strict `--risk HIGH` `check-diff` in CI across all hosts, defaults writer handback memory standing to `HYPOTHESIS`, and honestly documents the Claude Code `PreToolUse` wire-output boundary.
 
 ## Current Authority
 

@@ -2,6 +2,7 @@ name: Forge Validate
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches:
       - main
@@ -67,7 +68,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if git diff --name-only "$PR_BASE_SHA..$PR_HEAD_SHA" -- second-brain/ | grep -q .; then
+            if git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA" -- second-brain/ | grep -q .; then
               echo "run=true" >> "$GITHUB_OUTPUT"
             else
               echo "run=false" >> "$GITHUB_OUTPUT"

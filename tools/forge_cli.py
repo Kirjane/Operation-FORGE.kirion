@@ -409,63 +409,139 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     return {"status": "PASS" if not errors else "FAIL", "errors": errors, "warnings": warnings}
 
 
-_FENCED_BLOCK_RE = re.compile(
-    r"(?m)^(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)\r?\n(?P=fence)[ \t]*$",
-    re.DOTALL,
-)
+_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Parse JSON while rejecting duplicate object keys fail-closed."""
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+
+
+def _iter_visible_fenced_blocks(markdown_text: str) -> list[tuple[str, str]]:
+    """Line-by-line CommonMark fenced-code extractor ignoring HTML comment blocks outside fences.
+
+    - Skips `<!-- ... -->` comment spans outside fences so invisible HTML-comment receipts are ignored.
+    - Matches opener fences with 0-3 leading spaces (` ``` ` or ` ~~~ `, length >= 3).
+    - Handles empty fences cleanly, closes on matching fence char with length >= opener length,
+      and treats unclosed outer fences as extending to EOF (never extracting nested blocks).
+    """
+    lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[tuple[str, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_info = ""
+    fence_lines: list[str] = []
+    in_html_comment = False
+
+    for line in lines:
+        if in_fence:
+            close_m = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            if close_m:
+                blocks.append((fence_info, "\n".join(fence_lines)))
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                fence_info = ""
+                fence_lines = []
+            else:
+                fence_lines.append(line)
+            continue
+
+        # Outside code fences: strip/skip HTML comment regions fail-closed
+        work = line
+        if in_html_comment:
+            end_idx = work.find("-->")
+            if end_idx < 0:
+                continue
+            in_html_comment = False
+            work = work[end_idx + 3:]
+        while "<!--" in work:
+            start_idx = work.find("<!--")
+            end_idx = work.find("-->", start_idx + 4)
+            if end_idx >= 0:
+                work = work[:start_idx] + work[end_idx + 3:]
+            else:
+                work = work[:start_idx]
+                in_html_comment = True
+                break
+
+        open_m = _OPEN_FENCE_RE.match(work)
+        if open_m:
+            fence = open_m.group("fence")
+            info = open_m.group("info")
+            # CommonMark: backtick fence info strings cannot contain backticks
+            if fence[0] == "`" and "`" in info:
+                continue
+            in_fence = True
+            fence_char = fence[0]
+            fence_len = len(fence)
+            fence_info = info.strip()
+            fence_lines = []
+
+    return blocks
 
 
 def extract_pr_evidence_receipt(pr_body: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """Extract a single fenced JSON PR Evidence Receipt from a GitHub PR description.
+    """Extract a single visible fenced JSON PR Evidence Receipt from a GitHub PR description.
 
-    Prefers blocks explicitly tagged ```json forge-evidence-receipt (or ```forge-evidence-receipt).
-    Falls back to generic ```json blocks containing receipt fields (`candidate_sha` / `evidence_tier`).
-    Fails closed on missing, malformed, non-object, or multiple receipt blocks.
+    Ignores blocks inside HTML comments or unclosed outer fences.
+    Rejects missing, malformed, duplicate-key, non-object, or multiple receipt blocks
+    (including mixed tagged + generic JSON receipt smuggling).
     """
-    text = str(pr_body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = str(pr_body or "")
     tagged_blocks: list[str] = []
     generic_json_blocks: list[str] = []
 
-    for match in _FENCED_BLOCK_RE.finditer(text):
-        info = match.group("info").strip().lower()
-        body = match.group("body").strip()
+    for info_raw, body_raw in _iter_visible_fenced_blocks(text):
+        info = info_raw.strip().lower()
+        body = body_raw.strip()
         tokens = info.split()
         if "forge-evidence-receipt" in tokens:
             tagged_blocks.append(body)
         elif tokens and tokens[0] == "json":
             generic_json_blocks.append(body)
 
-    if tagged_blocks:
-        if len(tagged_blocks) > 1:
-            return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(tagged_blocks)} forge-evidence-receipt blocks"]
-        try:
-            parsed = json.loads(tagged_blocks[0])
-        except json.JSONDecodeError as exc:
-            return None, [f"MALFORMED_RECEIPT_JSON: {exc.msg}"]
-        if not isinstance(parsed, dict):
-            return None, ["MALFORMED_RECEIPT_JSON: receipt must be a JSON object"]
-        return parsed, []
-
-    matched_receipts: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
     parse_errors: list[str] = []
+
+    for raw in tagged_blocks:
+        try:
+            parsed = _strict_json_loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc}")
+            continue
+        if not isinstance(parsed, dict):
+            parse_errors.append("MALFORMED_RECEIPT_JSON: receipt must be a JSON object")
+            continue
+        receipts.append(parsed)
+
     for raw in generic_json_blocks:
         looks_like_receipt = '"candidate_sha"' in raw or '"evidence_tier"' in raw
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            parsed = _strict_json_loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
             if looks_like_receipt:
-                parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc.msg}")
+                parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc}")
             continue
         if isinstance(parsed, dict) and ("candidate_sha" in parsed or "evidence_tier" in parsed):
-            matched_receipts.append(parsed)
+            receipts.append(parsed)
 
     if parse_errors:
         return None, parse_errors
-    if not matched_receipts:
+    if not receipts:
         return None, ["MISSING_PR_EVIDENCE_RECEIPT: PR description must include a ```json forge-evidence-receipt block"]
-    if len(matched_receipts) > 1:
-        return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(matched_receipts)} JSON receipt blocks"]
-    return matched_receipts[0], []
+    if len(receipts) > 1:
+        return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(receipts)} PR evidence receipt blocks"]
+    return receipts[0], []
 
 
 def verify_pr_receipt(

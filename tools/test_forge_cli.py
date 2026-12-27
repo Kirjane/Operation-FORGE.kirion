@@ -203,6 +203,40 @@ class ForgeCliTests(unittest.TestCase):
         self.assertEqual(wrong_base["status"], "FAIL")
         self.assertTrue(any("BASE_SHA_MISMATCH" in e for e in wrong_base["errors"]))
 
+        # HTML-commented stealth receipt must be ignored (fails closed as missing)
+        hidden_comment = f"## Summary\n<!--\n```json forge-evidence-receipt\n{json.dumps(receipt)}\n```\n-->\n"
+        hidden_res = forge_cli.verify_pr_receipt(hidden_comment, head, base)
+        self.assertEqual(hidden_res["status"], "FAIL")
+        self.assertTrue(any("MISSING_PR_EVIDENCE_RECEIPT" in e for e in hidden_res["errors"]))
+
+        # Empty fence above receipt and longer closing fence (```` closing ```) must not corrupt real receipt
+        empty_fence_body = f"```\n```\n\n```json forge-evidence-receipt\n{json.dumps(receipt)}\n````\n"
+        self.assertEqual(forge_cli.verify_pr_receipt(empty_fence_body, head, base)["status"], "PASS")
+
+        # Unclosed 4-backtick outer fence wrapping an inner receipt must NOT be extracted as a valid receipt
+        unclosed_outer = f"````markdown\n```json forge-evidence-receipt\n{json.dumps(receipt)}\n```\n"
+        unclosed_res = forge_cli.verify_pr_receipt(unclosed_outer, head, base)
+        self.assertEqual(unclosed_res["status"], "FAIL")
+        self.assertTrue(any("MISSING_PR_EVIDENCE_RECEIPT" in e for e in unclosed_res["errors"]))
+
+        # Dual-receipt smuggling (generic ```json receipt + tagged forge-evidence-receipt) fails closed
+        smuggled = f"```json\n{json.dumps(dict(receipt, evidence_tier='SOURCE'))}\n```\n\n{pr_body}"
+        smuggled_res = forge_cli.verify_pr_receipt(smuggled, head, base)
+        self.assertEqual(smuggled_res["status"], "FAIL")
+        self.assertTrue(any("MULTIPLE_RECEIPT_BLOCKS" in e for e in smuggled_res["errors"]))
+
+        # Duplicate JSON keys inside receipt fail closed
+        dup_key_raw = (
+            '```json forge-evidence-receipt\n'
+            f'{{"candidate_sha": "{head}", "candidate_sha": "{head}", "base_sha": "{base}", '
+            '"skills_read": ["kirion-core"], "standard_domains_read": [], "pack_sha256": "NOT_RUN", '
+            '"evidence_tier": "TESTED", "checks": [{"name": "t", "status": "PASS"}], '
+            '"lesson_closeout": "NO_LESSON_EXTRACTED"}\n```'
+        )
+        dup_key_res = forge_cli.verify_pr_receipt(dup_key_raw, head, base)
+        self.assertEqual(dup_key_res["status"], "FAIL")
+        self.assertTrue(any("MALFORMED_RECEIPT_JSON" in e for e in dup_key_res["errors"]))
+
         # Live CLI invocation via --pr-body-env (safe against untrusted PR description shell metacharacters)
         env = dict(os.environ, TEST_PR_BODY=pr_body + "\n$(rm -rf /)\n")
         proc = subprocess.run(

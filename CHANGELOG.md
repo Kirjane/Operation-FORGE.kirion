@@ -8,7 +8,7 @@ All material changes to KIRION Forge doctrine, roles, protocols, templates, eval
 - **Mandatory PR-Body Evidence Receipt Gate (`tools/forge_cli.py verify-pr-receipt` + `.github/workflows/forge-validate.yml`):** Extracts a single fenced ```` ```json forge-evidence-receipt ```` block from the PR description (via `PR_BODY` environment variable, safe from shell injection), binds `candidate_sha == pull_request.head.sha` and `base_sha == pull_request.base.sha` (never the synthetic merge commit), and fails closed on missing, malformed, ambiguous, or mismatched receipts.
 - **Strict `--risk HIGH` CI Diff Gate:** `.github/workflows/forge-validate.yml` runs `tools/forge_cli.py check-diff --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --risk HIGH` so production-code changes without test diffs and net deleted test assertions hard-fail CI.
 - **Honest Handback Default (`handback.js`):** Default omitted `.forge/LESSONS.md` memory standing changed from `VERIFIED` to `HYPOTHESIS` (distinct from `AGENT_PROPOSED` discovery provenance in `protocols/project-inception.md`); human PR review promotes `HYPOTHESIS` → `VERIFIED`.
-- **Claude Code Hook Template:** Added copy-paste [templates/claude-code-settings.json](templates/claude-code-settings.json) linked from `BOOTSTRAP_CODEX.md`.
+- **Honest Claude Code Hook Boundary (`BOOTSTRAP_CODEX.md`):** Documented that `forge_guard.py`'s CLI output currently emits Antigravity's `{"decision": ...}` schema and must not be wired as a live Claude Code `PreToolUse` blocking hook until a human-authorized update adds Claude Code's `hookSpecificOutput` wire format.
 
 ## v1.0.1 — Integrity and Continuity Correction (`a417df6543630803eae8dd2905f6ff4e3349f03a`)
 

@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout exact candidate
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -36,6 +38,17 @@ jobs:
 
       - name: Run strict integrated Forge Core entity validation
         run: python tools/entity_check.py --ci
+
+      - name: Run PR diff hygiene and optional evidence receipt gate
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          python tools/forge_cli.py check-diff --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.sha }}" --risk MEDIUM
+          if [ -f ".forge/evidence/pr-receipt.json" ]; then
+            python tools/forge_cli.py verify-evidence .forge/evidence/pr-receipt.json
+          else
+            echo "NOTE: No committed .forge/evidence/pr-receipt.json found; PR body receipt required for MEDIUM/HIGH/CRITICAL review."
+          fi
 
   wiki-hygiene:
     name: Second Brain Obsidian Wiki Hygiene (second-brain/**)

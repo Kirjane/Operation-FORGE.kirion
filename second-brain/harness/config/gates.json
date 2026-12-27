@@ -39,6 +39,21 @@
       }
     },
     {
+      "id": "FEATURE_CONTEXT_PROVENANCE",
+      "stage": "BOOTSTRAP",
+      "severity": "BLOCK",
+      "description": "When feature_context is declared, independent local Git provenance and required attested claims must be evidence-ready.",
+      "applies": {
+        "task_fields_any": [
+          "feature_context"
+        ]
+      },
+      "requirement": {
+        "kind": "internal",
+        "check": "feature_context_evidence_ready"
+      }
+    },
+    {
       "id": "GATE-DESIGN-PRIMARY-JOURNEYS",
       "stage": "PRE_DESIGN",
       "severity": "BLOCK",

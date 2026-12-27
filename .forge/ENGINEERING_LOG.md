@@ -7,6 +7,10 @@
 ## Convergence Archive
 - `86238cd6eb86aafa9477535014fab3e46a5573c7` (`archive/convergence-2026-12`) — 111-commit convergence branch (`integration/forge-harness-convergence`) preserving historical R&D work (Antigravity factory fixtures, ChatGPT ASGI service, FEI-R1 PKI/WAL, PIO-R1 shadow trials, Obsidian vault R2, synthetic experiments).
 
-## v1.0.0-supervised Consolidation (`release/forge-supervised-r1`)
-- Audited by a 5-seat Read-Only Architecture Council (3 rounds: Deep Study, Adversarial Challenge, Binding Ballot: 5–0 Pillars 1–5; 4–1 `6B` Pillar 6 with Seat 5 strictly ephemeral index guardrail).
+## v1.0.0-supervised Consolidation (`edfb2854b0c53c21b11a36578569e5170a2da7d4`)
+- Merged via PR #49 (`Kirion-Nox` Review `6521079048` APPROVED; green GitHub Actions CI; 5/5 category sweep in controlled Round 2 ground-up benchmark vs `86238cd`).
 - Consolidated into a single-source, zero-duplication All-in-One Monorepo: 5 formal roles × 5 Kirion personas + Bounded Test Writer rule, flat 32-skill `.agents/skills/` tree, promoted `protocols/project-inception.md` + graduated PIO `risk.js`/`route.js`, Lucien Frontend Standard (`standards/frontend/`), hardened dual-host `forge_guard.py` + stdlib `tools/forge_cli.py`, shared `security/secret-patterns.json`, 7-tool Git-only Second Brain MCP + ephemeral read-time `VERIFIED → STALE` recall, firewalled `examples/empirical/`, and split-job CI (`forge-core-gate` + `wiki-hygiene`).
+
+## v1.0.1 — Integrity and Continuity Correction (`release/forge-supervised-v1.0.1`)
+- Preceded by a full read-only audit of all 28 GitHub issues (`#1–#48`) against `main@edfb2854`, preserving institutional checkpoint issues (`#17/#18/#21/#24/#31/#37/#39/#40/#44/#46/#48`) and keeping `CIQ-R1`, `FORGE_P1A` holdouts, `#22` Control Plane, and autonomous capabilities strictly outside scope.
+- Fixed `COG-01`/`COG-02` cognition safety floor invariants, restored FCI-M01/M02 schemas & tests into `entity_check.py`, wired `cli.js handback`, reconciled shared `Lucien`/`Iris` frontend authority (`#31`), hardened `forge_guard.py` + CI `check-diff`/deleted-assertion/receipt rails, added `#40`/`#11` templates & `#18`/`#39` checklist upgrades, restored NousResearch/Hermes MIT attribution, and scrubbed stale Notion/MCP/project-factory references.

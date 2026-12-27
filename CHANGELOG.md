@@ -1,6 +1,23 @@
 # Changelog
 
-All material changes to KIRION Forge doctrine, roles, protocols, templates, evaluations, and tooling should be recorded here once Forge enters versioned releases.
+All material changes to KIRION Forge doctrine, roles, protocols, templates, evaluations, and tooling are recorded here.
+
+## v1.0.1 — Integrity and Continuity Correction
+
+### Fixed & Hardened
+- **Cognition Safety (`COG-01` / `COG-02`):** Blocked `risk_overrides` from lowering `signal_minimums` or bypassing `CRITICAL`/`HIGH` floors (`risk.js`), protected inferred safety signals from caller `false` suppression (`classify.js`), failed closed on malformed scalar `signals`/`risk_overrides`/`repository` (`intake.js`), and propagated `throughStage` during `evaluateTask` (`runtime.js`).
+- **FCI Integrity (`#1` / `#3`):** Restored `feature-context.schema.json`, `claim-provenance.schema.json`, `FEATURE_CONTEXT_PROVENANCE` gate, `requireFeaturePolicy` enforcement, and 34 FCI-M02 + FCI-M01/COG-01 regression tests wired into `tools/entity_check.py`.
+- **Execution Continuity (`#42`):** Wired `handback` subcommand (`formatLessonHandback`) into `second-brain/tools/harness/cli.js` with end-to-end CLI continuity & threat-blocking tests.
+- **Frontend Role Parity (`#31`):** Restored shared `Lucien` and `Iris` frontend `roles/code-writer.md` authority (specialization without exclusivity; neither receives unrestricted backend or repo-wide permissions) and fixed pre-V2 paths in `standards/frontend/skill-adoption.md`.
+- **Guardrails, CI Rail & Docs:** Hardened `forge_guard.py` against `git update-ref`, mutating GitHub API `curl`/`Invoke-RestMethod` calls, and self-edits to `forge_guard.py`, `hooks.json`, and `.forge/AUTHORITY.md`; added `TEST_ASSERTION_DELETED` detection to `tools/forge_cli.py check-diff`; wired PR `check-diff` & optional receipt check into `.github/workflows/forge-validate.yml`; added `#40` Supported Target Contract and `#11` Project Stack Decision templates; updated `#18`/`#39` checklists; restored NousResearch/Hermes MIT attribution in `.forge/THIRD_PARTY_NOTICES.md`; removed stale Notion/MCP/project-factory doc references and orphaned `notion-semantic-snapshot.schema.json`; enriched Second Brain semantic naming guides (`#27`).
+
+## v1.0.0-supervised (`edfb2854b0c53c21b11a36578569e5170a2da7d4`)
+
+### Consolidated & Shipped (PR #49)
+- Unified All-in-One Monorepo architecture (`release/forge-supervised-r1`) archiving legacy convergence experiments on immutable tag `archive/convergence-2026-12` (`86238cd6eb86aafa9477535014fab3e46a5573c7`).
+- Single-source root constitution (`AGENTS.md`, `SYSTEM_BOUNDARY.md`, `EVIDENCE_CROSSWALK.md`, `ENTITY_MANIFEST.json`), 5 formal `roles/`, 5 Kirion delivery personas, unified `protocols/project-inception.md`, and risk-proportional skill loading across 32 flat skills in `.agents/skills/`.
+- Dual-host Antigravity/Claude Code `PreToolUse` `forge_guard.py`, pure-stdlib `tools/forge_cli.py`, shared `security/secret-patterns.json`, and split-job CI (`forge-core-gate` + path-filtered `wiki-hygiene`).
+- Git-only Node.js Second Brain cognition harness (`second-brain/tools/harness/`), 7-tool stdio MCP server, ephemeral `.forge/` BM25 recall with Git `VERIFIED -> STALE` decay, and single validated Obsidian vault (`0` errors, `0` orphans).
 
 ## Unreleased — Genesis
 

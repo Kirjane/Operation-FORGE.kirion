@@ -116,19 +116,32 @@ function scoreRisk(task, type, baseSignals, cfg, options = {}) {
   const dims = {};
   for (const d of cfg.dimensions || []) dims[d] = 0;
 
+  const mandatoryMinimums = {};
   const base = (cfg.base && cfg.base[type]) || {};
-  for (const [k, v] of Object.entries(base)) if (k in dims) dims[k] = clamp(Math.max(dims[k], v));
+  for (const [k, v] of Object.entries(base)) {
+    if (k in dims) {
+      mandatoryMinimums[k] = Math.max(mandatoryMinimums[k] || 0, clamp(v));
+      dims[k] = clamp(Math.max(dims[k], v));
+    }
+  }
 
   for (const [sig, mins] of Object.entries(cfg.signal_minimums || {})) {
     if (signals[sig] !== true && signals[sig] !== 'UNKNOWN') continue;
     for (const [k, v] of Object.entries(mins)) {
-      if (k in dims) dims[k] = clamp(Math.max(dims[k], v));
+      if (k in dims) {
+        mandatoryMinimums[k] = Math.max(mandatoryMinimums[k] || 0, clamp(v));
+        dims[k] = clamp(Math.max(dims[k], v));
+      }
     }
   }
 
+  // Evaluate triggers before caller overrides so overrides can never suppress a pre-existing critical floor.
+  const criticalTriggersBefore = (cfg.critical_triggers || []).filter(trig => triggerMatches(trig, type, signals, dims));
+
   const overrides = validateRiskOverrides(task && task.risk_overrides);
   for (const [k, v] of Object.entries(overrides)) {
-    if (k in dims) dims[k] = clamp(v);
+    if (!(k in dims)) throw new Error(`Unknown risk override dimension: ${k}`);
+    dims[k] = clamp(Math.max(v, mandatoryMinimums[k] || 0));
   }
 
   const weights = cfg.weights || {};
@@ -152,10 +165,13 @@ function scoreRisk(task, type, baseSignals, cfg, options = {}) {
   }
 
   const criticalTriggersFired = [];
-  for (const trig of cfg.critical_triggers || []) {
-    if (triggerMatches(trig, type, signals, dims)) {
+  const seenTriggers = new Set();
+  for (const trig of [...criticalTriggersBefore, ...(cfg.critical_triggers || [])]) {
+    if (seenTriggers.has(trig)) continue;
+    if (criticalTriggersBefore.includes(trig) || triggerMatches(trig, type, signals, dims)) {
       mode = 'CRITICAL';
       criticalTriggersFired.push(trig);
+      seenTriggers.add(trig);
     }
   }
 

@@ -37,22 +37,35 @@ function resolveTargetRepository(task, taskBaseDir) {
   return probeGitRepository(p);
 }
 
-// Opt-in FCI resolution: only runs when the caller explicitly passes `task.feature_context`.
+// Opt-in FCI resolution: runs when `task.feature_context` is supplied OR when the host enables `requireFeaturePolicy`.
 function compileFeatureContext(task, target, options) {
   const pin = task.feature_context;
-  if (!pin) return null;
+  const requirePolicy = options.requireFeaturePolicy === true;
+  if (!pin && !requirePolicy) return null;
   const host = options.featureContextHost;
   const blocked = code => ({
-    status: 'BLOCKED', code, feature_id: pin.feature_id,
-    manifest_sha256: pin.manifest_sha256, authority_granted: false, evidence_ready: false,
+    status: 'BLOCKED', code, feature_id: pin ? pin.feature_id : null,
+    manifest_sha256: pin ? pin.manifest_sha256 : null, authority_granted: false, evidence_ready: false,
   });
+  if (!pin && requirePolicy) return blocked('FCI_MANDATORY_PIN_MISSING');
   if (!host || typeof host.loadManifest !== 'function') return blocked('FCI_HOST_UNAVAILABLE');
   try {
+    let policy = null;
+    if (requirePolicy || typeof host.policyForTask === 'function') {
+      if (typeof host.policyForTask !== 'function') return blocked('FCI_POLICY_UNAVAILABLE');
+      policy = host.policyForTask(task, target);
+      if (!policy || policy.feature_id !== pin.feature_id || policy.manifest_sha256 !== pin.manifest_sha256) {
+        return blocked('FCI_POLICY_PIN_MISMATCH');
+      }
+    }
     const raw = host.loadManifest(pin.feature_id, pin.manifest_sha256);
     if (validateFeature(raw)) return blocked('FCI_MANIFEST_INVALID');
     const feature = JSON.parse(JSON.stringify(raw));
     if (feature.feature_id !== pin.feature_id || sha256(canonicalJson(feature)) !== pin.manifest_sha256) {
       return blocked('FCI_MANIFEST_MISMATCH');
+    }
+    if (policy && !policy.required_claim_ids.every(id => (feature.required_claim_ids || []).includes(id))) {
+      return blocked('FCI_POLICY_CLAIM_FLOOR_MISMATCH');
     }
     if (target.status !== 'RESOLVED' || target.clean !== true ||
         target.top_level !== path.resolve(feature.repository.path) ||
@@ -195,7 +208,9 @@ function doctor(root = repoRoot(), options = {}) {
   }
   for (const g of cfg.gates.gates || []) {
     if (!STAGE_ORDER.includes(g.stage)) errors.push(`Gate ${g.id} has unknown stage ${g.stage}`);
-    for (const req of g.requirements || []) {
+    const reqs = Array.isArray(g.requirements) ? g.requirements : (g.requirement ? [g.requirement] : []);
+    if (reqs.length === 0) errors.push(`Gate ${g.id} is missing requirement`);
+    for (const req of reqs) {
       if (!REQUIREMENT_KINDS.includes(req.kind)) errors.push(`Gate ${g.id} has unknown requirement kind ${req.kind}`);
       if (req.kind === 'internal' && !INTERNAL_CHECKS.includes(req.check)) errors.push(`Gate ${g.id} has unknown internal check ${req.check}`);
     }
@@ -255,9 +270,10 @@ function bootstrapTask(taskInput, options = {}) {
 }
 
 function evaluateTask(taskInput, evidence, options = {}) {
-  const run = buildTask(taskInput, options);
+  const throughStage = options.throughStage || 'PRE_DELIVERY';
+  const run = buildTask(taskInput, { ...options, stage: options.stage || throughStage });
   const meta = computeRun(run);
-  const evaluation = evaluateGates(run.cfg.gates, run.gateCtx, evidence, { throughStage: options.throughStage || 'PRE_DELIVERY' });
+  const evaluation = evaluateGates(run.cfg.gates, run.gateCtx, evidence, { throughStage });
   return {
     run_id: meta.run_id,
     harness_version: run.cfg.manifest.version,

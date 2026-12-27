@@ -208,21 +208,58 @@ def check_diff(
             if not _matches_allowlist(p, allow):
                 violations.append(f"OUT_OF_LEASE_PATH:{p}")
 
-    # Inspect added lines per file (core.quotePath=false handles spaces/Unicode; per-file blocks catch multi-line PEM keys)
+    # Inspect added and removed lines per file (core.quotePath=false handles spaces/Unicode; per-file blocks catch multi-line PEM keys)
     patch = _git(repo_root, "-c", "core.quotePath=false", "diff", "-U0", "--no-renames", resolved_base, resolved_head)
     current_file = ""
+    in_hunk = False
     added_by_file: dict[str, list[str]] = {}
+    removed_by_file: dict[str, list[str]] = {}
+    assertion_re = re.compile(
+        r"(?:\bassert(?:Equal|NotEqual|True|False|In|NotIn|Raises|StrictEqual|DeepStrictEqual|Throws)?\b|\bexpect\s*\(|\bAssert\.[A-Za-z]+|->assert[A-Za-z]+|\bself\.assert[A-Za-z]+)",
+        re.IGNORECASE,
+    )
     for line in patch.splitlines():
-        if line.startswith("+++ b/"):
+        if line.startswith("diff --git "):
+            current_file = ""
+            in_hunk = False
+            continue
+        if not in_hunk and line.startswith("+++ b/"):
             current_file = line[6:].strip()
             added_by_file.setdefault(current_file, [])
+            removed_by_file.setdefault(current_file, [])
             continue
-        if not line.startswith("+") or line.startswith("+++"):
+        if not in_hunk and line.startswith("--- a/"):
+            current_file = line[6:].strip()
+            removed_by_file.setdefault(current_file, [])
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("-"):
+            if current_file:
+                removed_by_file.setdefault(current_file, []).append(line[1:])
+            continue
+        if not line.startswith("+"):
             continue
         added = line[1:]
         added_by_file.setdefault(current_file, []).append(added)
         if _is_test_path(current_file) and TEST_SKIP_RE.search(added):
             violations.append(f"TEST_SKIP_INTRODUCED:{current_file}")
+
+    # Anti-assertion-weakening check: flag net assertion removal in modified test files
+    for fpath in sorted(set(added_by_file) | set(removed_by_file)):
+        if not fpath or not _is_test_path(fpath):
+            continue
+        rem_asserts = sum(1 for ln in removed_by_file.get(fpath, []) if assertion_re.search(ln))
+        add_asserts = sum(1 for ln in added_by_file.get(fpath, []) if assertion_re.search(ln))
+        if rem_asserts > add_asserts:
+            msg = f"TEST_ASSERTION_DELETED:{fpath} (removed={rem_asserts}, added={add_asserts})"
+            if risk.upper() in ("HIGH", "CRITICAL"):
+                violations.append(msg)
+            else:
+                warnings.append(msg)
 
     secret_patterns = load_secret_patterns(patterns_file)
     for fpath, added_lines in added_by_file.items():

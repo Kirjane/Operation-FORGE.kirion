@@ -1,8 +1,8 @@
-# Operation FORGE.kirion — Current SSOT (`v1.0.0-supervised`)
+# Operation FORGE.kirion — Current SSOT (`v1.0.1-supervised`)
 
 ## Current Phase
 
-**v1.0.0-supervised Consolidation (`release/forge-supervised-r1`)** — unified, de-duplicated All-in-One Monorepo produced by the 5-seat Architecture Council (auditing `86238cd6eb86aafa9477535014fab3e46a5573c7` against `main` @ `ac7285d7cd866b4728c28d64a7c145a6bc43f812`).
+**v1.0.1 — Integrity and Continuity Correction** building on accepted `v1.0.0-supervised` (`main` @ `edfb2854b0c53c21b11a36578569e5170a2da7d4`, PR #49): closes cognition safety floor defects (`COG-01`/`COG-02`), restores FCI-M01/M02 schemas & tests, wires `cli.js handback`, restores shared `Lucien` & `Iris` frontend authority (`#31`), hardens `forge_guard.py` + CI diff/receipt rails, and scrubs stale references while preserving institutional GitHub issue checkpoints (`#17/#18/#21/#24/#31/#37/#39/#40/#44/#46/#48`) and strict `CIQ-R1` isolation.
 
 ## Current Authority
 
@@ -28,4 +28,4 @@
 
 ## Claim Boundary
 
-Mechanically checked by `python tools/entity_check.py --ci` (`forge-core-gate`) and `python second-brain/tools/brain_health.py --check` (`wiki-hygiene`). Claimed maturity remains **NEST-2 — Governed (Supervised v1.0.0)** until repeated accepted commercial cycles demonstrate `NEST-3`/`NEST-4`.
+Mechanically checked by `python tools/entity_check.py --ci` (`forge-core-gate`) and `python second-brain/tools/brain_health.py --check` (`wiki-hygiene`). Claimed maturity remains **NEST-2 — Governed (Supervised v1.0.1)** until repeated accepted commercial cycles demonstrate `NEST-3`/`NEST-4`.

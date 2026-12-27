@@ -9,9 +9,9 @@ Do not ingest the entire repository. Establish role, codebase origin, work mode,
 1. Observable repository and runtime state outrank remembered state.
 2. Separate the **5 formal authority roles** (`roles/`) from the **5 Kirion delivery personas** (`profiles/personas/`):
    - `Maintainer` (`roles/maintainer.md`, explicit `roles/acceptance.md` transition — never self-accepts authored code)
-   - `Lucien` (Architecture, PIO Inception, Canonical `standards/frontend/` Owner + `roles/integration-writer.md` via explicit Maintainer handoff)
+   - `Lucien` (Architecture, PIO Inception, Canonical `standards/frontend/` Owner, Authorized Frontend `roles/code-writer.md` specializing in architecture/components/state/API integration + `roles/integration-writer.md` via explicit Maintainer handoff)
    - `Jane` (`roles/code-writer.md` — Backend C#/PHP + Infra/Runtime/CI)
-   - `Iris` (`roles/code-writer.md` — Sole Frontend & Design Engineering)
+   - `Iris` (`roles/code-writer.md` — Authorized Frontend & Design Engineering specializing in visual systems, interaction design, responsive geometry, and WCAG 2.2 AA; shares UI implementation capability with `Lucien`)
    - `Nox` (`roles/reviewer.md` **ONLY** — strictly read-only at frozen 40-char SHA)
 3. Route every task through the single intake protocol: [protocols/project-inception.md](protocols/project-inception.md) (`Origin × Work Mode × Risk`).
 4. Load skills **proportionally to risk** from flat [.agents/skills/](.agents/skills/) (see `.agents/skills/catalog.json` and `profiles/*.json`):

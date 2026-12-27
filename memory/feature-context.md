@@ -1,6 +1,6 @@
-# FCI-M02 Wave 1 — Verified Feature Context (candidate)
+# FCI-M02 — Verified Feature Context (Opt-In Primitive)
 
-**Scope:** read-only provenance and source-state inspection. This document and its implementation are a draft candidate, **not deployed memory governance or an authorization service**.
+**Scope:** read-only provenance and source-state inspection wired opt-in into `second-brain/tools/harness/lib/runtime.js` (and enforceable via signed host policy with `requireFeaturePolicy: true`). Output always declares `authority_granted: false`; it is **not an autonomous authorization service**.
 
 ## Source of truth
 
@@ -34,7 +34,7 @@ The FCI resolver reads a feature-context input with `feature_id`, an exact local
 2. All declared source pins are required in this first wave; role-based optional-source loading and continuity compaction are later work. FCI-M01's separate graph-truncation policy remains unchanged.
 3. Approval and execution verifiers are **interfaces**, not live connector integrations. A verifier that merely mirrors the supplied claim fields is **not** trustworthy; it must look up an independent, immutable proof and an up-to-date decision status. No remote account identity, runtime, CI authenticity or deployment is independently verified by the library.
 4. Conflicts among concurrently VERIFIED, non-superseded claims are blocked. Unverified and inferred contradictions remain non-actionable under the claim guard.
-5. The new library is **not wired into** the existing CLI/MCP/lifecycle acceptance path. Integration and role projections require independent review and an explicit later work package.
+5. `second-brain/tools/harness/lib/runtime.js` enforces `feature_context` opt-in (or mandatorily when `requireFeaturePolicy: true` is passed by a trusted host); standalone CLI/MCP calls do not auto-load `hostFromEnvironment()` unless explicitly configured by an operator.
 6. Only source filenames/digests/status codes are returned from Git inspection; document bodies are not returned for agents to treat as instructions. Claim values are represented by SHA-256 digests (rather than copied into responses), and subjects use restricted identifiers to reduce prompt-injection exposure. This is not a universal defense when a later agent independently opens untrusted files.
 7. After source compilation, the resolver checks the local HEAD and worktree again to detect obvious state changes during reconstruction. It cannot provide a transactional snapshot across external systems.
 
@@ -46,6 +46,4 @@ From the embedded `second-brain/` directory:
 node tools/harness/test/fci-memory.js
 ```
 
-Root integration: `python tools/entity_check.py`. The fixture suite constructs disposable Git repositories and tests missing authority, stale source, invalid contract, supersession, false test PASS, conflicts, and hostile source content. It cannot establish a measurable production hallucination reduction without a controlled downstream pilot.
-
-**Do not merge this Wave 1 PR, adopt KirionForge R2, migrate live project memory or deploy on the strength of source-inspection tests alone.**
+Root integration: `python tools/entity_check.py`. The fixture suite constructs disposable Git repositories and tests missing authority, stale source, invalid contract, supersession, false test PASS, conflicts, signed host policy, and hostile source content. Operational authority still requires explicit Forge Engineer governance.

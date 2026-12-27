@@ -1,6 +1,6 @@
 const STAGE_ORDER=['BOOTSTRAP','PRE_DESIGN','PRE_IMPLEMENTATION','PRE_DELIVERY','POST_DEPLOY','POST_VERIFY'];
 const REQUIREMENT_KINDS=['internal','task_field_nonempty','claim','each_primary_journey_claim','claim_or_absent'];
-const INTERNAL_CHECKS=['classification_resolved','required_sources_resolved','target_repo_resolved','target_repo_clean','context_not_truncated'];
+const INTERNAL_CHECKS=['classification_resolved','required_sources_resolved','target_repo_resolved','target_repo_clean','context_not_truncated','feature_context_evidence_ready'];
 
 function taskField(task,field){ return field.split('.').reduce((v,k)=>v&&v[k],task); }
 function applies(gate,ctx){
@@ -37,6 +37,10 @@ function checkRequirement(req,ctx,claims){
       if(!ctx.context||ctx.context.status!=='RESOLVED') return {pass:true,reason:'no compiled context to evaluate'};
       if(!ctx.context.truncated) return {pass:true};
       return {pass:false,reason:`compiled context truncated at ${ctx.context.document_count}/${ctx.context.document_budget} documents, ${ctx.context.total_bytes}/${ctx.context.byte_budget} bytes — increase the rigor-mode budget or narrow the task`};
+    }
+    if(req.check==='feature_context_evidence_ready'){
+      const fc=ctx.context&&ctx.context.feature_context;
+      return fc&&fc.evidence_ready===true?{pass:true}:{pass:false,reason:`feature context provenance failed${fc&&fc.code?`: ${fc.code}`:''}`};
     }
     return {pass:false,reason:`unknown internal check ${req.check}`};
   }

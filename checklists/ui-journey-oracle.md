@@ -12,3 +12,9 @@ When any PR modifies UI surfaces (`*.tsx`, `*.jsx`, `*.vue`, `*.svelte`, `*.blad
 - [ ] **Desktop + Tablet/Mobile Artifact Proof:** PR Evidence Receipt includes non-empty screenshot/trace artifact references at both desktop (`>=1280px`) and tablet/mobile (`<=768px` / `320px`) viewports (`forge_cli.py verify-evidence` downgrades missing artifacts to `NOT_RUN` and blocks `E5` UI acceptance).
 - [ ] **Truthful Evidence Tier:** Declared strictly per `standards/frontend/acceptance-and-evidence.md` (`SOURCE`, `MOCKED_UI`, `DIST_PREVIEW_E2E`, `INTEGRATED_HOST`, `RELEASE_ENTITLED`, `PHYSICAL`). `SOURCE` or `MOCKED_UI` never satisfies live UI acceptance.
 - [ ] **Accessibility & States:** Keyboard navigation, focus states, empty/loading/error/denied states, and WCAG 2.2 AA contrast verified on real rendered DOM.
+
+## Four-Stage UI Acceptance Separation (Never Collapse — Empirical Lesson: `#39`)
+1. **Technical Completion:** Code compiles, unit/API tests pass, no console errors.
+2. **Functional Journey Completion:** End-to-end operator journeys execute cleanly against the real running backend and database.
+3. **Product Experience Acceptance:** Desktop (`>=1280px`) and tablet/mobile (`<=768px`/`320px`) ergonomics, visual hierarchy, copy clarity, and WCAG 2.2 AA polish verified on real browser captures.
+4. **Client DAT (Delivery Acceptance Testing):** Independent operator/client acceptance on target workflows — never self-awarded by an agent or implied by green unit tests.

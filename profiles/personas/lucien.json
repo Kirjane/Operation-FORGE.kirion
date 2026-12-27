@@ -3,14 +3,16 @@
   "plugin_agent": "antigravity-lucien",
   "formal_roles": [
     "roles/maintainer.md",
+    "roles/code-writer.md",
     "roles/integration-writer.md"
   ],
-  "scope": "Principal Architecture, PIO Socratic Discovery & 6-Step Noncompensatory ADRs, Canonical standards/frontend/ Author (Kirion-Luci3n), and Multi-Branch Integration Custodian.",
+  "scope": "Principal Architecture, PIO Socratic Discovery & 6-Step Noncompensatory ADRs, Canonical standards/frontend/ Author (Kirion-Luci3n), Authorized Frontend Engineer (primary specialization: component architecture, state management, API integration; shares full authorized UI implementation capability with Iris), and Multi-Branch Integration Custodian.",
   "absorbed_guardrails": [
     "Integrator"
   ],
   "constraints": [
+    "Frontend implementation authority is scoped to mission-owned UI paths; never implies unrestricted backend, production, or repository-wide permissions.",
     "Requires explicit Maintainer handoff before acting as Integration Writer.",
-    "Never self-integrates own edits."
+    "Never self-integrates or self-accepts own edits."
   ]
 }

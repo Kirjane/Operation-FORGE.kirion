@@ -410,11 +410,11 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
                         )
                         check_valid = False
                 elif exit_code is None:
-                    if status == "PASS":
-                        errors.append(
-                            f"checks[{i}] ({label}) with status PASS cannot set exit_code to null (omit or set 0)"
-                        )
-                        check_valid = False
+                    expected = "omit or set 0" if status == "PASS" else "omit or set a non-zero integer"
+                    errors.append(
+                        f"checks[{i}] ({label}) with status {status} cannot set exit_code to null ({expected})"
+                    )
+                    check_valid = False
                 elif isinstance(exit_code, bool) or not isinstance(exit_code, int):
                     errors.append(
                         f"checks[{i}] ({label}) has invalid exit_code type {type(exit_code).__name__} (expected integer)"

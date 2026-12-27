@@ -159,6 +159,20 @@ class ForgeCliTests(unittest.TestCase):
         self.assertEqual(fail_bad_type["status"], "FAIL")
         self.assertTrue(any("invalid exit_code type" in e for e in fail_bad_type["errors"]), fail_bad_type)
 
+        fail_null = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "tests", "status": "FAIL", "exit_code": None}])
+        )
+        self.assertEqual(fail_null["status"], "FAIL")
+        self.assertTrue(any("reported FAIL" in e for e in fail_null["errors"]), fail_null)
+        self.assertTrue(any("with status FAIL cannot set exit_code to null" in e for e in fail_null["errors"]), fail_null)
+
+        fail_nonzero = forge_cli.verify_evidence_receipt(
+            dict(base_receipt, checks=[{"name": "tests", "status": "FAIL", "exit_code": 1}])
+        )
+        self.assertEqual(fail_nonzero["status"], "FAIL")
+        self.assertTrue(any("reported FAIL" in e for e in fail_nonzero["errors"]), fail_nonzero)
+        self.assertFalse(any("exit_code" in e for e in fail_nonzero["errors"]), fail_nonzero)
+
         # Missing/empty check name fails closed
         unnamed = forge_cli.verify_evidence_receipt(
             dict(base_receipt, checks=[{"name": "   ", "status": "PASS", "exit_code": 0}])

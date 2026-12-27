@@ -65,12 +65,13 @@ next_protocol: <protocols/project-inception.md | protocols/writer-execution.md |
 
 ## Shared PR Evidence Receipt Schema (Cross-Host Parity)
 
-Every `MEDIUM` / `HIGH` / `CRITICAL` PR across Antigravity, ChatGPT, Codex, and Claude Code emits the same verifiable JSON receipt validated by `python tools/forge_cli.py verify-evidence`. Write the receipt as an external/PR/CI artifact (e.g., `.tmp/evidence-receipt.json` ignored by Git or attached to the PR description) — never commit it inside the candidate commit whose `candidate_sha` it hashes:
+Every PR across Antigravity, ChatGPT, Codex, and Claude Code embeds a fenced `forge-evidence-receipt` JSON block directly in the **PR description** (never committed inside the candidate commit whose `candidate_sha` it hashes). GitHub Actions CI enforces exact SHA binding (`candidate_sha == pull_request.head.sha`, `base_sha == pull_request.base.sha` — never the synthetic merge commit) via `python tools/forge_cli.py verify-pr-receipt`, paired with live CI test execution (`entity_check.py --ci` + `check-diff --risk HIGH`):
 
-```json
+````markdown
+```json forge-evidence-receipt
 {
-  "candidate_sha": "<40-char-sha>",
-  "base_sha": "<40-char-sha>",
+  "candidate_sha": "<exact-40-char-pr-head-sha>",
+  "base_sha": "<exact-40-char-pr-base-sha>",
   "profile": "csharp_aspnet | php_laravel | frontend_web | high_integrity | generic",
   "skills_read": ["kirion-core", "kirion-worker"],
   "standard_domains_read": [],
@@ -81,6 +82,10 @@ Every `MEDIUM` / `HIGH` / `CRITICAL` PR across Antigravity, ChatGPT, Codex, and 
   ],
   "ui_artifacts": { "desktop": [], "mobile": [] },
   "persistent_upgrade_proof": null,
-  "lesson_closeout": "PENDING_PR | NO_LESSON_EXTRACTED"
+  "lesson_closeout": "PENDING_PR | NO_LESSON_EXTRACTED | MERGED"
 }
 ```
+````
+
+> **Honest Scope:** `verify-pr-receipt` enforces structural completeness, non-inflation rules, and exact PR head/base SHA binding on the self-reported receipt. Actual test execution proof comes from CI running the repository test suite directly.
+> **Memory Standing vs. Discovery Provenance:** `.forge/LESSONS.md` records emitted by `cli.js handback` default to memory standing `HYPOTHESIS` (`HYPOTHESIS | SUPPORTED | VERIFIED | STALE`) until human PR review promotes them; this is distinct from `AGENT_PROPOSED` Socratic decision provenance in `protocols/project-inception.md`.

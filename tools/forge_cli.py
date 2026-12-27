@@ -409,6 +409,105 @@ def verify_evidence_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     return {"status": "PASS" if not errors else "FAIL", "errors": errors, "warnings": warnings}
 
 
+_FENCED_BLOCK_RE = re.compile(
+    r"(?m)^(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)\r?\n(?P=fence)[ \t]*$",
+    re.DOTALL,
+)
+
+
+def extract_pr_evidence_receipt(pr_body: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract a single fenced JSON PR Evidence Receipt from a GitHub PR description.
+
+    Prefers blocks explicitly tagged ```json forge-evidence-receipt (or ```forge-evidence-receipt).
+    Falls back to generic ```json blocks containing receipt fields (`candidate_sha` / `evidence_tier`).
+    Fails closed on missing, malformed, non-object, or multiple receipt blocks.
+    """
+    text = str(pr_body or "").replace("\r\n", "\n").replace("\r", "\n")
+    tagged_blocks: list[str] = []
+    generic_json_blocks: list[str] = []
+
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        info = match.group("info").strip().lower()
+        body = match.group("body").strip()
+        tokens = info.split()
+        if "forge-evidence-receipt" in tokens:
+            tagged_blocks.append(body)
+        elif tokens and tokens[0] == "json":
+            generic_json_blocks.append(body)
+
+    if tagged_blocks:
+        if len(tagged_blocks) > 1:
+            return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(tagged_blocks)} forge-evidence-receipt blocks"]
+        try:
+            parsed = json.loads(tagged_blocks[0])
+        except json.JSONDecodeError as exc:
+            return None, [f"MALFORMED_RECEIPT_JSON: {exc.msg}"]
+        if not isinstance(parsed, dict):
+            return None, ["MALFORMED_RECEIPT_JSON: receipt must be a JSON object"]
+        return parsed, []
+
+    matched_receipts: list[dict[str, Any]] = []
+    parse_errors: list[str] = []
+    for raw in generic_json_blocks:
+        looks_like_receipt = '"candidate_sha"' in raw or '"evidence_tier"' in raw
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            if looks_like_receipt:
+                parse_errors.append(f"MALFORMED_RECEIPT_JSON: {exc.msg}")
+            continue
+        if isinstance(parsed, dict) and ("candidate_sha" in parsed or "evidence_tier" in parsed):
+            matched_receipts.append(parsed)
+
+    if parse_errors:
+        return None, parse_errors
+    if not matched_receipts:
+        return None, ["MISSING_PR_EVIDENCE_RECEIPT: PR description must include a ```json forge-evidence-receipt block"]
+    if len(matched_receipts) > 1:
+        return None, [f"MULTIPLE_RECEIPT_BLOCKS: found {len(matched_receipts)} JSON receipt blocks"]
+    return matched_receipts[0], []
+
+
+def verify_pr_receipt(
+    pr_body: str,
+    expected_head_sha: str,
+    expected_base_sha: str,
+) -> dict[str, Any]:
+    """Verify PR-body evidence receipt structure and exact PR head/base SHA binding."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    head = (expected_head_sha or "").strip().lower()
+    base = (expected_base_sha or "").strip().lower()
+    if not is_valid_git_sha(head):
+        errors.append(f"INVALID_EXPECTED_HEAD_SHA: {expected_head_sha!r}")
+    if not is_valid_git_sha(base):
+        errors.append(f"INVALID_EXPECTED_BASE_SHA: {expected_base_sha!r}")
+
+    receipt, extract_errors = extract_pr_evidence_receipt(pr_body)
+    errors.extend(extract_errors)
+
+    if receipt is not None:
+        ev = verify_evidence_receipt(receipt)
+        errors.extend(ev["errors"])
+        warnings.extend(ev["warnings"])
+        cand = str(receipt.get("candidate_sha") or "").strip().lower()
+        rbase = str(receipt.get("base_sha") or "").strip().lower()
+        if is_valid_git_sha(head) and cand != head:
+            errors.append(f"CANDIDATE_SHA_MISMATCH: receipt={cand or 'MISSING'} expected_pr_head={head}")
+        if is_valid_git_sha(base) and rbase != base:
+            errors.append(f"BASE_SHA_MISMATCH: receipt={rbase or 'MISSING'} expected_pr_base={base}")
+
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "expected_head_sha": head,
+        "expected_base_sha": base,
+        "attestation_scope": "STRUCTURAL_AND_SHA_BOUND_SELF_REPORTED",
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def verify_plugin_package(plugin_dir: Path = PLUGIN_DIR, repo_root: Path = ROOT) -> dict[str, Any]:
     errors: list[str] = []
     manifest_path = plugin_dir / "plugin.json"
@@ -569,6 +668,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ev = sub.add_parser("verify-evidence", help="Validate shared PR Evidence Receipt JSON")
     p_ev.add_argument("receipt", type=Path)
 
+    p_pr = sub.add_parser("verify-pr-receipt", help="Extract & verify PR-body Evidence Receipt bound to exact PR head/base SHAs")
+    p_pr.add_argument("--expected-head", required=True, help="Exact 40-char PR head SHA (never synthetic merge SHA)")
+    p_pr.add_argument("--expected-base", required=True, help="Exact 40-char PR base SHA")
+    p_pr.add_argument("--pr-body-file", type=Path, default=None, help="Path to file containing PR description Markdown")
+    p_pr.add_argument("--pr-body-env", default=None, help="Environment variable name holding PR description Markdown")
+
     p_pack = sub.add_parser("pack-digest", help="Compute deterministic SHA-256 over loaded skills & frontend domains")
     p_pack.add_argument("--skills", required=True, help="Comma-separated skill slugs")
     p_pack.add_argument("--domains", default="", help="Optional comma-separated standards/frontend domains")
@@ -594,6 +699,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "verify-evidence":
         res = verify_evidence_receipt(json.loads(args.receipt.read_text(encoding="utf-8")))
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
+    if args.cmd == "verify-pr-receipt":
+        if args.pr_body_file is not None:
+            pr_body = args.pr_body_file.read_text(encoding="utf-8", errors="replace")
+        elif args.pr_body_env:
+            pr_body = os.environ.get(args.pr_body_env, "")
+        else:
+            pr_body = sys.stdin.read()
+        res = verify_pr_receipt(pr_body, args.expected_head, args.expected_base)
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "PASS" else 1
     if args.cmd == "pack-digest":

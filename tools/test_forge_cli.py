@@ -2,7 +2,10 @@
 """Unit tests for pure-stdlib tools/forge_cli.py."""
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -147,6 +150,71 @@ class ForgeCliTests(unittest.TestCase):
             self.assertTrue(any("SECRET_DETECTED:github_pat_classic:src/app.py" in v for v in res["violations"]), res)
             self.assertTrue(any("TEST_SKIP_INTRODUCED:tests/test_app.py" in v for v in res["violations"]), res)
             self.assertTrue(any("TEST_ASSERTION_DELETED:tests/test_app.py" in v for v in res["violations"]), res)
+
+    def test_verify_pr_receipt_parsing_sha_binding_and_fail_closed_cases(self):
+        head = "a" * 40
+        base = "b" * 40
+        receipt = {
+            "candidate_sha": head,
+            "base_sha": base,
+            "profile": "generic",
+            "skills_read": ["kirion-core", "kirion-worker"],
+            "standard_domains_read": [],
+            "pack_sha256": "c" * 64,
+            "evidence_tier": "TESTED",
+            "checks": [{"name": "entity_check", "status": "PASS", "exit_code": 0}],
+            "ui_artifacts": {"desktop": [], "mobile": []},
+            "persistent_upgrade_proof": None,
+            "lesson_closeout": "NO_LESSON_EXTRACTED",
+        }
+        # CRLF PR body matching GitHub PR descriptions
+        pr_body = f"## Summary\r\n\r\n```json forge-evidence-receipt\r\n{json.dumps(receipt, indent=2)}\r\n```\r\n"
+        ok = forge_cli.verify_pr_receipt(pr_body, head, base)
+        self.assertEqual(ok["status"], "PASS", ok)
+        self.assertEqual(ok["attestation_scope"], "STRUCTURAL_AND_SHA_BOUND_SELF_REPORTED")
+
+        # Generic ```json fallback also works when unique
+        generic_body = f"Notes\n```json\n{json.dumps(receipt)}\n```\n"
+        self.assertEqual(forge_cli.verify_pr_receipt(generic_body, head, base)["status"], "PASS")
+
+        # Missing receipt fails closed
+        missing = forge_cli.verify_pr_receipt("## Summary\nNo receipt here.\n", head, base)
+        self.assertEqual(missing["status"], "FAIL")
+        self.assertTrue(any("MISSING_PR_EVIDENCE_RECEIPT" in e for e in missing["errors"]))
+
+        # Malformed JSON fails closed
+        malformed = forge_cli.verify_pr_receipt("```json forge-evidence-receipt\n{bad json\n```", head, base)
+        self.assertEqual(malformed["status"], "FAIL")
+        self.assertTrue(any("MALFORMED_RECEIPT_JSON" in e for e in malformed["errors"]))
+
+        # Multiple receipt blocks fail closed
+        dup_body = pr_body + "\n" + pr_body
+        dup = forge_cli.verify_pr_receipt(dup_body, head, base)
+        self.assertEqual(dup["status"], "FAIL")
+        self.assertTrue(any("MULTIPLE_RECEIPT_BLOCKS" in e for e in dup["errors"]))
+
+        # Synthetic/stale head SHA mismatch fails closed
+        wrong_head = forge_cli.verify_pr_receipt(pr_body, "d" * 40, base)
+        self.assertEqual(wrong_head["status"], "FAIL")
+        self.assertTrue(any("CANDIDATE_SHA_MISMATCH" in e for e in wrong_head["errors"]))
+
+        # Base SHA mismatch fails closed
+        wrong_base = forge_cli.verify_pr_receipt(pr_body, head, "e" * 40)
+        self.assertEqual(wrong_base["status"], "FAIL")
+        self.assertTrue(any("BASE_SHA_MISMATCH" in e for e in wrong_base["errors"]))
+
+        # Live CLI invocation via --pr-body-env (safe against untrusted PR description shell metacharacters)
+        env = dict(os.environ, TEST_PR_BODY=pr_body + "\n$(rm -rf /)\n")
+        proc = subprocess.run(
+            [sys.executable, "-m", "tools.forge_cli", "verify-pr-receipt",
+             "--pr-body-env", "TEST_PR_BODY", "--expected-head", head, "--expected-base", base],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["status"], "PASS")
 
 
 if __name__ == "__main__":

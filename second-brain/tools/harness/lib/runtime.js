@@ -208,7 +208,9 @@ function doctor(root = repoRoot(), options = {}) {
   }
   for (const g of cfg.gates.gates || []) {
     if (!STAGE_ORDER.includes(g.stage)) errors.push(`Gate ${g.id} has unknown stage ${g.stage}`);
-    for (const req of g.requirements || []) {
+    const reqs = Array.isArray(g.requirements) ? g.requirements : (g.requirement ? [g.requirement] : []);
+    if (reqs.length === 0) errors.push(`Gate ${g.id} is missing requirement`);
+    for (const req of reqs) {
       if (!REQUIREMENT_KINDS.includes(req.kind)) errors.push(`Gate ${g.id} has unknown requirement kind ${req.kind}`);
       if (req.kind === 'internal' && !INTERNAL_CHECKS.includes(req.check)) errors.push(`Gate ${g.id} has unknown internal check ${req.check}`);
     }

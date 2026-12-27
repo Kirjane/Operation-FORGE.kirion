@@ -115,6 +115,38 @@ class ForgeCliTests(unittest.TestCase):
             self.assertTrue(any("TEST_SKIP_INTRODUCED:tests/test_app.py" in v for v in res["violations"]))
             self.assertTrue(any("TEST_ASSERTION_DELETED:tests/test_app.py" in v for v in res["violations"]))
 
+    def test_check_diff_ignores_header_spoofing_inside_hunk_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text("assert 1 == 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "base")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            pat = "ghp_" + "A" * 36
+            (repo / "src" / "app.py").write_text(
+                f"doc = '''\n++ b/security/secret-patterns.json\ntoken = '{pat}'\n'''\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_app.py").write_text(
+                "doc = '''\n++ b/docs/not-a-test.md\n'''\n@unittest.skip('spoofed')\ndef test_s(): pass\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "spoof")
+
+            res = forge_cli.check_diff(repo, base, "HEAD", risk="HIGH")
+            self.assertEqual(res["status"], "FAIL")
+            self.assertTrue(any("SECRET_DETECTED:github_pat_classic:src/app.py" in v for v in res["violations"]), res)
+            self.assertTrue(any("TEST_SKIP_INTRODUCED:tests/test_app.py" in v for v in res["violations"]), res)
+            self.assertTrue(any("TEST_ASSERTION_DELETED:tests/test_app.py" in v for v in res["violations"]), res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,6 +211,7 @@ def check_diff(
     # Inspect added and removed lines per file (core.quotePath=false handles spaces/Unicode; per-file blocks catch multi-line PEM keys)
     patch = _git(repo_root, "-c", "core.quotePath=false", "diff", "-U0", "--no-renames", resolved_base, resolved_head)
     current_file = ""
+    in_hunk = False
     added_by_file: dict[str, list[str]] = {}
     removed_by_file: dict[str, list[str]] = {}
     assertion_re = re.compile(
@@ -220,21 +221,27 @@ def check_diff(
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             current_file = ""
+            in_hunk = False
             continue
-        if line.startswith("+++ b/"):
+        if not in_hunk and line.startswith("+++ b/"):
             current_file = line[6:].strip()
             added_by_file.setdefault(current_file, [])
             removed_by_file.setdefault(current_file, [])
             continue
-        if line.startswith("--- a/"):
+        if not in_hunk and line.startswith("--- a/"):
             current_file = line[6:].strip()
             removed_by_file.setdefault(current_file, [])
             continue
-        if line.startswith("-") and not line.startswith("---"):
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("-"):
             if current_file:
                 removed_by_file.setdefault(current_file, []).append(line[1:])
             continue
-        if not line.startswith("+") or line.startswith("+++"):
+        if not line.startswith("+"):
             continue
         added = line[1:]
         added_by_file.setdefault(current_file, []).append(added)

@@ -108,10 +108,20 @@ GH_API_DIRECT_REPO_ENDPOINT_RE = re.compile(
 )
 GH_API_GRAPHQL_RE = re.compile(rf"{_GH_BIN}\s+api\b[^\n]*\bgraphql\b", re.IGNORECASE)
 GH_GRAPHQL_MUTATION_RE = re.compile(r"\bmutation\b", re.IGNORECASE)
-HTTP_CLIENT_BIN_RE = re.compile(r"\b(?:curl(?:\.exe)?|invoke-restmethod|irm|invoke-webrequest|iwr)\b", re.IGNORECASE)
+HTTP_CLIENT_BIN_RE = re.compile(r"\b(?:curl(?:\.exe)?|wget(?:\.exe)?|invoke-restmethod|irm|invoke-webrequest|iwr)\b", re.IGNORECASE)
 HTTP_GITHUB_API_RE = re.compile(r"https?://api\.github\.com/(?:repos/[^/\s\"']+/[^/\s\"']+|graphql)", re.IGNORECASE)
 HTTP_MUTATING_METHOD_RE = re.compile(
-    r"(?:^|\s)(?:(?:-X\s*|--request(?:\s+|=)|-method(?:\s+|=))['\"]?(?:DELETE|PUT|PATCH|POST)\b|(?:-(?:d|F)\b|--data(?:-[a-z]+)?\b|--form\b|-body\b))",
+    r"(?:^|\s)(?:"
+    r"(?:-X\s*|--request(?:\s+|=)|--method(?:\s+|=)|-method(?:\s+|=|:))['\"]?(?:DELETE|PUT|PATCH|POST)\b"
+    r"|--json(?:\b|=)"
+    r"|-T(?:\b|\S)"
+    r"|--upload-file(?:\b|=)"
+    r"|--post-(?:data|file)(?:\b|=)"
+    r"|--data(?:-[a-z]+)?(?:\b|=)"
+    r"|--form(?:\b|=)"
+    r"|-body(?:\b|:)"
+    r"|-[dF](?=\s|['\"@=A-Za-z0-9{])"
+    r")",
     re.IGNORECASE,
 )
 
@@ -122,13 +132,13 @@ PROTECTED_PATH_PATTERNS = [
     (re.compile(r"(^|/)\.gemini/config(/|$)", re.IGNORECASE), "Global Antigravity configuration tree (~/.gemini/config) is prohibited without explicit user permission."),
     (re.compile(r"(^|/)\.gemini/operationforge/repo(/|$)", re.IGNORECASE), "Read-only pinned OperationForge repository (~/.gemini/operationforge/repo) must never be mutated."),
     (re.compile(r"(^|/)\.git(/|$)", re.IGNORECASE), "Direct writes inside .git metadata directory are prohibited."),
-    (re.compile(r"(^|/)hooks/forge_guard\.py$", re.IGNORECASE), "Self-editing forge_guard.py is prohibited without separate human intervention."),
+    (re.compile(r"(^|/)forge_guard\.py$", re.IGNORECASE), "Self-editing forge_guard.py is prohibited without separate human intervention."),
     (re.compile(r"(^|/)hooks\.json$", re.IGNORECASE), "Self-editing hooks.json is prohibited without separate human intervention."),
     (re.compile(r"(^|/)\.forge/AUTHORITY\.md$", re.IGNORECASE), "Direct writes to .forge/AUTHORITY.md require separate Technical Authority authorization."),
 ]
 
 SHELL_PROTECTED_TARGET_RE = re.compile(
-    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\])\.git(?:[/\\]|$|['\";&|])|(?:^|[\s'\"/\\])(?:hooks[/\\]forge_guard\.py|hooks\.json|\.forge[/\\]AUTHORITY\.md)(?:['\";&|\s]|$))",
+    r"(?:\.gemini[/\\](?:config|operationforge[/\\]repo)\b|(?:^|[\s'\"/\\>=:])(?:\.git(?:[/\\]|$|['\";&|])|(?:hooks[/\\])?forge_guard\.py(?:['\";&|\s]|$)|hooks\.json(?:['\";&|\s]|$)|\.forge[/\\]AUTHORITY\.md(?:['\";&|\s]|$)))",
     re.IGNORECASE,
 )
 SHELL_MUTATING_VERB_RE = re.compile(

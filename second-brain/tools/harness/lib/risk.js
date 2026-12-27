@@ -116,10 +116,15 @@ function scoreRisk(task, type, baseSignals, cfg, options = {}) {
   const dims = {};
   for (const d of cfg.dimensions || []) dims[d] = 0;
 
-  const base = (cfg.base && cfg.base[type]) || {};
-  for (const [k, v] of Object.entries(base)) if (k in dims) dims[k] = clamp(Math.max(dims[k], v));
-
   const mandatoryMinimums = {};
+  const base = (cfg.base && cfg.base[type]) || {};
+  for (const [k, v] of Object.entries(base)) {
+    if (k in dims) {
+      mandatoryMinimums[k] = Math.max(mandatoryMinimums[k] || 0, clamp(v));
+      dims[k] = clamp(Math.max(dims[k], v));
+    }
+  }
+
   for (const [sig, mins] of Object.entries(cfg.signal_minimums || {})) {
     if (signals[sig] !== true && signals[sig] !== 'UNKNOWN') continue;
     for (const [k, v] of Object.entries(mins)) {

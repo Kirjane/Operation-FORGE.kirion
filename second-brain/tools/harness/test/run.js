@@ -91,9 +91,9 @@ test('evaluateTask enforces blocking gates honestly and forwards throughStage to
   assert.strictEqual(r.route.evaluated_stage, 'PRE_DELIVERY');
 });
 
-test('COG-01: risk_overrides cannot lower signal_minimums or bypass CRITICAL/HIGH safety floors', () => {
+test('risk_overrides cannot lower base or signal floors or bypass CRITICAL/HIGH safety floors', () => {
   const secProd = intake({
-    id: 'test-cog01-crit',
+    id: 'test-risk-floor-critical-override',
     intent: 'Patch production security vulnerability in authentication middleware',
     type: 'BUG_FIX',
     signals: { production: true, security: true },
@@ -105,7 +105,7 @@ test('COG-01: risk_overrides cannot lower signal_minimums or bypass CRITICAL/HIG
   assert.ok(secProd.risk.dimensions.data_sensitivity >= 2);
 
   const fin = intake({
-    id: 'test-cog01-fin',
+    id: 'test-risk-floor-financial-override',
     intent: 'Update cashier payment settlement ledger calculation',
     type: 'BUG_FIX',
     risk_overrides: { financial_impact: 0 },
@@ -113,17 +113,27 @@ test('COG-01: risk_overrides cannot lower signal_minimums or bypass CRITICAL/HIG
   assert.ok(['HIGH', 'CRITICAL'].includes(fin.risk.mode), `Expected HIGH/CRITICAL, got ${fin.risk.mode}`);
   assert.ok(fin.risk.dimensions.financial_impact >= 3);
 
+  const dbBase = intake({
+    id: 'test-risk-floor-database-base-override',
+    intent: 'Alter column nullability on orders table',
+    type: 'DATABASE_CHANGE',
+    risk_overrides: { migration_risk: 0, reversibility: 0, blast_radius: 0 },
+  }, { root: sbRoot, forgeRoot });
+  assert.ok(['HIGH', 'CRITICAL'].includes(dbBase.risk.mode));
+  assert.ok(dbBase.risk.dimensions.migration_risk >= 4);
+  assert.ok(dbBase.risk.consequence_floors_fired.some(f => f.dimension === 'migration_risk'));
+
   assert.throws(() => intake({
-    id: 'test-cog01-unknown-dim',
+    id: 'test-risk-floor-unknown-dimension',
     intent: 'Fix label typo',
     type: 'BUG_FIX',
     risk_overrides: { nonexistent_dimension: 2 },
   }, { root: sbRoot, forgeRoot }), /Unknown risk override dimension/);
 });
 
-test('COG-01: caller signals cannot suppress inferred protected safety signals and malformed scalars fail closed', () => {
+test('caller signals cannot suppress inferred protected safety signals and malformed scalars fail closed', () => {
   const suppressed = intake({
-    id: 'test-cog01-suppress',
+    id: 'test-protected-signals-suppression',
     intent: 'Modify production database payment authorization and billing ledger',
     type: 'BUG_FIX',
     signals: { security: false, production: false, financial: false, auth: false, data: false },

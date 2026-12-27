@@ -76,7 +76,8 @@ function compileContext(root, route, manifest) {
   if(missingRequired.length) return {
     status:'BLOCKED',reason:'required context sources missing',
     missing_required:missingRequired,required_not_loaded:missingRequired,
-    documents:[],unresolved_links:[]
+    document_count:0,total_bytes:0,document_budget:maxDocuments,byte_budget:maxBytes,
+    truncated:false,omitted_optional:[],documents:[],unresolved_links:[]
   };
   const depthFor=kind=>{
     const byKind=(cfg.link_depth_by_seed||{})[kind];

@@ -1,6 +1,6 @@
-# FCI-M02 Wave 1 — Verified Feature Context (candidate)
+# FCI-M02 — Verified Feature Context (Opt-In Primitive)
 
-**Scope:** read-only provenance and source-state inspection. This document and its implementation are a draft candidate, **not deployed memory governance or an authorization service**.
+**Scope:** read-only provenance and source-state inspection wired opt-in into `second-brain/tools/harness/lib/runtime.js` (and enforceable via signed host policy with `requireFeaturePolicy: true`). Output always declares `authority_granted: false`; it is **not an autonomous authorization service**.
 
 ## Source of truth
 
@@ -46,6 +46,4 @@ From the embedded `second-brain/` directory:
 node tools/harness/test/fci-memory.js
 ```
 
-Root integration: `python tools/entity_check.py`. The fixture suite constructs disposable Git repositories and tests missing authority, stale source, invalid contract, supersession, false test PASS, conflicts, and hostile source content. It cannot establish a measurable production hallucination reduction without a controlled downstream pilot.
-
-**Do not merge this Wave 1 PR, adopt KirionForge R2, migrate live project memory or deploy on the strength of source-inspection tests alone.**
+Root integration: `python tools/entity_check.py`. The fixture suite constructs disposable Git repositories and tests missing authority, stale source, invalid contract, supersession, false test PASS, conflicts, signed host policy, and hostile source content. Operational authority still requires explicit Forge Engineer governance.

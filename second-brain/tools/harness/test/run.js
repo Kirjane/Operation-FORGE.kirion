@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { doctor, intake, bootstrapTask, evaluateTask } = require('../lib/runtime');
+const { compileContext } = require('../lib/context');
+const { intakeTask } = require('../lib/intake');
 
 function test(name, fn) {
   fn();
@@ -73,7 +77,7 @@ test('unknown_signals elevate LOW to MEDIUM and record unknown_obligations', () 
   assert.strictEqual(r.risk.unknown_obligations[0].signal, 'migration');
 });
 
-test('evaluateTask enforces blocking gates honestly', () => {
+test('evaluateTask enforces blocking gates honestly and forwards throughStage to routing', () => {
   const r = evaluateTask({
     version: 1,
     id: 'test-eval',
@@ -84,6 +88,97 @@ test('evaluateTask enforces blocking gates honestly', () => {
   }, { version: 1, claims: {} }, { root: sbRoot, forgeRoot, throughStage: 'PRE_DELIVERY' });
   assert.strictEqual(r.verdict, 'BLOCK');
   assert.ok(r.blocking_failures > 0);
+  assert.strictEqual(r.route.evaluated_stage, 'PRE_DELIVERY');
+});
+
+test('COG-01: risk_overrides cannot lower signal_minimums or bypass CRITICAL/HIGH safety floors', () => {
+  const secProd = intake({
+    id: 'test-cog01-crit',
+    intent: 'Patch production security vulnerability in authentication middleware',
+    type: 'BUG_FIX',
+    signals: { production: true, security: true },
+    risk_overrides: { blast_radius: 0, authentication_impact: 0, data_sensitivity: 0 },
+  }, { root: sbRoot, forgeRoot });
+  assert.strictEqual(secProd.risk.mode, 'CRITICAL');
+  assert.ok(secProd.risk.dimensions.blast_radius >= 3);
+  assert.ok(secProd.risk.dimensions.authentication_impact >= 3);
+  assert.ok(secProd.risk.dimensions.data_sensitivity >= 2);
+
+  const fin = intake({
+    id: 'test-cog01-fin',
+    intent: 'Update cashier payment settlement ledger calculation',
+    type: 'BUG_FIX',
+    risk_overrides: { financial_impact: 0 },
+  }, { root: sbRoot, forgeRoot });
+  assert.ok(['HIGH', 'CRITICAL'].includes(fin.risk.mode), `Expected HIGH/CRITICAL, got ${fin.risk.mode}`);
+  assert.ok(fin.risk.dimensions.financial_impact >= 3);
+
+  assert.throws(() => intake({
+    id: 'test-cog01-unknown-dim',
+    intent: 'Fix label typo',
+    type: 'BUG_FIX',
+    risk_overrides: { nonexistent_dimension: 2 },
+  }, { root: sbRoot, forgeRoot }), /Unknown risk override dimension/);
+});
+
+test('COG-01: caller signals cannot suppress inferred protected safety signals and malformed scalars fail closed', () => {
+  const suppressed = intake({
+    id: 'test-cog01-suppress',
+    intent: 'Modify production database payment authorization and billing ledger',
+    type: 'BUG_FIX',
+    signals: { security: false, production: false, financial: false, auth: false, data: false },
+  }, { root: sbRoot, forgeRoot });
+  assert.strictEqual(suppressed.signals.production, true);
+  assert.strictEqual(suppressed.signals.financial, true);
+  assert.strictEqual(suppressed.signals.auth, true);
+  assert.strictEqual(suppressed.signals.data, true);
+  assert.strictEqual(suppressed.signals.security, true);
+  assert.strictEqual(suppressed.risk.mode, 'CRITICAL');
+
+  for (const bad of [0, 'invalid', null, ['security']]) {
+    assert.throws(() => intakeTask({ intent: 'Fix button text', signals: bad }), /signals must be an object/);
+    assert.throws(() => intakeTask({ intent: 'Fix button text', risk_overrides: bad }), /risk_overrides must be an object/);
+  }
+  assert.throws(() => intakeTask({ intent: 'Fix button text', repository: 'not-an-object' }), /repository must be an object/);
+});
+
+test('FCI-M01: compileContext fails closed on missing/overflowing required seeds and exposes optional byte omission', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-fci-m01-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'root.md'), '# Root\nSee [[big-optional]] and [[small-optional]].\n');
+    fs.writeFileSync(path.join(dir, 'big-optional.md'), '# Big\n' + 'X'.repeat(500));
+    fs.writeFileSync(path.join(dir, 'small-optional.md'), '# Small\nok\n');
+
+    const baseManifest = {
+      context: {
+        ignored_directories: [],
+        max_documents: 10,
+        max_bytes: 300,
+        default_link_depth: { LOW: 1, MEDIUM: 1, HIGH: 1, CRITICAL: 1 },
+      },
+    };
+    const missing = compileContext(dir, { rigor_mode: 'LOW', control_roots: ['missing.md'], lanes: [] }, baseManifest);
+    assert.strictEqual(missing.status, 'BLOCKED');
+    assert.strictEqual(missing.truncated, false);
+    assert.strictEqual(missing.document_count, 0);
+    assert.deepStrictEqual(missing.required_not_loaded, ['missing.md']);
+
+    const tinyOverflow = compileContext(dir, { rigor_mode: 'LOW', control_roots: ['root.md'], lanes: [] }, {
+      context: { ...baseManifest.context, max_bytes: 10 },
+    });
+    assert.strictEqual(tinyOverflow.status, 'BLOCKED');
+    assert.strictEqual(tinyOverflow.truncated, true);
+    assert.deepStrictEqual(tinyOverflow.required_not_loaded, ['root.md']);
+
+    const resolved = compileContext(dir, { rigor_mode: 'LOW', control_roots: ['root.md'], lanes: [] }, baseManifest);
+    assert.strictEqual(resolved.status, 'RESOLVED');
+    assert.strictEqual(resolved.truncated, true);
+    assert.ok(resolved.documents.some(d => d.path === 'root.md'));
+    assert.ok(resolved.documents.some(d => d.path === 'small-optional.md'));
+    assert.ok(resolved.omitted_optional.some(o => o.path === 'big-optional.md' && o.reason === 'BYTE_BUDGET'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 console.log('ALL CORE HARNESS TESTS PASSED');

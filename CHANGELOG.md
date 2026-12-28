@@ -2,6 +2,14 @@
 
 All material changes to KIRION Forge doctrine, roles, protocols, templates, evaluations, and tooling are recorded here.
 
+## Unreleased — FORGE Operational Lifecycle Engine (`feat/operational-lifecycle-engine`)
+
+### Added
+- **Core Principle #11 — Operational Coherence Outranks Feature Existence (`doctrine/core-principles.md`, `checklists/acceptance.md`, `checklists/ui-journey-oracle.md`, `profiles/high_integrity.json`):** Establishes that a feature is complete only when its entire operational lifecycle, backend-owned state transitions, authorization, progressive information barriers, failure/interruption handling, and end-to-end operator journey are implemented and verified.
+- **Canonical Lifecycle Standard, Schema & POS Shift Blueprint (`standards/lifecycle/`, `schemas/operational-lifecycle.schema.json`):** Adds machine-readable `operational-lifecycle.schema.json`, `standards/lifecycle/{README.md,activation.json,conformance-matrix.md}`, and reference `standards/lifecycle/blueprints/pos-shift-lifecycle.json` (`CLOSED → ACTIVE ⇄ PAUSED → CLOSING_BLIND_COUNT → CLOSING_RECONCILIATION → [CLOSING_AUTHORIZATION] → CLOSED`) with pluggable business-policy hooks.
+- **Mechanical CLI Validator (`tools/forge_cli.py validate-lifecycle` + `tools/forge_check.py`):** Validates JSON Schema conformance, state reachability, closed-loop re-lock integrity, locked-surface operational guards, and server-enforced blind-phase field redaction, backed by positive and negative unit tests in `tools/test_forge_cli.py`.
+- **Shared Reusable Fleet Libraries (`libraries/operational-lifecycle/`):** Zero-external-dependency **C# / .NET 10** (`Forge.OperationalLifecycle` + xUnit conformance suite) and **TypeScript** (`@forge/operational-lifecycle` + Node test suite) libraries enforcing backend-owned transitions, blind cash barriers, pluggable `IPosShiftPolicy` variance/meter rules, and state-driven UI view-model derivation.
+
 ## v1.0.2 — Host-Agnostic CI Enforcement Choke Point
 
 ### Enforced & Clarified

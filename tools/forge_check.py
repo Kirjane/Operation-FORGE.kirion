@@ -41,6 +41,8 @@ REQUIRED_DIRS = [
     "00_START_HERE",
     ".agents/skills",
     "standards/frontend",
+    "standards/lifecycle",
+    "libraries/operational-lifecycle",
     "profiles",
     "doctrine",
     "roles",
@@ -179,20 +181,21 @@ def cmd_skills() -> int:
     if sorted(cat_slugs) != sorted(disk_slugs):
         failures.append("catalog.json slugs do not match .agents/skills/*/SKILL.md on disk")
 
-    # Verify standards/frontend/activation.json paths exist
-    act_path = ROOT / "standards" / "frontend" / "activation.json"
-    if not act_path.is_file():
-        failures.append("missing standards/frontend/activation.json")
-    else:
-        act = json.loads(act_path.read_text(encoding="utf-8"))
-        for key in ("mandatory_entrypoint", "entrypoint"):
-            if isinstance(act.get(key), str) and not (ROOT / act[key]).is_file():
-                failures.append(f"activation.json missing file: {act[key]}")
-        for dom, spec in (act.get("domains") or {}).items():
-            paths = spec if isinstance(spec, list) else (spec.get("files") or spec.get("documents") or [])
-            for rp in paths:
-                if not (ROOT / rp).is_file():
-                    failures.append(f"activation.json domain {dom} missing file: {rp}")
+    # Verify standards/frontend/activation.json and standards/lifecycle/activation.json paths exist
+    for act_rel in ("standards/frontend/activation.json", "standards/lifecycle/activation.json"):
+        act_path = ROOT / act_rel
+        if not act_path.is_file():
+            failures.append(f"missing {act_rel}")
+        else:
+            act = json.loads(act_path.read_text(encoding="utf-8"))
+            for key in ("mandatory_entrypoint", "entrypoint"):
+                if isinstance(act.get(key), str) and not (ROOT / act[key]).is_file():
+                    failures.append(f"{act_rel} missing file: {act[key]}")
+            for dom, spec in (act.get("domains") or {}).items():
+                paths = spec if isinstance(spec, list) else (spec.get("files") or spec.get("documents") or [])
+                for rp in paths:
+                    if not (ROOT / rp).is_file():
+                        failures.append(f"{act_rel} domain {dom} missing file: {rp}")
 
     if failures:
         print("FORGE SKILLS: FAIL")
@@ -277,6 +280,19 @@ def cmd_schemas() -> int:
         },
     }
     failures.extend(forge_cli.validate_against_schema(json.loads((ROOT / "security/secret-patterns.json").read_text(encoding="utf-8")), secret_schema, "secret-patterns"))
+
+    # Validate canonical POS Shift Operational Lifecycle blueprint against operational-lifecycle.schema.json
+    pos_bp = ROOT / "standards" / "lifecycle" / "blueprints" / "pos-shift-lifecycle.json"
+    lc_schema = ROOT / "schemas" / "operational-lifecycle.schema.json"
+    if not pos_bp.is_file():
+        failures.append("missing standards/lifecycle/blueprints/pos-shift-lifecycle.json")
+    elif lc_schema.is_file():
+        lc_res = forge_cli.validate_operational_lifecycle(
+            json.loads(pos_bp.read_text(encoding="utf-8")),
+            schema=json.loads(lc_schema.read_text(encoding="utf-8")),
+        )
+        if lc_res["status"] != "PASS":
+            failures.extend(f"pos-shift-lifecycle: {err}" for err in lc_res["errors"])
 
     if checked == 0:
         failures.append("no *.schema.json files found")

@@ -41,3 +41,7 @@ Load current task state and current project truth by default. Retrieve historica
 ## 10. Completed work should strengthen the next execution
 
 Material state changes should update the appropriate durable memory, evidence, or decision record so the next worker starts from a stronger state.
+
+## 11. Operational coherence outranks feature existence
+
+A feature is not complete just because its UI and API exist. It is complete only when its entire operational lifecycle, backend-owned state transitions, authorization boundaries, progressive workflows, failure and interruption handling, and end-to-end operator journey have been implemented and verified. See [Operational Lifecycle Standard](../standards/lifecycle/README.md).

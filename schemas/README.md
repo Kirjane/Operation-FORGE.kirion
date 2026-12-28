@@ -16,6 +16,7 @@ Load a specific schema when generating or validating its corresponding machine-r
 - `sandbox-capsule.schema.json`
 - `evidence-manifest.schema.json`
 - `active-work.schema.json`
+- `operational-lifecycle.schema.json`
 
 All schemas declare version `1` contracts and use JSON Schema 2020-12.
 

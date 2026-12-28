@@ -202,7 +202,7 @@ def cmd_skills() -> int:
         for f in failures:
             print(f"FAIL: {f}")
         return 1
-    print(f"FORGE SKILLS: PASS ({len(disk_slugs)} flat skills + catalog + frontend activation verified)")
+    print(f"FORGE SKILLS: PASS ({len(disk_slugs)} flat skills + catalog + frontend & lifecycle activations verified)")
     return 0
 
 
@@ -281,18 +281,26 @@ def cmd_schemas() -> int:
     }
     failures.extend(forge_cli.validate_against_schema(json.loads((ROOT / "security/secret-patterns.json").read_text(encoding="utf-8")), secret_schema, "secret-patterns"))
 
-    # Validate canonical POS Shift Operational Lifecycle blueprint against operational-lifecycle.schema.json
-    pos_bp = ROOT / "standards" / "lifecycle" / "blueprints" / "pos-shift-lifecycle.json"
+    # Validate all Operational Lifecycle blueprints fail-closed against operational-lifecycle.schema.json
+    bp_dir = ROOT / "standards" / "lifecycle" / "blueprints"
     lc_schema = ROOT / "schemas" / "operational-lifecycle.schema.json"
-    if not pos_bp.is_file():
-        failures.append("missing standards/lifecycle/blueprints/pos-shift-lifecycle.json")
-    elif lc_schema.is_file():
-        lc_res = forge_cli.validate_operational_lifecycle(
-            json.loads(pos_bp.read_text(encoding="utf-8")),
-            schema=json.loads(lc_schema.read_text(encoding="utf-8")),
-        )
-        if lc_res["status"] != "PASS":
-            failures.extend(f"pos-shift-lifecycle: {err}" for err in lc_res["errors"])
+    if not lc_schema.is_file():
+        failures.append("missing schemas/operational-lifecycle.schema.json")
+    else:
+        blueprints = sorted(bp_dir.glob("*.json")) if bp_dir.is_dir() else []
+        if not blueprints:
+            failures.append("no operational lifecycle blueprints found under standards/lifecycle/blueprints/")
+        else:
+            schema_obj = forge_cli._strict_json_loads(lc_schema.read_text(encoding="utf-8"))
+            for bp in blueprints:
+                try:
+                    bp_obj = forge_cli._strict_json_loads(bp.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, ValueError) as exc:
+                    failures.append(f"{rel(bp)} invalid/duplicate JSON: {exc}")
+                    continue
+                lc_res = forge_cli.validate_operational_lifecycle(bp_obj, schema=schema_obj)
+                if lc_res["status"] != "PASS":
+                    failures.extend(f"{rel(bp)}: {err}" for err in lc_res["errors"])
 
     if checked == 0:
         failures.append("no *.schema.json files found")

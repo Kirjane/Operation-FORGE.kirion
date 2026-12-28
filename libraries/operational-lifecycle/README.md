@@ -4,7 +4,7 @@ Reusable, zero-external-dependency fleet adapters implementing the [FORGE Operat
 
 ## Available Stack Modules
 
-- **C# / .NET 10:** [csharp/README.md](csharp/README.md) — Backend-owned state machine, operational guards (`409`/`403`), server-enforced blind cash redaction, pluggable `IPosShiftPolicy`, and full xUnit conformance suite.
+- **C# / .NET 10:** [csharp/README.md](csharp/README.md) — Backend-owned state machine, canonical `UPPER_SNAKE_CASE` wire JSON (`LifecycleJsonOptions.Default`), operational guards (`409`/`403`), compare-and-set version checks (`LC-11`), server-enforced blind cash redaction, pluggable `IPosShiftPolicy`, and xUnit unit conformance suite *(host apps still supply durable DB idempotency replay `LC-03`)*.
 - **TypeScript / React:** [typescript/README.md](typescript/README.md) — Server-snapshot types, action/operation guard selectors, progressive workflow step routing, and blind-barrier client assertions.
 
 ## Design Rules

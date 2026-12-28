@@ -1,4 +1,24 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace Forge.OperationalLifecycle;
+
+public static class LifecycleJsonOptions
+{
+    public static JsonSerializerOptions Default { get; } = CreateDefault();
+
+    public static JsonSerializerOptions CreateDefault()
+    {
+        var opts = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+            WriteIndented = false
+        };
+        opts.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseUpper, allowIntegerValues: false));
+        return opts;
+    }
+}
 
 public enum OperationalSurface
 {

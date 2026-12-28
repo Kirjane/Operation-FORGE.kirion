@@ -373,7 +373,7 @@ class ForgeCliTests(unittest.TestCase):
         ok = forge_cli.validate_operational_lifecycle(base_spec, schema=schema)
         self.assertEqual(ok["status"], "PASS", ok)
         self.assertEqual(ok["state_count"], 6)
-        self.assertEqual(ok["transition_count"], 8)
+        self.assertEqual(ok["transition_count"], 9)
 
         # CLI invocation passes
         proc = subprocess.run(
@@ -439,6 +439,38 @@ class ForgeCliTests(unittest.TestCase):
         ui_res = forge_cli.validate_operational_lifecycle(unlocked_init, schema=schema)
         self.assertEqual(ui_res["status"], "FAIL")
         self.assertTrue(any("INITIAL_STATE_MUST_BE_LOCKED" in e for e in ui_res["errors"]))
+
+        # Negative 7: PROGRESSIVE_STEP with persisted=false or resumable=false fails closed
+        non_resumable = json.loads(json.dumps(base_spec))
+        for st in non_resumable["states"]:
+            if st["id"] == "CLOSING_BLIND_COUNT":
+                st["resumable"] = False
+        nr_res = forge_cli.validate_operational_lifecycle(non_resumable, schema=schema)
+        self.assertEqual(nr_res["status"], "FAIL")
+        self.assertTrue(any("PROGRESSIVE_STEP_MUST_BE_PERSISTED_AND_RESUMABLE" in e for e in nr_res["errors"]))
+
+        # Negative 8: Policy hook default_behavior outside allowed_modes fails closed
+        bad_hook = json.loads(json.dumps(base_spec))
+        bad_hook["policy_hooks"][0]["default_behavior"] = "UNSUPPORTED_MODE"
+        bh_res = forge_cli.validate_operational_lifecycle(bad_hook, schema=schema)
+        self.assertEqual(bh_res["status"], "FAIL")
+        self.assertTrue(any("POLICY_HOOK_DEFAULT_NOT_IN_ALLOWED_MODES" in e for e in bh_res["errors"]))
+
+        # Negative 9: Malformed unhashable types return structured FAIL instead of crashing with TypeError
+        malformed_types = json.loads(json.dumps(base_spec))
+        malformed_types["states"][0]["visible_fields"] = [{"nested": "object"}]
+        malformed_types["transitions"][0]["from"] = ["CLOSED"]
+        malformed_types["operational_guards"][0]["allowed_states"] = [["ACTIVE"]]
+        mt_res = forge_cli.validate_operational_lifecycle(malformed_types, schema=schema)
+        self.assertEqual(mt_res["status"], "FAIL")
+        self.assertTrue(len(mt_res["errors"]) > 0)
+
+        # Negative 10: Trailing newline in state/initial_state pattern must be rejected
+        newline_spec = json.loads(json.dumps(base_spec))
+        newline_spec["initial_state"] = "CLOSED\n"
+        nl_res = forge_cli.validate_operational_lifecycle(newline_spec, schema=schema)
+        self.assertEqual(nl_res["status"], "FAIL")
+        self.assertTrue(any("does not match pattern" in e for e in nl_res["errors"]))
 
 
 if __name__ == "__main__":

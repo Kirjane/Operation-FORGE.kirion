@@ -31,8 +31,11 @@ function makeSnapshot(
     data: {
       activeShiftId: null,
       workstationName: null,
+      openedByUserId: null,
+      openedAtUtc: null,
       openingFloatCentavos: 0,
       pauseReason: null,
+      pausedAtUtc: null,
       closeReason: null,
       countedCashCentavos: null,
       expectedCashCentavos: null,
@@ -62,38 +65,57 @@ test('UI-LC-01: CLOSED snapshot locks counter and guides directly to OPEN_SHIFT'
   assert.match(getBlockedOperationReason(snap, 'CREATE_ORDER') ?? '', /locked/i);
 });
 
-test('UI-LC-02 & UI-LC-03: Blind phase hides expected cash, resumes on reload, and catches backend leaks', () => {
-  const blindSnap = makeSnapshot({
-    currentState: 'CLOSING_BLIND_COUNT',
-    stateLabel: 'Closing: Blind Cash Count',
-    operationalSurface: 'PROGRESSIVE_STEP',
-    blindPhase: true,
-    allowedActions: ['SUBMIT_BLIND_COUNT'],
-    redactedFields: ['expected_cash_centavos', 'cash_variance_centavos'],
-  });
+test('UI-LC-02 & UI-LC-03: Blind phase accepts omitted undefined fields and catches backend leaks even if blindPhase=false', () => {
+  const blindOmitted = makeSnapshot(
+    {
+      currentState: 'CLOSING_BLIND_COUNT',
+      stateLabel: 'Closing: Blind Cash Count',
+      operationalSurface: 'PROGRESSIVE_STEP',
+      blindPhase: true,
+      allowedActions: ['SUBMIT_BLIND_COUNT'],
+      redactedFields: ['expected_cash_centavos', 'cash_variance_centavos'],
+    },
+    {
+      expectedCashCentavos: undefined,
+      cashVarianceCentavos: undefined,
+    },
+  );
 
-  const vm = deriveCounterViewModel(blindSnap);
+  const vm = deriveCounterViewModel(blindOmitted);
   assert.equal(vm.isOperationalUnlocked, false);
-  assert.equal(resolveCloseWorkflowStep(blindSnap), 'BLIND_COUNT');
+  assert.equal(resolveCloseWorkflowStep(blindOmitted), 'BLIND_COUNT');
   assert.equal(vm.showExpectedCash, false);
-  assert.equal(assertBlindBarrierRespected(blindSnap).ok, true);
+  assert.equal(assertBlindBarrierRespected(blindOmitted).ok, true);
 
-  // Detect a buggy server leaking expectedCashCentavos during blind phase
-  const leakySnap = makeSnapshot(
+  // Buggy server sets blindPhase=false during CLOSING_BLIND_COUNT and leaks expected cash
+  const buggyBlind = makeSnapshot(
     {
       currentState: 'CLOSING_BLIND_COUNT',
       operationalSurface: 'PROGRESSIVE_STEP',
-      blindPhase: true,
+      blindPhase: false,
       allowedActions: ['SUBMIT_BLIND_COUNT'],
     },
     { expectedCashCentavos: 250000 },
   );
-  const check = assertBlindBarrierRespected(leakySnap);
+  const check = assertBlindBarrierRespected(buggyBlind);
   assert.equal(check.ok, false);
-  assert.ok(check.violations.includes('EXPECTED_CASH_LEAKED_DURING_BLIND_PHASE'));
+  assert.ok(check.violations.includes('BLIND_STATE_MISSING_BLIND_PHASE_FLAG'));
+  assert.ok(check.violations.includes('EXPECTED_CASH_LEAKED_DURING_REDACTED_STATE'));
+
+  // Buggy server leaks expected cash while ACTIVE
+  const activeLeak = makeSnapshot(
+    {
+      currentState: 'ACTIVE',
+      operationalSurface: 'UNLOCKED',
+      blindPhase: false,
+      allowedActions: ['PAUSE_SHIFT', 'INITIATE_CLOSE'],
+    },
+    { expectedCashCentavos: 120000 },
+  );
+  assert.equal(assertBlindBarrierRespected(activeLeak).ok, false);
 });
 
-test('UI-LC-04: Reconciliation reveals expected cash and branches cleanly by policy', () => {
+test('UI-LC-04: Reconciliation reveals expected cash, branches cleanly, and unknown state fails closed', () => {
   const auditOnlySnap = makeSnapshot(
     {
       currentState: 'CLOSING_RECONCILIATION',
@@ -132,4 +154,16 @@ test('UI-LC-04: Reconciliation reveals expected cash and branches cleanly by pol
   const vm2 = deriveCounterViewModel(supervisorSnap);
   assert.equal(vm2.primaryAction, 'REQUEST_VARIANCE_AUTHORIZATION');
   assert.match(vm2.lockBannerGuidance ?? '', /supervisor/i);
+
+  // Unknown/corrupted state must fail closed with showExpectedCash = false
+  const unknownSnap = makeSnapshot({
+    currentState: 'UNRECOGNIZED_STATE' as PosShiftState,
+    operationalSurface: 'LOCKED',
+    allowedActions: [],
+  });
+  const vmUnknown = deriveCounterViewModel(unknownSnap);
+  assert.equal(vmUnknown.isOperationalUnlocked, false);
+  assert.equal(vmUnknown.showExpectedCash, false);
+  assert.equal(vmUnknown.primaryAction, null);
+  assert.equal(vmUnknown.lockBannerTitle, 'Register Locked');
 });

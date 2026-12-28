@@ -66,6 +66,7 @@ def main() -> int:
         ("Forge structural, uniqueness, skills, hygiene, schemas, links, nest", [sys.executable, "tools/forge_check.py", "all"], ROOT),
         ("Antigravity lean plugin package", [sys.executable, "tools/forge_cli.py", "verify-plugin"], ROOT),
         ("Forge guard bypass & CLI unit tests", [sys.executable, "-m", "unittest", "tools.test_forge_guard", "tools.test_forge_cli", "-v"], ROOT),
+        ("Operational Lifecycle TypeScript conformance tests", ["node", "--test", "libraries/operational-lifecycle/typescript/tests/operationalLifecycle.test.ts"], ROOT),
         ("Second Brain core harness (Git-only + graduated PIO + COG-01/FCI-M01)", ["node", "tools/harness/test/run.js"], BRAIN),
         ("Second Brain FCI-M02 provenance & host-policy tests", ["node", "tools/harness/test/fci-memory.js"], BRAIN),
         ("Second Brain ephemeral memory, threat-scanner & Git staleness decay", ["node", "--test", "tools/harness/test/ephemeral-memory.mjs"], BRAIN),

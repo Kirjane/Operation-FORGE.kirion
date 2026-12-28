@@ -186,6 +186,24 @@
       "on_failure_http_status": 409
     },
     {
+      "action": "INITIATE_CLOSE",
+      "from": "PAUSED",
+      "to": "CLOSING_BLIND_COUNT",
+      "allowed_roles": ["OWNER", "CASHIER", "COUNTER_STAFF", "PRINT_STAFF"],
+      "required_inputs": [
+        "close_reason"
+      ],
+      "policy_guard": "validate_close_initiation",
+      "side_effects": [
+        "lock_operational_surface",
+        "close_attendance_break_record",
+        "freeze_shift_close_context"
+      ],
+      "audit_event": "SHIFT_CLOSE_INITIATED",
+      "idempotent": true,
+      "on_failure_http_status": 409
+    },
+    {
       "action": "SUBMIT_BLIND_COUNT",
       "from": "CLOSING_BLIND_COUNT",
       "to": "CLOSING_RECONCILIATION",

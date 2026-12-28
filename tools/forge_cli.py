@@ -725,10 +725,10 @@ def validate_operational_lifecycle(
 
     if schema is None:
         schema_path = ROOT / "schemas" / "operational-lifecycle.schema.json"
-        if schema_path.is_file():
-            schema = _strict_json_loads(schema_path.read_text(encoding="utf-8"))
-    if schema is not None:
-        errors.extend(validate_against_schema(spec, schema, "lifecycle"))
+        if not schema_path.is_file():
+            return {"status": "FAIL", "lifecycle_id": spec.get("lifecycle_id"), "errors": [f"LIFECYCLE_SCHEMA_MISSING: {schema_path}"]}
+        schema = _strict_json_loads(schema_path.read_text(encoding="utf-8"))
+    errors.extend(validate_against_schema(spec, schema, "lifecycle"))
 
     states_raw = spec.get("states") if isinstance(spec.get("states"), list) else []
     transitions_raw = spec.get("transitions") if isinstance(spec.get("transitions"), list) else []
@@ -753,13 +753,18 @@ def validate_operational_lifecycle(
         if states_by_id[initial_state].get("operational_surface") != "LOCKED":
             errors.append(f"INITIAL_STATE_MUST_BE_LOCKED: {initial_state} has operational_surface={states_by_id[initial_state].get('operational_surface')!r}")
 
-    # Per-state field visibility and blind-phase information barrier checks
+    # Per-state field visibility, durability/resumption, and blind-phase information barrier checks
     for sid, st in states_by_id.items():
-        visible = set(st.get("visible_fields") or [])
-        redacted = set(st.get("redacted_fields") or [])
+        vis_raw = st.get("visible_fields") if isinstance(st.get("visible_fields"), list) else []
+        red_raw = st.get("redacted_fields") if isinstance(st.get("redacted_fields"), list) else []
+        visible = {f for f in vis_raw if isinstance(f, str)}
+        redacted = {f for f in red_raw if isinstance(f, str)}
         overlap = sorted(visible & redacted)
         if overlap:
             errors.append(f"FIELD_VISIBILITY_CONFLICT in {sid}: fields both visible and redacted: {overlap}")
+        if st.get("operational_surface") == "PROGRESSIVE_STEP":
+            if st.get("persisted") is not True or st.get("resumable") is not True:
+                errors.append(f"PROGRESSIVE_STEP_MUST_BE_PERSISTED_AND_RESUMABLE: {sid}")
         if st.get("blind_phase") is True:
             if not redacted:
                 errors.append(f"BLIND_PHASE_WITHOUT_REDACTED_FIELDS: {sid} must redact comparison fields")
@@ -776,16 +781,16 @@ def validate_operational_lifecycle(
         src = tr.get("from")
         dst = tr.get("to")
         act = tr.get("action")
-        if src not in states_by_id:
-            errors.append(f"TRANSITION_UNKNOWN_SOURCE: {act} from {src!r}")
-        if dst not in states_by_id:
-            errors.append(f"TRANSITION_UNKNOWN_TARGET: {act} to {dst!r}")
+        if not isinstance(src, str) or src not in states_by_id:
+            errors.append(f"TRANSITION_UNKNOWN_SOURCE: {act!r} from {src!r}")
+        if not isinstance(dst, str) or dst not in states_by_id:
+            errors.append(f"TRANSITION_UNKNOWN_TARGET: {act!r} to {dst!r}")
         if isinstance(src, str) and isinstance(act, str):
             pair = (src, act)
             if pair in seen_pairs:
                 errors.append(f"NON_DETERMINISTIC_TRANSITION: duplicate ({src}, {act})")
             seen_pairs.add(pair)
-        if src in states_by_id and dst in states_by_id:
+        if isinstance(src, str) and isinstance(dst, str) and src in states_by_id and dst in states_by_id:
             fwd[src].add(dst)
             rev[dst].add(src)
 
@@ -825,9 +830,10 @@ def validate_operational_lifecycle(
             if op in seen_ops:
                 errors.append(f"DUPLICATE_OPERATIONAL_GUARD: {op}")
             seen_ops.add(op)
-        for sid in g.get("allowed_states") or []:
-            if sid not in states_by_id:
-                errors.append(f"GUARD_UNKNOWN_STATE: {op} references {sid!r}")
+        allowed_list = g.get("allowed_states") if isinstance(g.get("allowed_states"), list) else []
+        for sid in allowed_list:
+            if not isinstance(sid, str) or sid not in states_by_id:
+                errors.append(f"GUARD_UNKNOWN_STATE: {op!r} references {sid!r}")
             elif states_by_id[sid].get("operational_surface") != "UNLOCKED":
                 errors.append(
                     f"GUARD_ALLOWS_LOCKED_STATE: {op} allows {sid} "
@@ -836,11 +842,17 @@ def validate_operational_lifecycle(
 
     seen_hooks: set[str] = set()
     for hk in hooks_raw:
-        if isinstance(hk, dict) and isinstance(hk.get("id"), str):
-            hid = hk["id"]
+        if not isinstance(hk, dict):
+            continue
+        hid = hk.get("id")
+        if isinstance(hid, str):
             if hid in seen_hooks:
                 errors.append(f"DUPLICATE_POLICY_HOOK: {hid}")
             seen_hooks.add(hid)
+        modes = hk.get("allowed_modes")
+        default_beh = hk.get("default_behavior")
+        if isinstance(modes, list) and modes and isinstance(default_beh, str) and default_beh not in modes:
+            errors.append(f"POLICY_HOOK_DEFAULT_NOT_IN_ALLOWED_MODES: {hid} default={default_beh!r} allowed={modes!r}")
 
     return {
         "status": "PASS" if not errors else "FAIL",
@@ -890,8 +902,12 @@ def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "
     if isinstance(instance, str):
         if "minLength" in schema and len(instance) < schema["minLength"]:
             errors.append(f"{path}: length {len(instance)} < minLength {schema['minLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], instance):
-            errors.append(f"{path}: string does not match pattern {schema['pattern']!r}")
+        if "pattern" in schema:
+            pat = schema["pattern"]
+            # Avoid Python regex `$` matching before a trailing newline (ECMA-262 / JSON Schema parity)
+            strict_pat = re.sub(r"(?<!\\)\$$", r"\\Z", pat)
+            if not re.search(strict_pat, instance):
+                errors.append(f"{path}: string does not match pattern {pat!r}")
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         if "minimum" in schema and instance < schema["minimum"]:

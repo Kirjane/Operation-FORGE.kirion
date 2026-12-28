@@ -41,6 +41,7 @@ public sealed record ShiftActor(
     IReadOnlyCollection<string> Roles)
 {
     public bool HasAnyRole(IEnumerable<string> requiredRoles) =>
+        Roles is not null &&
         Roles.Any(r => requiredRoles.Contains(r, StringComparer.OrdinalIgnoreCase));
 }
 
@@ -49,36 +50,46 @@ public sealed record OpenShiftRequest(
     string WorkstationName,
     long OpeningFloatCentavos,
     IReadOnlyDictionary<string, long>? OpeningEquipmentMeters = null,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record PauseShiftRequest(
     string PauseReason,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record InitiateCloseRequest(
     string CloseReason,
     bool IsEmergencyOutage = false,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
+/// <summary>
+/// Client-supplied blind count inputs only. Server-computed expected cash is intentionally
+/// excluded from this request DTO so API callers cannot spoof expected cash to force zero variance.
+/// </summary>
 public sealed record SubmitBlindCountRequest(
     long CountedCashCentavos,
     long RetainedFloatCentavos,
-    long ComputedExpectedCashCentavos,
     bool DeferEquipmentMeters = false,
     IReadOnlyDictionary<string, long>? ClosingEquipmentMeters = null,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record RequestVarianceAuthorizationRequest(
     string VarianceNote,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record FinalizeCloseRequest(
     string? Note = null,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record AuthorizeAndFinalizeRequest(
     string ApprovalNote,
-    DateTimeOffset? TimestampUtc = null);
+    DateTimeOffset? TimestampUtc = null,
+    long? ExpectedVersion = null);
 
 public sealed record PosShiftSummary(
     long ShiftId,
@@ -146,7 +157,7 @@ public sealed record PosShiftRecord(
 
 /// <summary>
 /// Safe server-to-client projection. ExpectedCashCentavos and CashVarianceCentavos
-/// are physically null during Active, Paused, and ClosingBlindCount states.
+/// are revealed ONLY on an explicit allowlist (ClosingReconciliation / ClosingAuthorization).
 /// </summary>
 public sealed record PosShiftProjection(
     long? ActiveShiftId,
@@ -176,7 +187,9 @@ public interface IPosShiftPolicy
 
     string? ValidateOpenShift(OpenShiftRequest request);
     string? ValidatePauseShift(PauseShiftRequest request);
+    string? ValidateInitiateClose(PosShiftRecord current, InitiateCloseRequest request);
     string? ValidateBlindCount(PosShiftRecord current, SubmitBlindCountRequest request);
+    string? ValidateSupervisorAuthorization(PosShiftRecord current, ShiftActor supervisor, AuthorizeAndFinalizeRequest request);
 }
 
 public sealed class DefaultPosShiftPolicy : IPosShiftPolicy
@@ -185,6 +198,7 @@ public sealed class DefaultPosShiftPolicy : IPosShiftPolicy
     public long VarianceToleranceCentavos { get; init; } = 0;
     public bool RequireEquipmentMeters { get; init; } = false;
     public bool AllowEmergencyMeterDeferral { get; init; } = true;
+    public bool AllowSupervisorSelfApproval { get; init; } = true;
 
     public IReadOnlyCollection<string> OperatorRoles { get; init; } =
         ["OWNER", "CASHIER", "COUNTER_STAFF", "PRINT_STAFF"];
@@ -200,6 +214,8 @@ public sealed class DefaultPosShiftPolicy : IPosShiftPolicy
             return "WorkstationName is required before unlocking the counter.";
         if (request.OpeningFloatCentavos < 0)
             return "Opening float cannot be negative.";
+        if (request.OpeningEquipmentMeters is not null && request.OpeningEquipmentMeters.Values.Any(v => v < 0))
+            return "Opening equipment meter readings cannot be negative.";
         if (RequireEquipmentMeters && (request.OpeningEquipmentMeters is null || request.OpeningEquipmentMeters.Count == 0))
             return "Opening equipment meter readings are required by shop policy.";
         return null;
@@ -212,6 +228,13 @@ public sealed class DefaultPosShiftPolicy : IPosShiftPolicy
         return null;
     }
 
+    public string? ValidateInitiateClose(PosShiftRecord current, InitiateCloseRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.CloseReason))
+            return "A structured close reason is required.";
+        return null;
+    }
+
     public string? ValidateBlindCount(PosShiftRecord current, SubmitBlindCountRequest request)
     {
         if (request.CountedCashCentavos < 0)
@@ -220,11 +243,22 @@ public sealed class DefaultPosShiftPolicy : IPosShiftPolicy
             return "Retained drawer float cannot be negative.";
         if (request.RetainedFloatCentavos > request.CountedCashCentavos)
             return "Retained drawer float cannot exceed total counted cash.";
+        if (request.ClosingEquipmentMeters is not null && request.ClosingEquipmentMeters.Values.Any(v => v < 0))
+            return "Closing equipment meter readings cannot be negative.";
         if (request.DeferEquipmentMeters && (!AllowEmergencyMeterDeferral || !current.IsEmergencyOutage))
             return "Equipment meters may only be deferred during an emergency outage close.";
         if (RequireEquipmentMeters && !request.DeferEquipmentMeters &&
             (request.ClosingEquipmentMeters is null || request.ClosingEquipmentMeters.Count == 0))
             return "Closing equipment meter readings are required unless deferred during an emergency outage.";
+        return null;
+    }
+
+    public string? ValidateSupervisorAuthorization(PosShiftRecord current, ShiftActor supervisor, AuthorizeAndFinalizeRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.ApprovalNote))
+            return "Supervisor approval note is required.";
+        if (!AllowSupervisorSelfApproval && current.OpenedByUserId.HasValue && supervisor.UserId == current.OpenedByUserId.Value)
+            return "Shift opener cannot self-approve a variance closeout under dual-custody policy.";
         return null;
     }
 }
@@ -237,7 +271,18 @@ public sealed class PosShiftLifecycleEngine
     public PosShiftLifecycleEngine(IPosShiftPolicy? policy = null)
     {
         _policy = policy ?? new DefaultPosShiftPolicy();
+        if (_policy.VarianceToleranceCentavos < 0)
+            throw new ArgumentOutOfRangeException(nameof(policy), "VarianceToleranceCentavos cannot be negative.");
     }
+
+    public static string ToWireCommandName(PosOperationalCommand command) => command switch
+    {
+        PosOperationalCommand.CreateOrder => "CREATE_ORDER",
+        PosOperationalCommand.RecordPayment => "RECORD_PAYMENT",
+        PosOperationalCommand.RecordDrawerPayout => "RECORD_DRAWER_PAYOUT",
+        PosOperationalCommand.LogOperationalSpoilage => "LOG_OPERATIONAL_SPOILAGE",
+        _ => throw new ArgumentOutOfRangeException(nameof(command), command, "Unknown operational command.")
+    };
 
     public LifecycleGuardDecision GuardOperation(PosShiftRecord record, PosOperationalCommand command)
     {
@@ -254,7 +299,7 @@ public sealed class PosShiftLifecycleEngine
             _ => "Counter is locked in the current lifecycle state."
         };
 
-        return LifecycleGuardDecision.Deny(409, "OPERATIONAL_SURFACE_LOCKED", $"{command}: {reason}");
+        return LifecycleGuardDecision.Deny(409, "OPERATIONAL_SURFACE_LOCKED", $"{ToWireCommandName(command)}: {reason}");
     }
 
     public bool RequiresSupervisorVarianceAuthorization(PosShiftRecord record)
@@ -289,22 +334,23 @@ public sealed class PosShiftLifecycleEngine
             PosShiftState.ClosingBlindCount => "Closing: Blind Cash Count",
             PosShiftState.ClosingReconciliation => "Closing: Reconciliation & Review",
             PosShiftState.ClosingAuthorization => "Closing: Variance Authorization",
-            _ => record.State.ToString()
+            _ => "Locked"
         };
 
         var blindPhase = record.State == PosShiftState.ClosingBlindCount;
-        var redactFinancials = record.State is PosShiftState.Active or PosShiftState.Paused or PosShiftState.ClosingBlindCount;
+        // Fail-closed reveal allowlist: expected cash and variance are ONLY revealed in reconciliation/authorization states.
+        var revealFinancials = record.State is PosShiftState.ClosingReconciliation or PosShiftState.ClosingAuthorization;
 
         var redactedFields = record.State switch
         {
             PosShiftState.ClosingBlindCount => new[] { "expected_cash_centavos", "cash_variance_centavos", "total_cash_sales_centavos" },
-            PosShiftState.Active or PosShiftState.Paused => new[] { "expected_cash_centavos", "cash_variance_centavos" },
-            _ => Array.Empty<string>()
+            PosShiftState.ClosingReconciliation or PosShiftState.ClosingAuthorization or PosShiftState.Closed => Array.Empty<string>(),
+            _ => new[] { "expected_cash_centavos", "cash_variance_centavos" }
         };
 
         var allowed = new List<PosShiftAction>();
-        var isOperator = actor.HasAnyRole(_policy.OperatorRoles);
-        var isSupervisor = actor.HasAnyRole(_policy.SupervisorRoles);
+        var isOperator = actor is not null && actor.UserId > 0 && actor.HasAnyRole(_policy.OperatorRoles);
+        var isSupervisor = actor is not null && actor.UserId > 0 && actor.HasAnyRole(_policy.SupervisorRoles);
         var needsSupervisor = RequiresSupervisorVarianceAuthorization(record);
 
         switch (record.State)
@@ -320,7 +366,11 @@ public sealed class PosShiftLifecycleEngine
                 }
                 break;
             case PosShiftState.Paused:
-                if (isOperator) allowed.Add(PosShiftAction.ResumeShift);
+                if (isOperator)
+                {
+                    allowed.Add(PosShiftAction.ResumeShift);
+                    allowed.Add(PosShiftAction.InitiateClose);
+                }
                 break;
             case PosShiftState.ClosingBlindCount:
                 if (isOperator) allowed.Add(PosShiftAction.SubmitBlindCount);
@@ -343,7 +393,7 @@ public sealed class PosShiftLifecycleEngine
         {
             var g = GuardOperation(record, cmd);
             if (!g.IsAllowed && g.BlockedReason is not null)
-                blockedOps[cmd.ToString()] = g.BlockedReason;
+                blockedOps[ToWireCommandName(cmd)] = g.BlockedReason;
         }
 
         var projection = new PosShiftProjection(
@@ -356,11 +406,11 @@ public sealed class PosShiftLifecycleEngine
             PausedAtUtc: record.PausedAtUtc,
             CloseReason: record.CloseReason,
             CountedCashCentavos: record.CountedCashCentavos,
-            ExpectedCashCentavos: redactFinancials ? null : record.ExpectedCashCentavos,
-            CashVarianceCentavos: redactFinancials ? null : record.CashVarianceCentavos,
+            ExpectedCashCentavos: revealFinancials ? record.ExpectedCashCentavos : null,
+            CashVarianceCentavos: revealFinancials ? record.CashVarianceCentavos : null,
             RetainedFloatCentavos: record.RetainedFloatCentavos,
             RemittedCashCentavos: record.RemittedCashCentavos,
-            RequiresVarianceAuthorization: !redactFinancials && needsSupervisor,
+            RequiresVarianceAuthorization: revealFinancials && needsSupervisor,
             LastClosedSummary: record.LastClosedSummary,
             SuggestedOpeningFloatCentavos: record.LastClosedSummary?.RetainedFloatCentavos ?? 0,
             Version: record.Version);
@@ -382,8 +432,8 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor actor,
         OpenShiftRequest request)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to open a shift.");
+        if (ValidateActorAndVersion(current, actor, request.ExpectedVersion, _policy.OperatorRoles, "open a shift") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.Closed)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot open shift from state {current.State}.");
 
@@ -423,8 +473,8 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor actor,
         PauseShiftRequest request)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to pause a shift.");
+        if (ValidateActorAndVersion(current, actor, request.ExpectedVersion, _policy.OperatorRoles, "pause a shift") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.Active)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot pause shift from state {current.State}.");
 
@@ -444,10 +494,11 @@ public sealed class PosShiftLifecycleEngine
 
     public LifecycleTransitionResult<PosShiftRecord, PosShiftState, PosShiftAction, PosShiftProjection> ResumeShift(
         PosShiftRecord current,
-        ShiftActor actor)
+        ShiftActor actor,
+        long? expectedVersion = null)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to resume a shift.");
+        if (ValidateActorAndVersion(current, actor, expectedVersion, _policy.OperatorRoles, "resume a shift") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.Paused)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot resume shift from state {current.State}.");
 
@@ -466,12 +517,14 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor actor,
         InitiateCloseRequest request)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to initiate shift closeout.");
-        if (current.State != PosShiftState.Active)
+        if (ValidateActorAndVersion(current, actor, request.ExpectedVersion, _policy.OperatorRoles, "initiate shift closeout") is { } guardFail)
+            return guardFail;
+        if (current.State is not (PosShiftState.Active or PosShiftState.Paused))
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot initiate close from state {current.State}.");
-        if (string.IsNullOrWhiteSpace(request.CloseReason))
-            return Fail(current, actor, 400, "CLOSE_REASON_REQUIRED", "A structured close reason is required.");
+
+        var err = _policy.ValidateInitiateClose(current, request);
+        if (err is not null)
+            return Fail(current, actor, 400, "CLOSE_INITIATION_VALIDATION_FAILED", err);
 
         var next = current with
         {
@@ -486,10 +539,11 @@ public sealed class PosShiftLifecycleEngine
     public LifecycleTransitionResult<PosShiftRecord, PosShiftState, PosShiftAction, PosShiftProjection> SubmitBlindCount(
         PosShiftRecord current,
         ShiftActor actor,
-        SubmitBlindCountRequest request)
+        SubmitBlindCountRequest request,
+        long serverComputedExpectedCashCentavos)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to submit blind cash count.");
+        if (ValidateActorAndVersion(current, actor, request.ExpectedVersion, _policy.OperatorRoles, "submit blind cash count") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.ClosingBlindCount)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Blind cash count is only accepted in ClosingBlindCount, not {current.State}.");
 
@@ -497,14 +551,18 @@ public sealed class PosShiftLifecycleEngine
         if (err is not null)
             return Fail(current, actor, 400, "BLIND_COUNT_VALIDATION_FAILED", err);
 
-        var variance = checked(request.CountedCashCentavos - request.ComputedExpectedCashCentavos);
+        Int128 wideVariance = (Int128)request.CountedCashCentavos - (Int128)serverComputedExpectedCashCentavos;
+        if (wideVariance < long.MinValue || wideVariance > long.MaxValue)
+            return Fail(current, actor, 400, "ARITHMETIC_OVERFLOW", "Cash variance calculation exceeds 64-bit centavo bounds.");
+
+        var variance = (long)wideVariance;
         var remitted = checked(request.CountedCashCentavos - request.RetainedFloatCentavos);
 
         var next = current with
         {
             State = PosShiftState.ClosingReconciliation,
             CountedCashCentavos = request.CountedCashCentavos,
-            ExpectedCashCentavos = request.ComputedExpectedCashCentavos,
+            ExpectedCashCentavos = serverComputedExpectedCashCentavos,
             CashVarianceCentavos = variance,
             RetainedFloatCentavos = request.RetainedFloatCentavos,
             RemittedCashCentavos = remitted,
@@ -519,8 +577,8 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor actor,
         RequestVarianceAuthorizationRequest request)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to request variance authorization.");
+        if (ValidateActorAndVersion(current, actor, request.ExpectedVersion, _policy.OperatorRoles, "request variance authorization") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.ClosingReconciliation)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot request variance authorization from state {current.State}.");
         if (!RequiresSupervisorVarianceAuthorization(current))
@@ -542,10 +600,12 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor actor,
         FinalizeCloseRequest? request = null)
     {
-        if (!actor.HasAnyRole(_policy.OperatorRoles))
-            return Fail(current, actor, 403, "FORBIDDEN_ROLE", "Actor role is not authorized to finalize shift closeout.");
+        if (ValidateActorAndVersion(current, actor, request?.ExpectedVersion, _policy.OperatorRoles, "finalize shift closeout") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.ClosingReconciliation)
             return Fail(current, actor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot finalize close from state {current.State}. Complete blind cash counting first.");
+        if (!HasCompleteReconciliationFields(current))
+            return Fail(current, actor, 409, "CORRUPTED_RECONCILIATION_STATE", "Reconciliation totals are incomplete; cannot emit shift summary.");
         if (RequiresSupervisorVarianceAuthorization(current))
             return Fail(current, actor, 409, "SUPERVISOR_AUTHORIZATION_REQUIRED", "Cash variance exceeds shop policy tolerance. Request supervisor authorization before closing.");
 
@@ -558,16 +618,48 @@ public sealed class PosShiftLifecycleEngine
         ShiftActor supervisor,
         AuthorizeAndFinalizeRequest request)
     {
-        if (!supervisor.HasAnyRole(_policy.SupervisorRoles))
-            return Fail(current, supervisor, 403, "FORBIDDEN_SUPERVISOR_ROLE", "Only an authorized Owner, Supervisor, or Manager may approve cash variance closeouts.");
+        if (ValidateActorAndVersion(current, supervisor, request.ExpectedVersion, _policy.SupervisorRoles, "approve cash variance closeouts") is { } guardFail)
+            return guardFail;
         if (current.State != PosShiftState.ClosingAuthorization)
             return Fail(current, supervisor, 409, "INVALID_LIFECYCLE_TRANSITION", $"Cannot authorize variance from state {current.State}.");
-        if (string.IsNullOrWhiteSpace(request.ApprovalNote))
-            return Fail(current, supervisor, 400, "APPROVAL_NOTE_REQUIRED", "Supervisor approval note is required.");
+        if (!HasCompleteReconciliationFields(current))
+            return Fail(current, supervisor, 409, "CORRUPTED_RECONCILIATION_STATE", "Reconciliation totals are incomplete; cannot emit shift summary.");
+
+        var err = _policy.ValidateSupervisorAuthorization(current, supervisor, request);
+        if (err is not null)
+            return Fail(current, supervisor, 403, "SUPERVISOR_POLICY_REJECTED", err);
 
         var closed = BuildClosedRecord(current, closedByUserId: supervisor.UserId, approverUserId: supervisor.UserId, request.TimestampUtc ?? DateTimeOffset.UtcNow);
         return Ok(closed, supervisor, "SHIFT_VARIANCE_AUTHORIZED_AND_CLOSED");
     }
+
+    private LifecycleTransitionResult<PosShiftRecord, PosShiftState, PosShiftAction, PosShiftProjection>? ValidateActorAndVersion(
+        PosShiftRecord current,
+        ShiftActor actor,
+        long? expectedVersion,
+        IReadOnlyCollection<string> requiredRoles,
+        string actionDescription)
+    {
+        if (actor is null || actor.UserId <= 0)
+            return Fail(current, actor ?? new ShiftActor(0, []), 400, "INVALID_ACTOR", "A valid authenticated UserId is required.");
+        if (!actor.HasAnyRole(requiredRoles))
+            return Fail(current, actor, 403, "FORBIDDEN_ROLE", $"Actor role is not authorized to {actionDescription}.");
+        if (expectedVersion.HasValue && expectedVersion.Value != current.Version)
+            return Fail(current, actor, 409, "CONCURRENCY_VERSION_MISMATCH", $"Expected lifecycle version {expectedVersion.Value} but current version is {current.Version}.");
+        return null;
+    }
+
+    private static bool HasCompleteReconciliationFields(PosShiftRecord current) =>
+        current.ActiveShiftId.HasValue &&
+        current.OpenedByUserId.HasValue &&
+        current.OpenedAtUtc.HasValue &&
+        !string.IsNullOrWhiteSpace(current.WorkstationName) &&
+        !string.IsNullOrWhiteSpace(current.CloseReason) &&
+        current.CountedCashCentavos.HasValue &&
+        current.ExpectedCashCentavos.HasValue &&
+        current.CashVarianceCentavos.HasValue &&
+        current.RetainedFloatCentavos.HasValue &&
+        current.RemittedCashCentavos.HasValue;
 
     private PosShiftRecord BuildClosedRecord(
         PosShiftRecord current,
@@ -575,24 +667,24 @@ public sealed class PosShiftLifecycleEngine
         long? approverUserId,
         DateTimeOffset closedAtUtc)
     {
-        var variance = current.CashVarianceCentavos ?? 0;
+        var variance = current.CashVarianceCentavos!.Value;
         var absVariance = variance == long.MinValue ? long.MaxValue : Math.Abs(variance);
         var summary = new PosShiftSummary(
-            ShiftId: current.ActiveShiftId ?? 0,
-            WorkstationName: current.WorkstationName ?? string.Empty,
-            OpenedByUserId: current.OpenedByUserId ?? 0,
+            ShiftId: current.ActiveShiftId!.Value,
+            WorkstationName: current.WorkstationName!,
+            OpenedByUserId: current.OpenedByUserId!.Value,
             ClosedByUserId: closedByUserId,
             VarianceApprovedByUserId: approverUserId,
-            CloseReason: current.CloseReason ?? string.Empty,
+            CloseReason: current.CloseReason!,
             OpeningFloatCentavos: current.OpeningFloatCentavos,
-            CountedCashCentavos: current.CountedCashCentavos ?? 0,
-            ExpectedCashCentavos: current.ExpectedCashCentavos ?? 0,
+            CountedCashCentavos: current.CountedCashCentavos!.Value,
+            ExpectedCashCentavos: current.ExpectedCashCentavos!.Value,
             CashVarianceCentavos: variance,
-            RemittedCashCentavos: current.RemittedCashCentavos ?? 0,
-            RetainedFloatCentavos: current.RetainedFloatCentavos ?? 0,
+            RemittedCashCentavos: current.RemittedCashCentavos!.Value,
+            RetainedFloatCentavos: current.RetainedFloatCentavos!.Value,
             VarianceFlagged: absVariance > _policy.VarianceToleranceCentavos,
             MetersDeferred: current.MetersDeferred,
-            OpenedAtUtc: current.OpenedAtUtc ?? closedAtUtc,
+            OpenedAtUtc: current.OpenedAtUtc!.Value,
             ClosedAtUtc: closedAtUtc);
 
         return PosShiftRecord.InitialClosed() with

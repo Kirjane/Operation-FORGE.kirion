@@ -86,3 +86,18 @@ jobs:
       - name: Verify deduplicated Obsidian vault graph (fail-closed)
         if: steps.changed.outputs.run == 'true'
         run: python second-brain/tools/brain_health.py --check
+
+  lifecycle-dotnet:
+    name: Operational Lifecycle C# / .NET 10 Conformance Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Run Forge.OperationalLifecycle xUnit conformance suite
+        run: dotnet test libraries/operational-lifecycle/csharp/Forge.OperationalLifecycle.sln -c Release

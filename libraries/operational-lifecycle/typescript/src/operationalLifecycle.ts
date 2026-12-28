@@ -27,6 +27,10 @@ export type PosOperationalCommand =
 export interface PosShiftSummaryDto {
   readonly shiftId: number;
   readonly workstationName: string;
+  readonly openedByUserId: number;
+  readonly closedByUserId: number;
+  readonly varianceApprovedByUserId?: number | null;
+  readonly closeReason: string;
   readonly openingFloatCentavos: number;
   readonly countedCashCentavos: number;
   readonly expectedCashCentavos: number;
@@ -42,14 +46,17 @@ export interface PosShiftSummaryDto {
 export interface PosShiftProjectionDto {
   readonly activeShiftId: number | null;
   readonly workstationName: string | null;
+  readonly openedByUserId?: number | null;
+  readonly openedAtUtc?: string | null;
   readonly openingFloatCentavos: number;
   readonly pauseReason: string | null;
+  readonly pausedAtUtc?: string | null;
   readonly closeReason: string | null;
-  readonly countedCashCentavos: number | null;
-  readonly expectedCashCentavos: number | null;
-  readonly cashVarianceCentavos: number | null;
-  readonly retainedFloatCentavos: number | null;
-  readonly remittedCashCentavos: number | null;
+  readonly countedCashCentavos?: number | null;
+  readonly expectedCashCentavos?: number | null;
+  readonly cashVarianceCentavos?: number | null;
+  readonly retainedFloatCentavos?: number | null;
+  readonly remittedCashCentavos?: number | null;
   readonly requiresVarianceAuthorization: boolean;
   readonly lastClosedSummary: PosShiftSummaryDto | null;
   readonly suggestedOpeningFloatCentavos: number;
@@ -82,6 +89,12 @@ export interface CounterViewModel {
   readonly closeWorkflowStep: CloseWorkflowStep;
   readonly showExpectedCash: boolean;
 }
+
+const REDACTED_STATES: ReadonlySet<string> = new Set([
+  'ACTIVE',
+  'PAUSED',
+  'CLOSING_BLIND_COUNT',
+]);
 
 export function canPerformAction<TAction extends string>(
   snapshot: LifecycleSnapshot<string, TAction, unknown>,
@@ -119,15 +132,23 @@ export function assertBlindBarrierRespected(
   snapshot: LifecycleSnapshot<PosShiftState, PosShiftAction, PosShiftProjectionDto>,
 ): { readonly ok: boolean; readonly violations: readonly string[] } {
   const violations: string[] = [];
-  if (snapshot.blindPhase) {
+  const isBlindState = snapshot.currentState === 'CLOSING_BLIND_COUNT';
+  const mustRedact = snapshot.blindPhase || REDACTED_STATES.has(snapshot.currentState);
+
+  if (isBlindState && !snapshot.blindPhase) {
+    violations.push('BLIND_STATE_MISSING_BLIND_PHASE_FLAG');
+  }
+  if (snapshot.blindPhase || isBlindState) {
     if (snapshot.operationalSurface === 'UNLOCKED') {
       violations.push('BLIND_PHASE_SURFACE_MUST_NOT_BE_UNLOCKED');
     }
-    if (snapshot.data.expectedCashCentavos !== null) {
-      violations.push('EXPECTED_CASH_LEAKED_DURING_BLIND_PHASE');
+  }
+  if (mustRedact) {
+    if (snapshot.data.expectedCashCentavos != null) {
+      violations.push('EXPECTED_CASH_LEAKED_DURING_REDACTED_STATE');
     }
-    if (snapshot.data.cashVarianceCentavos !== null) {
-      violations.push('CASH_VARIANCE_LEAKED_DURING_BLIND_PHASE');
+    if (snapshot.data.cashVarianceCentavos != null) {
+      violations.push('CASH_VARIANCE_LEAKED_DURING_REDACTED_STATE');
     }
   }
   return { ok: violations.length === 0, violations };
@@ -137,9 +158,8 @@ export function deriveCounterViewModel(
   snapshot: LifecycleSnapshot<PosShiftState, PosShiftAction, PosShiftProjectionDto>,
 ): CounterViewModel {
   const closeWorkflowStep = resolveCloseWorkflowStep(snapshot);
-  const isOperationalUnlocked = snapshot.operationalSurface === 'UNLOCKED';
 
-  if (isOperationalUnlocked) {
+  if (snapshot.currentState === 'ACTIVE' && snapshot.operationalSurface === 'UNLOCKED') {
     return {
       isOperationalUnlocked: true,
       lockBannerTitle: null,
@@ -198,12 +218,24 @@ export function deriveCounterViewModel(
     };
   }
 
+  if (snapshot.currentState === 'CLOSING_AUTHORIZATION') {
+    return {
+      isOperationalUnlocked: false,
+      lockBannerTitle: 'Supervisor Variance Authorization Required',
+      lockBannerGuidance: 'Awaiting authorized Owner or Supervisor sign-off before closing shift.',
+      primaryAction,
+      closeWorkflowStep,
+      showExpectedCash: true,
+    };
+  }
+
+  // Fail closed for any unrecognized or corrupted lifecycle state (never expose expected cash)
   return {
     isOperationalUnlocked: false,
-    lockBannerTitle: 'Supervisor Variance Authorization Required',
-    lockBannerGuidance: 'Awaiting authorized Owner or Supervisor sign-off before closing shift.',
-    primaryAction,
-    closeWorkflowStep,
-    showExpectedCash: true,
+    lockBannerTitle: 'Register Locked',
+    lockBannerGuidance: 'Refresh shift status from the server before taking counter orders.',
+    primaryAction: null,
+    closeWorkflowStep: 'NONE',
+    showExpectedCash: false,
   };
 }

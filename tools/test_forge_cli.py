@@ -362,6 +362,116 @@ class ForgeCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["status"], "PASS")
 
+    def test_validate_operational_lifecycle_positive_and_negative(self):
+        root = Path(__file__).resolve().parents[1]
+        bp_path = root / "standards" / "lifecycle" / "blueprints" / "pos-shift-lifecycle.json"
+        schema_path = root / "schemas" / "operational-lifecycle.schema.json"
+        base_spec = json.loads(bp_path.read_text(encoding="utf-8"))
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+        # Canonical POS Shift blueprint passes
+        ok = forge_cli.validate_operational_lifecycle(base_spec, schema=schema)
+        self.assertEqual(ok["status"], "PASS", ok)
+        self.assertEqual(ok["state_count"], 6)
+        self.assertEqual(ok["transition_count"], 9)
+
+        # CLI invocation passes
+        proc = subprocess.run(
+            [sys.executable, "-m", "tools.forge_cli", "validate-lifecycle", str(bp_path)],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["status"], "PASS")
+
+        # Negative 1: Expected cash leaked in visible_fields during blind phase fails closed
+        leaked = json.loads(json.dumps(base_spec))
+        for st in leaked["states"]:
+            if st["id"] == "CLOSING_BLIND_COUNT":
+                st["visible_fields"].append("expected_cash_centavos")
+        leaked_res = forge_cli.validate_operational_lifecycle(leaked, schema=schema)
+        self.assertEqual(leaked_res["status"], "FAIL")
+        self.assertTrue(any("FIELD_VISIBILITY_CONFLICT" in e for e in leaked_res["errors"]))
+
+        # Negative 2: Blind phase keeping operational_surface UNLOCKED fails closed
+        unlocked_blind = json.loads(json.dumps(base_spec))
+        for st in unlocked_blind["states"]:
+            if st["id"] == "CLOSING_BLIND_COUNT":
+                st["operational_surface"] = "UNLOCKED"
+        ub_res = forge_cli.validate_operational_lifecycle(unlocked_blind, schema=schema)
+        self.assertEqual(ub_res["status"], "FAIL")
+        self.assertTrue(any("BLIND_PHASE_MUST_LOCK_SURFACE" in e for e in ub_res["errors"]))
+
+        # Negative 3: Operational guard allowing mutations while CLOSED fails closed
+        open_guard = json.loads(json.dumps(base_spec))
+        open_guard["operational_guards"][0]["allowed_states"].append("CLOSED")
+        og_res = forge_cli.validate_operational_lifecycle(open_guard, schema=schema)
+        self.assertEqual(og_res["status"], "FAIL")
+        self.assertTrue(any("GUARD_ALLOWS_LOCKED_STATE" in e for e in og_res["errors"]))
+
+        # Negative 4: Dead-end state with no re-lock path back to CLOSED fails closed
+        dead_end = json.loads(json.dumps(base_spec))
+        dead_end["transitions"] = [t for t in dead_end["transitions"] if t["to"] != "CLOSED"]
+        de_res = forge_cli.validate_operational_lifecycle(dead_end, schema=schema)
+        self.assertEqual(de_res["status"], "FAIL")
+        self.assertTrue(any("DEAD_END_STATES_NO_RELOCK_PATH" in e for e in de_res["errors"]))
+
+        # Negative 5: Unreachable state fails closed
+        orphan = json.loads(json.dumps(base_spec))
+        orphan["states"].append({
+            "id": "ORPHAN_STATE",
+            "label": "Orphan",
+            "operational_surface": "LOCKED",
+            "persisted": True,
+            "resumable": False,
+            "blind_phase": False,
+            "visible_fields": [],
+            "redacted_fields": [],
+        })
+        or_res = forge_cli.validate_operational_lifecycle(orphan, schema=schema)
+        self.assertEqual(or_res["status"], "FAIL")
+        self.assertTrue(any("UNREACHABLE_STATES" in e for e in or_res["errors"]))
+
+        # Negative 6: Initial state unlocked fails closed
+        unlocked_init = json.loads(json.dumps(base_spec))
+        unlocked_init["states"][0]["operational_surface"] = "UNLOCKED"
+        ui_res = forge_cli.validate_operational_lifecycle(unlocked_init, schema=schema)
+        self.assertEqual(ui_res["status"], "FAIL")
+        self.assertTrue(any("INITIAL_STATE_MUST_BE_LOCKED" in e for e in ui_res["errors"]))
+
+        # Negative 7: PROGRESSIVE_STEP with persisted=false or resumable=false fails closed
+        non_resumable = json.loads(json.dumps(base_spec))
+        for st in non_resumable["states"]:
+            if st["id"] == "CLOSING_BLIND_COUNT":
+                st["resumable"] = False
+        nr_res = forge_cli.validate_operational_lifecycle(non_resumable, schema=schema)
+        self.assertEqual(nr_res["status"], "FAIL")
+        self.assertTrue(any("PROGRESSIVE_STEP_MUST_BE_PERSISTED_AND_RESUMABLE" in e for e in nr_res["errors"]))
+
+        # Negative 8: Policy hook default_behavior outside allowed_modes fails closed
+        bad_hook = json.loads(json.dumps(base_spec))
+        bad_hook["policy_hooks"][0]["default_behavior"] = "UNSUPPORTED_MODE"
+        bh_res = forge_cli.validate_operational_lifecycle(bad_hook, schema=schema)
+        self.assertEqual(bh_res["status"], "FAIL")
+        self.assertTrue(any("POLICY_HOOK_DEFAULT_NOT_IN_ALLOWED_MODES" in e for e in bh_res["errors"]))
+
+        # Negative 9: Malformed unhashable types return structured FAIL instead of crashing with TypeError
+        malformed_types = json.loads(json.dumps(base_spec))
+        malformed_types["states"][0]["visible_fields"] = [{"nested": "object"}]
+        malformed_types["transitions"][0]["from"] = ["CLOSED"]
+        malformed_types["operational_guards"][0]["allowed_states"] = [["ACTIVE"]]
+        mt_res = forge_cli.validate_operational_lifecycle(malformed_types, schema=schema)
+        self.assertEqual(mt_res["status"], "FAIL")
+        self.assertTrue(len(mt_res["errors"]) > 0)
+
+        # Negative 10: Trailing newline in state/initial_state pattern must be rejected
+        newline_spec = json.loads(json.dumps(base_spec))
+        newline_spec["initial_state"] = "CLOSED\n"
+        nl_res = forge_cli.validate_operational_lifecycle(newline_spec, schema=schema)
+        self.assertEqual(nl_res["status"], "FAIL")
+        self.assertTrue(any("does not match pattern" in e for e in nl_res["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

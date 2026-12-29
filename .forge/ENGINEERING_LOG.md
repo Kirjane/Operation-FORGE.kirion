@@ -19,3 +19,8 @@
 ## v1.0.2 — Host-Agnostic CI Enforcement Choke Point (`release/forge-supervised-v1.0.2`)
 - Connected PR-body evidence receipt enforcement (`tools/forge_cli.py verify-pr-receipt` with CommonMark fence + HTML-comment + dual-receipt + duplicate-key guards, bound to exact `pull_request.head.sha`/`base.sha` across `opened|synchronize|reopened|edited`) and strict `--risk HIGH` `check-diff` directly into `.github/workflows/forge-validate.yml`.
 - Defaulted omitted `.forge/LESSONS.md` writer standing in `handback.js` to `HYPOTHESIS` (distinct from `AGENT_PROPOSED` discovery provenance) and honestly documented the Claude Code `PreToolUse` output-protocol boundary in `BOOTSTRAP_CODEX.md` (withholding any fail-open template until a human-authorized `forge_guard.py` update lands).
+
+## FORGE Operational Lifecycle Engine (`feat/operational-lifecycle-engine`, base `6c21c7ee0fdedfbdf984f1c89247ff2e8435b73d`)
+- Added Principle #11 (*Operational Coherence Outranks Feature Existence*) across `doctrine/core-principles.md`, `checklists/acceptance.md`, `checklists/ui-journey-oracle.md`, and `profiles/high_integrity.json`.
+- Added canonical `standards/lifecycle/` (`README.md`, `activation.json`, `conformance-matrix.md`, `blueprints/pos-shift-lifecycle.json`), `schemas/operational-lifecycle.schema.json`, and mechanical `tools/forge_cli.py validate-lifecycle` wired into `tools/forge_check.py` with positive and 6 negative fail-closed tests.
+- Added zero-dependency shared fleet libraries (`libraries/operational-lifecycle/csharp/` .NET 10 + xUnit conformance tests, and `libraries/operational-lifecycle/typescript/` + Node test suite) enforcing backend-owned state transitions, blind cash information barriers, pluggable `IPosShiftPolicy`, and deterministic re-lock on close.

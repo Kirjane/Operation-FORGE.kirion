@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "profile_id": "operational_lifecycle",
+  "personas": [
+    "Antigravity-Lucien",
+    "Antigravity-Jane",
+    "Antigravity-Iris",
+    "Antigravity-Nox"
+  ],
+  "source_repository": {
+    "name": "Kirjane/Operation-FORGE.kirion"
+  },
+  "entrypoint": "standards/lifecycle/README.md",
+  "required_domains": [
+    "contract",
+    "conformance"
+  ],
+  "domains": {
+    "contract": [
+      "standards/lifecycle/README.md",
+      "schemas/operational-lifecycle.schema.json"
+    ],
+    "pos_shift": [
+      "standards/lifecycle/blueprints/pos-shift-lifecycle.json"
+    ],
+    "conformance": [
+      "standards/lifecycle/conformance-matrix.md"
+    ],
+    "csharp_library": [
+      "libraries/operational-lifecycle/csharp/README.md"
+    ],
+    "typescript_library": [
+      "libraries/operational-lifecycle/typescript/README.md"
+    ]
+  },
+  "selection_order": [
+    "contract",
+    "pos_shift",
+    "csharp_library",
+    "typescript_library",
+    "conformance"
+  ]
+}

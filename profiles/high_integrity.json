@@ -21,10 +21,12 @@
     "Strict HTTP security headers, server-side authorization, and clean oversize-body error flushing",
     "Offline SQLite WAL locking and retained schema upgrade preservation",
     "Preservation of client data and machine licensing (no destructive resets)",
-    "Financial policy ambiguity halts affected mutation immediately"
+    "Financial policy ambiguity halts affected mutation immediately",
+    "Backend-owned operational lifecycle enforcement (locked counter when closed/paused, server-enforced progressive transitions, blind-count information barriers, and re-lock on close)"
   ],
   "required_evidence_gates": [
     "check_diff",
-    "verify_evidence"
+    "verify_evidence",
+    "validate_lifecycle"
   ]
 }

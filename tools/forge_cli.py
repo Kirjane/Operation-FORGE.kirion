@@ -712,6 +712,159 @@ def verify_plugin_package(plugin_dir: Path = PLUGIN_DIR, repo_root: Path = ROOT)
     }
 
 
+def validate_operational_lifecycle(
+    spec: Any,
+    schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate an Operational Lifecycle specification for schema, graph soundness,
+    locked-surface operational guards, closed-loop re-lock, and blind-phase redaction.
+    """
+    errors: list[str] = []
+    if not isinstance(spec, dict):
+        return {"status": "FAIL", "lifecycle_id": None, "errors": ["LIFECYCLE_SPEC_MUST_BE_OBJECT"]}
+
+    if schema is None:
+        schema_path = ROOT / "schemas" / "operational-lifecycle.schema.json"
+        if not schema_path.is_file():
+            return {"status": "FAIL", "lifecycle_id": spec.get("lifecycle_id"), "errors": [f"LIFECYCLE_SCHEMA_MISSING: {schema_path}"]}
+        schema = _strict_json_loads(schema_path.read_text(encoding="utf-8"))
+    errors.extend(validate_against_schema(spec, schema, "lifecycle"))
+
+    states_raw = spec.get("states") if isinstance(spec.get("states"), list) else []
+    transitions_raw = spec.get("transitions") if isinstance(spec.get("transitions"), list) else []
+    guards_raw = spec.get("operational_guards") if isinstance(spec.get("operational_guards"), list) else []
+    hooks_raw = spec.get("policy_hooks") if isinstance(spec.get("policy_hooks"), list) else []
+    initial_state = spec.get("initial_state")
+
+    states_by_id: dict[str, dict[str, Any]] = {}
+    for st in states_raw:
+        if not isinstance(st, dict):
+            continue
+        sid = st.get("id")
+        if isinstance(sid, str):
+            if sid in states_by_id:
+                errors.append(f"DUPLICATE_STATE_ID: {sid}")
+            else:
+                states_by_id[sid] = st
+
+    if not isinstance(initial_state, str) or initial_state not in states_by_id:
+        errors.append(f"INITIAL_STATE_NOT_DECLARED: {initial_state!r}")
+    else:
+        if states_by_id[initial_state].get("operational_surface") != "LOCKED":
+            errors.append(f"INITIAL_STATE_MUST_BE_LOCKED: {initial_state} has operational_surface={states_by_id[initial_state].get('operational_surface')!r}")
+
+    # Per-state field visibility, durability/resumption, and blind-phase information barrier checks
+    for sid, st in states_by_id.items():
+        vis_raw = st.get("visible_fields") if isinstance(st.get("visible_fields"), list) else []
+        red_raw = st.get("redacted_fields") if isinstance(st.get("redacted_fields"), list) else []
+        visible = {f for f in vis_raw if isinstance(f, str)}
+        redacted = {f for f in red_raw if isinstance(f, str)}
+        overlap = sorted(visible & redacted)
+        if overlap:
+            errors.append(f"FIELD_VISIBILITY_CONFLICT in {sid}: fields both visible and redacted: {overlap}")
+        if st.get("operational_surface") == "PROGRESSIVE_STEP":
+            if st.get("persisted") is not True or st.get("resumable") is not True:
+                errors.append(f"PROGRESSIVE_STEP_MUST_BE_PERSISTED_AND_RESUMABLE: {sid}")
+        if st.get("blind_phase") is True:
+            if not redacted:
+                errors.append(f"BLIND_PHASE_WITHOUT_REDACTED_FIELDS: {sid} must redact comparison fields")
+            if st.get("operational_surface") == "UNLOCKED":
+                errors.append(f"BLIND_PHASE_MUST_LOCK_SURFACE: {sid} cannot keep operational_surface UNLOCKED")
+
+    # Deterministic transitions & adjacency maps
+    seen_pairs: set[tuple[str, str]] = set()
+    fwd: dict[str, set[str]] = {sid: set() for sid in states_by_id}
+    rev: dict[str, set[str]] = {sid: set() for sid in states_by_id}
+    for tr in transitions_raw:
+        if not isinstance(tr, dict):
+            continue
+        src = tr.get("from")
+        dst = tr.get("to")
+        act = tr.get("action")
+        if not isinstance(src, str) or src not in states_by_id:
+            errors.append(f"TRANSITION_UNKNOWN_SOURCE: {act!r} from {src!r}")
+        if not isinstance(dst, str) or dst not in states_by_id:
+            errors.append(f"TRANSITION_UNKNOWN_TARGET: {act!r} to {dst!r}")
+        if isinstance(src, str) and isinstance(act, str):
+            pair = (src, act)
+            if pair in seen_pairs:
+                errors.append(f"NON_DETERMINISTIC_TRANSITION: duplicate ({src}, {act})")
+            seen_pairs.add(pair)
+        if isinstance(src, str) and isinstance(dst, str) and src in states_by_id and dst in states_by_id:
+            fwd[src].add(dst)
+            rev[dst].add(src)
+
+    # Graph reachability from initial_state and closed-loop return path back to initial_state
+    if isinstance(initial_state, str) and initial_state in states_by_id:
+        reachable: set[str] = {initial_state}
+        queue = [initial_state]
+        while queue:
+            cur = queue.pop(0)
+            for nxt in fwd.get(cur, ()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        unreachable = sorted(set(states_by_id) - reachable)
+        if unreachable:
+            errors.append(f"UNREACHABLE_STATES from {initial_state}: {unreachable}")
+
+        can_return: set[str] = {initial_state}
+        rqueue = [initial_state]
+        while rqueue:
+            cur = rqueue.pop(0)
+            for prev in rev.get(cur, ()):
+                if prev not in can_return:
+                    can_return.add(prev)
+                    rqueue.append(prev)
+        dead_ends = sorted(set(states_by_id) - can_return)
+        if dead_ends:
+            errors.append(f"DEAD_END_STATES_NO_RELOCK_PATH to {initial_state}: {dead_ends}")
+
+    # Operational guards must only allow UNLOCKED states
+    seen_ops: set[str] = set()
+    for g in guards_raw:
+        if not isinstance(g, dict):
+            continue
+        op = g.get("operation")
+        if isinstance(op, str):
+            if op in seen_ops:
+                errors.append(f"DUPLICATE_OPERATIONAL_GUARD: {op}")
+            seen_ops.add(op)
+        allowed_list = g.get("allowed_states") if isinstance(g.get("allowed_states"), list) else []
+        for sid in allowed_list:
+            if not isinstance(sid, str) or sid not in states_by_id:
+                errors.append(f"GUARD_UNKNOWN_STATE: {op!r} references {sid!r}")
+            elif states_by_id[sid].get("operational_surface") != "UNLOCKED":
+                errors.append(
+                    f"GUARD_ALLOWS_LOCKED_STATE: {op} allows {sid} "
+                    f"(operational_surface={states_by_id[sid].get('operational_surface')!r})"
+                )
+
+    seen_hooks: set[str] = set()
+    for hk in hooks_raw:
+        if not isinstance(hk, dict):
+            continue
+        hid = hk.get("id")
+        if isinstance(hid, str):
+            if hid in seen_hooks:
+                errors.append(f"DUPLICATE_POLICY_HOOK: {hid}")
+            seen_hooks.add(hid)
+        modes = hk.get("allowed_modes")
+        default_beh = hk.get("default_behavior")
+        if isinstance(modes, list) and modes and isinstance(default_beh, str) and default_beh not in modes:
+            errors.append(f"POLICY_HOOK_DEFAULT_NOT_IN_ALLOWED_MODES: {hid} default={default_beh!r} allowed={modes!r}")
+
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "lifecycle_id": spec.get("lifecycle_id"),
+        "state_count": len(states_by_id),
+        "transition_count": len(transitions_raw),
+        "guard_count": len(guards_raw),
+        "policy_hook_count": len(hooks_raw),
+        "errors": errors,
+    }
+
+
 def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
     """Minimal pure-stdlib JSON Schema validator supporting common Draft 2020-12 keywords."""
     errors: list[str] = []
@@ -749,8 +902,12 @@ def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "
     if isinstance(instance, str):
         if "minLength" in schema and len(instance) < schema["minLength"]:
             errors.append(f"{path}: length {len(instance)} < minLength {schema['minLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], instance):
-            errors.append(f"{path}: string does not match pattern {schema['pattern']!r}")
+        if "pattern" in schema:
+            pat = schema["pattern"]
+            # Avoid Python regex `$` matching before a trailing newline (ECMA-262 / JSON Schema parity)
+            strict_pat = re.sub(r"(?<!\\)\$$", r"\\Z", pat)
+            if not re.search(strict_pat, instance):
+                errors.append(f"{path}: string does not match pattern {pat!r}")
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         if "minimum" in schema and instance < schema["minimum"]:
@@ -817,6 +974,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sch.add_argument("schema", type=Path)
     p_sch.add_argument("instance", type=Path)
 
+    p_lc = sub.add_parser("validate-lifecycle", help="Validate an Operational Lifecycle JSON spec (schema, reachability, re-lock, blind barriers)")
+    p_lc.add_argument("spec", type=Path)
+    p_lc.add_argument("--schema", type=Path, default=ROOT / "schemas" / "operational-lifecycle.schema.json")
+
     p_red = sub.add_parser("redact", help="Redact secrets using security/secret-patterns.json")
     p_red.add_argument("file", type=Path, nargs="?")
 
@@ -863,6 +1024,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps({"status": "PASS" if not errs else "FAIL", "errors": errs}, indent=2))
         return 0 if not errs else 1
+    if args.cmd == "validate-lifecycle":
+        try:
+            spec_obj = _strict_json_loads(args.spec.read_text(encoding="utf-8"))
+            schema_obj = _strict_json_loads(args.schema.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(json.dumps({"status": "FAIL", "errors": [f"MALFORMED_LIFECYCLE_JSON: {exc}"]}, indent=2))
+            return 1
+        res = validate_operational_lifecycle(spec_obj, schema=schema_obj)
+        print(json.dumps(res, indent=2))
+        return 0 if res["status"] == "PASS" else 1
     if args.cmd == "redact":
         raw = args.file.read_text(encoding="utf-8", errors="replace") if args.file else sys.stdin.read()
         redacted, found = redact_secrets(raw)

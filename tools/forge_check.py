@@ -41,6 +41,8 @@ REQUIRED_DIRS = [
     "00_START_HERE",
     ".agents/skills",
     "standards/frontend",
+    "standards/lifecycle",
+    "libraries/operational-lifecycle",
     "profiles",
     "doctrine",
     "roles",
@@ -179,27 +181,28 @@ def cmd_skills() -> int:
     if sorted(cat_slugs) != sorted(disk_slugs):
         failures.append("catalog.json slugs do not match .agents/skills/*/SKILL.md on disk")
 
-    # Verify standards/frontend/activation.json paths exist
-    act_path = ROOT / "standards" / "frontend" / "activation.json"
-    if not act_path.is_file():
-        failures.append("missing standards/frontend/activation.json")
-    else:
-        act = json.loads(act_path.read_text(encoding="utf-8"))
-        for key in ("mandatory_entrypoint", "entrypoint"):
-            if isinstance(act.get(key), str) and not (ROOT / act[key]).is_file():
-                failures.append(f"activation.json missing file: {act[key]}")
-        for dom, spec in (act.get("domains") or {}).items():
-            paths = spec if isinstance(spec, list) else (spec.get("files") or spec.get("documents") or [])
-            for rp in paths:
-                if not (ROOT / rp).is_file():
-                    failures.append(f"activation.json domain {dom} missing file: {rp}")
+    # Verify standards/frontend/activation.json and standards/lifecycle/activation.json paths exist
+    for act_rel in ("standards/frontend/activation.json", "standards/lifecycle/activation.json"):
+        act_path = ROOT / act_rel
+        if not act_path.is_file():
+            failures.append(f"missing {act_rel}")
+        else:
+            act = json.loads(act_path.read_text(encoding="utf-8"))
+            for key in ("mandatory_entrypoint", "entrypoint"):
+                if isinstance(act.get(key), str) and not (ROOT / act[key]).is_file():
+                    failures.append(f"{act_rel} missing file: {act[key]}")
+            for dom, spec in (act.get("domains") or {}).items():
+                paths = spec if isinstance(spec, list) else (spec.get("files") or spec.get("documents") or [])
+                for rp in paths:
+                    if not (ROOT / rp).is_file():
+                        failures.append(f"{act_rel} domain {dom} missing file: {rp}")
 
     if failures:
         print("FORGE SKILLS: FAIL")
         for f in failures:
             print(f"FAIL: {f}")
         return 1
-    print(f"FORGE SKILLS: PASS ({len(disk_slugs)} flat skills + catalog + frontend activation verified)")
+    print(f"FORGE SKILLS: PASS ({len(disk_slugs)} flat skills + catalog + frontend & lifecycle activations verified)")
     return 0
 
 
@@ -277,6 +280,27 @@ def cmd_schemas() -> int:
         },
     }
     failures.extend(forge_cli.validate_against_schema(json.loads((ROOT / "security/secret-patterns.json").read_text(encoding="utf-8")), secret_schema, "secret-patterns"))
+
+    # Validate all Operational Lifecycle blueprints fail-closed against operational-lifecycle.schema.json
+    bp_dir = ROOT / "standards" / "lifecycle" / "blueprints"
+    lc_schema = ROOT / "schemas" / "operational-lifecycle.schema.json"
+    if not lc_schema.is_file():
+        failures.append("missing schemas/operational-lifecycle.schema.json")
+    else:
+        blueprints = sorted(bp_dir.glob("*.json")) if bp_dir.is_dir() else []
+        if not blueprints:
+            failures.append("no operational lifecycle blueprints found under standards/lifecycle/blueprints/")
+        else:
+            schema_obj = forge_cli._strict_json_loads(lc_schema.read_text(encoding="utf-8"))
+            for bp in blueprints:
+                try:
+                    bp_obj = forge_cli._strict_json_loads(bp.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, ValueError) as exc:
+                    failures.append(f"{rel(bp)} invalid/duplicate JSON: {exc}")
+                    continue
+                lc_res = forge_cli.validate_operational_lifecycle(bp_obj, schema=schema_obj)
+                if lc_res["status"] != "PASS":
+                    failures.extend(f"{rel(bp)}: {err}" for err in lc_res["errors"])
 
     if checked == 0:
         failures.append("no *.schema.json files found")
